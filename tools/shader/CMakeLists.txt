@@ -75,3 +75,18 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cache/ard_index.py"
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/patch_ds_samplers.py" DESTINATION tools/shader)
 install(FILES "${repo}/LICENSE" "${repo}/THIRD_PARTY_NOTICES.md" DESTINATION .)
 install(DIRECTORY "${shaders}/licenses/" DESTINATION licenses/shaders)
+
+# The player builds the game-derived static libraries outside this payload.
+install(FILES "${repo}/xc2/recomp/CMakeLists.txt" DESTINATION xc2/recomp)
+install(FILES "${repo}/xc2/recomp/cmake/Xc2Lifter.cmake" DESTINATION xc2/recomp/cmake)
+install(FILES "${repo}/xc2/sites/sites-main.txt" "${repo}/xc2/sites/sites-sdk.txt"
+    "${repo}/xc2/sites/sites-rtld.txt" DESTINATION xc2/sites)
+install(FILES "${lock_file}" DESTINATION tools/setup)
+install(FILES "${repo}/tools/lifter/patches/0003-native-arm64-build.patch" DESTINATION tools/lifter/patches)
+install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
+
+set(CPACK_PACKAGE_NAME "xc2-arm64-tools")
+set(CPACK_PACKAGE_VERSION "0.1.0")
+set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${XC2_SHADER_RID}")
+set(CPACK_GENERATOR TGZ)
+include(CPack)
