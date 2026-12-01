@@ -132,9 +132,9 @@ jobs:
           set -eu
           kit="$RUNNER_TEMP/installed-tools"
           python -m pip install lz4
-          runner=()
-          if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a); fi
-          "${runner[@]}" python "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$kit" "$RUNNER_TEMP/native-setup" --window
+          runner=(python)
+          if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a python); fi
+          "${runner[@]}" "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$kit" "$RUNNER_TEMP/native-setup" --window
 
       - uses: actions/upload-artifact@v4
         with:
