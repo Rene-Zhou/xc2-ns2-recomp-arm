@@ -56,6 +56,19 @@ DWORD WINAPI host_thread_main(LPVOID param) {
 // The TLS region (tls) and the static TLS block (tp_block) are not freed here: they come from mem::alloc_kernel, a bump allocator with no free,
 // so there is nothing to give back. They cost 0x1000 bytes plus the block (at least 0x1000) per thread ever created, a
 // few hundred KiB an hour at the S34 soak rate, against the 4 GiB kernel region.
+// CPU time a thread has used, in system ticks. Win32 gives kernel + user time in 100 ns units; the split keeps the product in 64 bits.
+uint64_t thread_cpu_ticks(const KThread& thread) {
+    HANDLE h = &thread == current_thread() ? GetCurrentThread() : static_cast<HANDLE>(thread.host_handle);
+    if (!h) return 0;                                      // thread not started yet
+    FILETIME created{}, exited{}, kernel_time{}, user_time{};
+    if (!GetThreadTimes(h, &created, &exited, &kernel_time, &user_time)) return 0;
+    auto to_u64 = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    const uint64_t t100ns = to_u64(kernel_time) + to_u64(user_time);
+    constexpr uint64_t kUnitsPerSecond = 10000000;
+    const uint64_t hz = kernel::tick_hz();
+    return (t100ns / kUnitsPerSecond) * hz + (t100ns % kUnitsPerSecond) * hz / kUnitsPerSecond;
+}
+
 KThread::~KThread() {
     if (host_handle) CloseHandle(static_cast<HANDLE>(host_handle));
 }

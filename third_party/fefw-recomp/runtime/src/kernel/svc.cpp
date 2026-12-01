@@ -135,8 +135,8 @@ void svc_init() {
     std::call_once(g_init_once, [] {
         svc_register_memory_group();
         svc_register_ipc_group();
-#ifdef _WIN32
         svc_register_info_group();
+#ifdef _WIN32
         svc_register_thread_group();
 #else
         svc_register_basic_threads();

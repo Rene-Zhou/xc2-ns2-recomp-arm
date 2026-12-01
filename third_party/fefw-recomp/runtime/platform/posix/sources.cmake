@@ -18,6 +18,7 @@ set(nxrt_loader_sources
     "${nxrt_root}/platform/posix/time.cpp"
     "${nxrt_root}/src/core/abi_glue.cpp"
     "${nxrt_root}/src/kernel/svc.cpp"
+    "${nxrt_root}/src/kernel/svc_info.cpp"
     "${nxrt_root}/src/kernel/svc_ipc.cpp"
     "${nxrt_root}/src/ipc/hipc.cpp"
     "${nxrt_root}/src/ipc/ipc.cpp"

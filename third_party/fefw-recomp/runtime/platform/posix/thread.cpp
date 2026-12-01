@@ -8,6 +8,10 @@
 #include "../../src/kernel/thread_list.h"
 
 #include <pthread.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -26,10 +30,31 @@ void enter_thread(std::shared_ptr<KThread> thread) {
     log_set_thread_name(self->name.c_str());
 }
 
+uint64_t read_cpu_ticks(pthread_t host) {
+    uint64_t ns;
+#ifdef __APPLE__
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(host), THREAD_BASIC_INFO,
+                    reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+    ns = (uint64_t(info.user_time.seconds) + info.system_time.seconds) * 1000000000
+       + (uint64_t(info.user_time.microseconds) + info.system_time.microseconds) * 1000;
+#else
+    clockid_t clock;
+    timespec time{};
+    if (pthread_getcpuclockid(host, &clock) || clock_gettime(clock, &time)) return 0;
+    ns = uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
+#endif
+    const uint64_t hz = tick_hz();
+    return ns / 1000000000 * hz + ns % 1000000000 * hz / 1000000000;
+}
+
 void leave_thread(void*) {
     if (!self) return;
     {
         std::lock_guard guard(state_lock);
+        self->final_cpu_ticks = read_cpu_ticks(pthread_self());
+        self->host_thread.reset();
         self->exited = true;
         self.reset();
     }
@@ -45,6 +70,11 @@ void* run_thread(void* opaque) {
     pthread_cleanup_pop(1);
     return nullptr;
 }
+}
+
+uint64_t thread_cpu_ticks(const KThread& thread) {
+    std::lock_guard guard(state_lock);
+    return thread.host_thread ? read_cpu_ticks(*thread.host_thread) : thread.final_cpu_ticks;
 }
 
 KThread::~KThread() = default;
@@ -68,6 +98,7 @@ uint32_t thread_start(uint32_t handle) {
         pthread_t host;
         rc = pthread_create(&host, &attr, run_thread, arg);
         if (rc) delete arg;
+        else thread->host_thread = host;
     }
     pthread_attr_destroy(&attr);
     if (rc) {
@@ -109,6 +140,7 @@ uint32_t main_thread_adopt(uint64_t size, const char* name) {
     mem::vm_set(stack, size, mem::kMemStack, 3);
     std::lock_guard guard(state_lock);
     enter_thread(handle_as<KThread>(handle));
+    self->host_thread = pthread_self();
     self->started = true;
     return handle;
 }

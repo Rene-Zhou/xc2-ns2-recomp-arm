@@ -6,6 +6,10 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#ifndef _WIN32
+#include <optional>
+#include <pthread.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -97,7 +101,12 @@ struct KThread : KObject {
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
+#ifdef _WIN32
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
+#else
+    std::optional<pthread_t> host_thread;   // protected by the POSIX thread state lock
+    uint64_t final_cpu_ticks = 0;
+#endif
     uint32_t host_tid = 0;
     std::atomic<bool> started{false};
     bool cancel_sync = false;
@@ -177,6 +186,7 @@ void install_busy_mutex_hle();           // nn::os::LockBusyMutex as host code t
 void sched_reset_for_tests();            // forget the slot and re-read the config at the next sched_info()
 
 // ---- time --------------------------------------------------------------------------------------------------------------------
+uint64_t thread_cpu_ticks(const KThread& thread);
 uint64_t system_tick();                  // the console tick (tick_hz()), from QueryPerformanceCounter
 constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_EL0)
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)

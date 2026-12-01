@@ -6,7 +6,7 @@
 
 **Arm64 port in development · Linux and macOS**
 
-The release links, build instructions and performance figures below describe the upstream Windows x86-64 build. For this fork's milestones and native build checks, see the [Arm64 port plan](docs/ARM64.md).
+The release links, build instructions and performance figures below describe the upstream Windows x86-64 build. The [Arm64 guide](docs/ARM64.md) covers both native toolkits, local installation from your own 3.0.1 dump, and the remaining game startup and rendering work.
 
 [![Latest Release](https://img.shields.io/github/v/release/weile10000/xc2-ns2-recomp?display_name=tag&style=flat-square&color=2b7fff)](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
@@ -156,7 +156,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 **Arm64 移植开发中 · Linux 与 macOS**
 
-下文的发行包、构建步骤和性能数据来自上游 Windows x86-64 版本。本 fork 的开发顺序、验收条件和原生编译检查见 [Arm64 移植计划](docs/ARM64.md)。
+下文的发行包、构建步骤和性能数据来自上游 Windows x86-64 版本。[Arm64 指南](docs/ARM64.md)提供两个平台的工具包下载和本地安装步骤，并列出零售版启动与画面仍待完成的工作。
 
 [![最新版本](https://img.shields.io/github/v/release/weile10000/xc2-ns2-recomp?display_name=tag&style=flat-square&color=2b7fff)](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)
 [![开源协议: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)

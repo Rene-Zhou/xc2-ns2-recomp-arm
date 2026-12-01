@@ -8,7 +8,6 @@
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
-#include "nxrt/diag.h"
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
@@ -67,7 +66,7 @@ NXTEST(info_core_and_priority_masks) {
 NXTEST(info_alias_and_heap_regions) {
     Result r = call(kSvcGetInfo, 2);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::mem::kAliasBase);
+    CHECK_EQ(r.x1, nxrt::mem::alias_base());
     r = call(kSvcGetInfo, 3);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, nxrt::mem::kAliasSize);
@@ -211,7 +210,7 @@ NXTEST(info_thread_tick_count_pseudo_handle_counts_cpu) {
         first = a.x1;
         second = b.x1;
         third = c.x1;
-        nxrt::diag_unregister_thread();
+        nxrt::kernel::main_thread_release();
     });
     th.join();
     CHECK(adopted.load() != 0);
@@ -219,6 +218,7 @@ NXTEST(info_thread_tick_count_pseudo_handle_counts_cpu) {
     CHECK(second.load() > 0);
     CHECK(first.load() <= second.load());
     CHECK(third.load() >= second.load());
+    CHECK(call(kSvcGetInfo, kInfoThreadTickCount, adopted.load(), kAllCores).x1 >= third.load());
     nxrt::kernel::kernel_reset();   // forget the helper thread so later cases see no running guest thread
 }
 
