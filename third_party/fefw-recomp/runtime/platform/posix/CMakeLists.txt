@@ -10,6 +10,9 @@ add_library(nxrt_loader STATIC
     "${nxrt_src}/core/dispatch.cpp"
     "${nxrt_src}/core/guest_calls.cpp"
     "${nxrt_src}/core/hooks.cpp"
+    thread.cpp
+    "${nxrt_src}/kernel/handles.cpp"
+    "${nxrt_src}/kernel/thread_list.cpp"
     "${nxrt_src}/os/sync.cpp"
     "${nxrt_src}/media/film_state.cpp"
     "${nxrt_src}/core/nxmodule.cpp"

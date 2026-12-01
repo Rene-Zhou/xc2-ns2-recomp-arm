@@ -99,7 +99,8 @@ struct KThread : KObject {
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
     uint32_t host_tid = 0;
-    bool started = false, cancel_sync = false;
+    std::atomic<bool> started{false};
+    bool cancel_sync = false;
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread

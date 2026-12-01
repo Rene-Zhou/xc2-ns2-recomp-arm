@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "nxrt/config.h"
+#include "nxrt/dispatch.h"
+#include "nxrt/kernel.h"
+#include "nxrt/log.h"
+#include "nxrt/memory.h"
+#include "../../src/diag/host_thread_id.h"
+#include "../../src/kernel/thread_list.h"
+
+#include <pthread.h>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <limits>
+#include <mutex>
+
+namespace nxrt::kernel {
+namespace {
+thread_local std::shared_ptr<KThread> self;
+std::mutex state_lock;
+std::condition_variable finished;
+
+void enter_thread(std::shared_ptr<KThread> thread) {
+    self = std::move(thread);
+    self->host_tid = static_cast<uint32_t>(host_thread_id());
+    log_set_thread_name(self->name.c_str());
+}
+
+void leave_thread(void*) {
+    if (!self) return;
+    {
+        std::lock_guard guard(state_lock);
+        self->exited = true;
+        self.reset();
+    }
+    finished.notify_all();
+}
+
+void* run_thread(void* opaque) {
+    std::unique_ptr<std::shared_ptr<KThread>> arg(static_cast<std::shared_ptr<KThread>*>(opaque));
+    enter_thread(std::move(*arg));
+    arg.reset();
+    pthread_cleanup_push(leave_thread, nullptr);
+    dispatch_call(&self->ctx, self->entry);
+    pthread_cleanup_pop(1);
+    return nullptr;
+}
+}
+
+KThread::~KThread() = default;
+KThread* current_thread() { return self.get(); }
+::Ctx* current_ctx() { return self ? &self->ctx : nullptr; }
+
+uint32_t thread_start(uint32_t handle) {
+    auto thread = handle_as<KThread>(handle);
+    if (!thread) return kInvalidHandle;
+    std::lock_guard guard(state_lock);
+    if (thread->started) return kInvalidState;
+    auto mb = config_get_int("threads", "host_stack_mb", 64);
+    if (mb < 1) mb = 64;
+    if (static_cast<uint64_t>(mb) > std::numeric_limits<size_t>::max() >> 20) return kOutOfResource;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return kOutOfResource;
+    int rc = pthread_attr_setstacksize(&attr, static_cast<size_t>(mb) << 20);
+    if (!rc) rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!rc) {
+        auto* arg = new std::shared_ptr<KThread>(thread);
+        pthread_t host;
+        rc = pthread_create(&host, &attr, run_thread, arg);
+        if (rc) delete arg;
+    }
+    pthread_attr_destroy(&attr);
+    if (rc) {
+        NXLOG_E("thread", "cannot start %s: %s", thread->name.c_str(), std::strerror(rc));
+        return kOutOfResource;
+    }
+    thread->started = true;
+    return kOk;
+}
+
+bool thread_join(uint32_t handle, uint32_t timeout_ms) {
+    auto thread = handle_as<KThread>(handle);
+    if (!thread) return true;
+    std::unique_lock guard(state_lock);
+    if (!thread->started) return true;
+    auto exited = [&] { return thread->exited.load(); };
+    if (timeout_ms == UINT32_MAX) {
+        finished.wait(guard, exited);
+        return true;
+    }
+    return finished.wait_for(guard, std::chrono::milliseconds(timeout_ms), exited);
+}
+
+void thread_exit() {
+    leave_thread(nullptr);
+    pthread_exit(nullptr);
+}
+
+uint32_t main_thread_adopt(uint64_t size, const char* name) {
+    if (self) return self->handle;
+    if (!size) return 0;
+    const uint64_t stack = mem::alloc_kernel(size, mem::kAllocGranularity);
+    if (!stack) return 0;
+    ThreadParams p{};
+    p.stack_top = stack + size;
+    p.name = name ? name : "main";
+    auto handle = thread_create(p);
+    if (!handle) return 0;
+    mem::vm_set(stack, size, mem::kMemStack, 3);
+    std::lock_guard guard(state_lock);
+    enter_thread(handle_as<KThread>(handle));
+    self->started = true;
+    return handle;
+}
+
+void main_thread_release() { leave_thread(nullptr); }
+
+void kernel_reset() {
+    for (auto& thread : threads()) {
+        if (thread == self) {
+            main_thread_release();
+            continue;
+        }
+        std::unique_lock guard(state_lock);
+        if (thread->started && !finished.wait_for(guard, std::chrono::seconds(5), [&] { return thread->exited.load(); })) {
+            NXLOG_E("thread", "kernel_reset: %s is still running", thread->name.c_str());
+            return;
+        }
+    }
+    detail::forget_threads();
+    handles_reset();
+}
+}

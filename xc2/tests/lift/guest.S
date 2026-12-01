@@ -22,6 +22,9 @@ update_pair:
 .global route
 .type route, %function
 route:
+    mrs     x7, tpidrro_el0
+    ldr     w8, [x7, #0x110]
+    ldr     x9, [x7, #0x1f0]
     adr     x6, update_pair
     br      x6
 .size route, . - route
