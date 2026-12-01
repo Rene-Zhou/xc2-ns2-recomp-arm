@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #ifndef _WIN32
 #include <condition_variable>
 #include <optional>
@@ -99,9 +100,16 @@ struct KThread : KObject {
     uint64_t tls = 0;                   // TLS region (TPIDRRO_EL0), 0x200 bytes; +0x1F0 holds the thread pointer (nn::os convention)
     uint64_t tp_block = 0;              // static TLS block (TPIDR_EL0 points here)
     uint64_t entry = 0, arg = 0, stack_top = 0;
+    std::mutex placement_lock;          // read or replace the guest core and mask together
+#ifdef _WIN32
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
+#else
+    std::atomic<int> prio{44};          // also read by kernel wait queues
+    std::atomic<int> ideal_core{0};
+    std::atomic<uint64_t> core_mask{1};
+#endif
 #ifdef _WIN32
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
 #else

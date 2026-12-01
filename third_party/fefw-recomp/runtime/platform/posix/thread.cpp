@@ -13,6 +13,7 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -66,6 +67,7 @@ void* run_thread(void* opaque) {
     std::unique_ptr<std::shared_ptr<KThread>> arg(static_cast<std::shared_ptr<KThread>*>(opaque));
     enter_thread(std::move(*arg));
     arg.reset();
+    sched_apply(*self);
     pthread_cleanup_push(leave_thread, nullptr);
     dispatch_call(&self->ctx, self->entry);
     pthread_cleanup_pop(1);
@@ -81,6 +83,25 @@ uint64_t thread_cpu_ticks(const KThread& thread) {
 KThread::~KThread() = default;
 KThread* current_thread() { return self.get(); }
 ::Ctx* current_ctx() { return self ? &self->ctx : nullptr; }
+
+// The guest sees its preferred virtual core; the host scheduler can migrate the pthread.
+int sched_current_core() {
+    const auto* t = current_thread();
+    return t ? std::max(0, t->ideal_core.load()) : 0;
+}
+
+void sched_apply(KThread& t) {
+    std::lock_guard guard(state_lock);
+    if (!t.host_thread) return;
+    int policy;
+    sched_param param{};
+    if (pthread_getschedparam(*t.host_thread, &policy, &param)) return;
+    const int lo = sched_get_priority_min(policy), hi = sched_get_priority_max(policy);
+    // Linux SCHED_OTHER has one priority. Horizon priority still orders kernel waiters.
+    if (lo < 0 || hi <= lo) return;
+    param.sched_priority = hi - (hi - lo) * t.prio.load() / 63;
+    pthread_setschedparam(*t.host_thread, policy, &param);
+}
 
 uint32_t thread_start(uint32_t handle) {
     auto thread = handle_as<KThread>(handle);

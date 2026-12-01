@@ -161,37 +161,6 @@ bool thread_join(uint32_t handle, uint32_t timeout_ms) {
     return WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0;
 }
 
-bool thread_set_priority(KThread& t, int hos_prio) {
-    if (hos_prio < 0 || hos_prio > 63) return false;
-    t.prio = hos_prio;
-    sched_apply(t);
-    return true;
-}
-
-bool thread_set_core_mask(KThread& t, int ideal, uint64_t mask) {
-    const int n = app_core_count();
-    uint64_t usable = mask & ((1ull << n) - 1);
-    if (n == 3 && (mask & 8)) usable |= 4;   // Switch 1: the system core maps onto core 2
-    if (!usable) return false;
-    if (ideal == -2) ideal = 0;
-    if (ideal == -1) {                                 // IdealCoreDontCare: the first core of the mask
-        ideal = 0;
-        for (int k = 0; k < n; k++)
-            if (usable >> k & 1) { ideal = k; break; }
-    }
-    if (ideal >= 0) {
-        if (ideal > n - 1) ideal = n - 1;
-        if (!(usable >> ideal & 1)) {                 // ideal core outside the mask: take the first core of the mask
-            for (int k = 0; k < n; k++)
-                if (usable >> k & 1) { ideal = k; break; }
-        }
-        t.ideal_core = ideal;
-    }
-    t.core_mask = usable;
-    sched_apply(t);
-    return true;
-}
-
 void kernel_reset() {
     std::vector<std::shared_ptr<KThread>> all = threads();
     for (auto& t : all) {

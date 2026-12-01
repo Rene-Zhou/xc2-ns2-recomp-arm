@@ -52,73 +52,6 @@ void svc_exit_process(::Ctx* c) {
     ExitProcess(0);
 }
 
-void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
-    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 1)));
-    // The retail 3.0.1 sdk (HANDOVER 89) asks for the priority of a handle the process never handed out (12, from a global it
-    // keeps next to the thread manager) and turns a failure into svcBreak. Horizon's handle table starts at small values, so a
-    // small handle the table does not know is answered with the calling thread's priority instead of an error.
-    if (!t && static_cast<uint32_t>(X(c, 1)) < 0x1000) {
-        KThread* self = current_thread();
-        if (self) {
-            static std::atomic<int> n{0};
-            if (n.fetch_add(1) < 4)
-                NXLOG_W("svc", "GetThreadPriority(handle 0x%x): not in the handle table, answering with the caller's priority %d",
-                        static_cast<uint32_t>(X(c, 1)), self->prio);
-            X(c, 1) = static_cast<uint32_t>(self->prio);
-            return svc_ret(c, kOk);
-        }
-    }
-    // The value this line used to add was read from a hard-coded absolute address in the retail sdk module's image
-    // (0x750092ccf0, g_OsBootParamter[0]). That address only exists once the game's own sdk is mapped at kSdkBase, so every
-    // run without it - the unit tests, and a build whose modules land at another base - faulted here instead of returning.
-    if (!t) { NXLOG_I("svc", "GetThreadPriority(handle 0x%x): invalid", static_cast<uint32_t>(X(c, 1))); return svc_ret(c, kInvalidHandle); }
-    X(c, 1) = static_cast<uint32_t>(t->prio);
-    svc_ret(c, kOk);
-}
-
-void svc_set_thread_priority(::Ctx* c) {       // w0 handle, w1 priority
-    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 0)));
-    if (!t) return svc_ret(c, kInvalidHandle);
-    if (!thread_set_priority(*t, static_cast<int32_t>(X(c, 1)))) return svc_ret(c, kInvalidPriority);
-    svc_ret(c, kOk);
-}
-
-void svc_get_thread_core_mask(::Ctx* c) {      // w2 handle -> w1 ideal core, x2 affinity mask
-    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 2)));
-    if (!t) return svc_ret(c, kInvalidHandle);
-    X(c, 1) = static_cast<uint32_t>(t->ideal_core);
-    X(c, 2) = t->core_mask;
-    svc_ret(c, kOk);
-}
-
-void svc_set_thread_core_mask(::Ctx* c) {      // w0 handle, w1 ideal core (0..3, -1 do not care, -2 process default, -3 keep), x2 mask
-    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 0)));
-    auto fail = [&](uint32_t r) {
-        NXLOG_W("svc", "SetThreadCoreMask(0x%x, ideal %d, mask 0x%llx) failed: 0x%x", static_cast<uint32_t>(X(c, 0)), static_cast<int32_t>(X(c, 1)),
-                static_cast<unsigned long long>(X(c, 2)), r);
-        return svc_ret(c, r);
-    };
-    if (!t) {
-        NXLOG_W("svc", "SetThreadCoreMask(0x%x, ideal %d, mask 0x%llx): not a thread handle", static_cast<uint32_t>(X(c, 0)), static_cast<int32_t>(X(c, 1)),
-                static_cast<unsigned long long>(X(c, 2)));
-        return svc_ret(c, kInvalidHandle);
-    }
-    int32_t ideal = static_cast<int32_t>(X(c, 1));
-    uint64_t mask = X(c, 2);
-    if (ideal == -3) {                                   // keep the ideal core, replace the mask
-        if (!mask) return fail(kInvalidCombination);
-        ideal = t->ideal_core;
-    } else if (ideal != -2 && (ideal < -1 || ideal > std::max(7, app_core_count() - 1))) {              // -1 = IdealCoreDontCare: only the mask matters
-        return fail(kInvalidCoreId);
-    } else if (!mask) {
-        return fail(kInvalidCombination);
-    }
-    if (!thread_set_core_mask(*t, ideal, mask)) return fail(kInvalidCombination);
-    svc_ret(c, kOk);
-}
-
-void svc_get_current_processor_number(::Ctx* c) { X(c, 0) = static_cast<uint32_t>(sched_current_core()); }
-
 void svc_nop_ok(::Ctx* c) { svc_ret(c, kOk); }
 void svc_nop_void(::Ctx*) {}
 
@@ -165,11 +98,6 @@ void svc_return_from_exception(::Ctx* c) {
 void svc_register_thread_group() {
     svc_register_basic_threads();
     svc_register(0x07, svc_exit_process);
-    svc_register(0x0C, svc_get_thread_priority);
-    svc_register(0x0D, svc_set_thread_priority);
-    svc_register(0x0E, svc_get_thread_core_mask);
-    svc_register(0x0F, svc_set_thread_core_mask);
-    svc_register(0x10, svc_get_current_processor_number);
     svc_register(0x26, svc_break);
     svc_register(0x27, svc_output_debug_string);
     svc_register(0x28, svc_return_from_exception);

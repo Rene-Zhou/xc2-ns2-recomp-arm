@@ -329,6 +329,44 @@ void sem_release(uint32_t* w) {
 
 // ---- 1: immediate returns, alignment, the SVC path ------------------------------------------------------------------------
 
+NXTEST(scheduling_queries_from_the_retail_sdk) {
+    begin();
+    const auto h = ks::main_thread_adopt(65536, "sched");
+    REQUIRE(h != 0);
+    ::Ctx c{};
+    c.x[0] = h;
+    c.x[1] = 42;
+    nxrt::svc_dispatch(&c, 0x0D);
+    CHECK_EQ(c.x[0], ks::kOk);
+    for (const uint32_t handle : {h, ks::kPseudoCurrentThread, uint32_t{12}}) {
+        c.x[1] = handle;
+        nxrt::svc_dispatch(&c, 0x0C);
+        CHECK_EQ(c.x[0], ks::kOk);
+        CHECK_EQ(c.x[1], 42u);
+    }
+    c.x[0] = h;
+    c.x[1] = 1;
+    c.x[2] = 6;
+    nxrt::svc_dispatch(&c, 0x0F);
+    CHECK_EQ(c.x[0], ks::kOk);
+    c.x[0] = h;
+    c.x[1] = static_cast<uint32_t>(-3);
+    c.x[2] = 2;
+    nxrt::svc_dispatch(&c, 0x0F);
+    CHECK_EQ(c.x[0], ks::kOk);
+    c.x[2] = h;
+    nxrt::svc_dispatch(&c, 0x0E);
+    CHECK_EQ(c.x[0], ks::kOk);
+    CHECK_EQ(c.x[1], 1u);
+    CHECK_EQ(c.x[2], 2u);
+    c.x[0] = h;
+    c.x[1] = 64;
+    nxrt::svc_dispatch(&c, 0x0D);
+    CHECK_EQ(c.x[0], ks::kInvalidPriority);
+    ks::main_thread_release();
+    end();
+}
+
 NXTEST(alignment_and_immediate_return) {
     begin();
     alignas(8) uint32_t words[4] = {0, 0, 0, 0};

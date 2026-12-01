@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: Both Arm hosts support Horizon thread priorities, virtual core masks and current-core queries. Wait queues consume guest priority and pthreads use the priority range available under their scheduling policy.
 - 2026-12-01: Native gamepad sessions borrow SDL when the player already owns its video subsystem. The Vulkan surface and swapchain remain valid through controller shutdown.
 - 2026-12-01: The texture library builds the pinned Arm ASTC decoder with NEON on AArch64 and links the portable C++ BC7 encoder. POSIX hosts no longer require the Windows DLL loader or x86 CPUID dispatch.
 - 2026-12-01: Recorded command lists keep their buffer pool alive through handle-table teardown on macOS and Linux.

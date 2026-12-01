@@ -46,6 +46,74 @@ void svc_sleep_thread(::Ctx* c) {              // x0 ns (0, -1, -2 = yield varia
     else yield_host();
 }
 
+void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
+    auto t = handle_as<KThread>(static_cast<uint32_t>(c->x[1]));
+    // The retail 3.0.1 sdk (HANDOVER 89) asks for the priority of a handle the process never handed out (12, from a global it
+    // keeps next to the thread manager) and turns a failure into svcBreak. Horizon's handle table starts at small values, so a
+    // small handle the table does not know is answered with the calling thread's priority instead of an error.
+    if (!t && static_cast<uint32_t>(c->x[1]) < 0x1000) {
+        KThread* self = current_thread();
+        if (self) {
+            static std::atomic<int> n{0};
+            if (n.fetch_add(1) < 4)
+                NXLOG_W("svc", "GetThreadPriority(handle 0x%x): not in the handle table, answering with the caller's priority %d",
+                        static_cast<uint32_t>(c->x[1]), static_cast<int>(self->prio));
+            c->x[1] = static_cast<uint32_t>(self->prio);
+            return svc_ret(c, kOk);
+        }
+    }
+    // The value this line used to add was read from a hard-coded absolute address in the retail sdk module's image
+    // (0x750092ccf0, g_OsBootParamter[0]). That address only exists once the game's own sdk is mapped at kSdkBase, so every
+    // run without it - the unit tests, and a build whose modules land at another base - faulted here instead of returning.
+    if (!t) { NXLOG_I("svc", "GetThreadPriority(handle 0x%x): invalid", static_cast<uint32_t>(c->x[1])); return svc_ret(c, kInvalidHandle); }
+    c->x[1] = static_cast<uint32_t>(t->prio);
+    svc_ret(c, kOk);
+}
+
+void svc_set_thread_priority(::Ctx* c) {       // w0 handle, w1 priority
+    auto t = handle_as<KThread>(static_cast<uint32_t>(c->x[0]));
+    if (!t) return svc_ret(c, kInvalidHandle);
+    if (!thread_set_priority(*t, static_cast<int32_t>(c->x[1]))) return svc_ret(c, kInvalidPriority);
+    svc_ret(c, kOk);
+}
+
+void svc_get_thread_core_mask(::Ctx* c) {      // w2 handle -> w1 ideal core, x2 affinity mask
+    auto t = handle_as<KThread>(static_cast<uint32_t>(c->x[2]));
+    if (!t) return svc_ret(c, kInvalidHandle);
+    std::lock_guard guard(t->placement_lock);
+    c->x[1] = static_cast<uint32_t>(t->ideal_core);
+    c->x[2] = t->core_mask;
+    svc_ret(c, kOk);
+}
+
+void svc_set_thread_core_mask(::Ctx* c) {      // w0 handle, w1 ideal core (0..3, -1 do not care, -2 process default, -3 keep), x2 mask
+    auto t = handle_as<KThread>(static_cast<uint32_t>(c->x[0]));
+    auto fail = [&](uint32_t r) {
+        NXLOG_W("svc", "SetThreadCoreMask(0x%x, ideal %d, mask 0x%llx) failed: 0x%x", static_cast<uint32_t>(c->x[0]), static_cast<int32_t>(c->x[1]),
+                static_cast<unsigned long long>(c->x[2]), r);
+        return svc_ret(c, r);
+    };
+    if (!t) {
+        NXLOG_W("svc", "SetThreadCoreMask(0x%x, ideal %d, mask 0x%llx): not a thread handle", static_cast<uint32_t>(c->x[0]), static_cast<int32_t>(c->x[1]),
+                static_cast<unsigned long long>(c->x[2]));
+        return svc_ret(c, kInvalidHandle);
+    }
+    int32_t ideal = static_cast<int32_t>(c->x[1]);
+    uint64_t mask = c->x[2];
+    if (ideal == -3) {                                   // keep the ideal core, replace the mask
+        if (!mask) return fail(kInvalidCombination);
+        // thread_set_core_mask reads the current ideal core with the mask locked.
+    } else if (ideal != -2 && (ideal < -1 || ideal > std::max(7, app_core_count() - 1))) {              // -1 = IdealCoreDontCare: only the mask matters
+        return fail(kInvalidCoreId);
+    } else if (!mask) {
+        return fail(kInvalidCombination);
+    }
+    if (!thread_set_core_mask(*t, ideal, mask)) return fail(kInvalidCombination);
+    svc_ret(c, kOk);
+}
+
+void svc_get_current_processor_number(::Ctx* c) { c->x[0] = static_cast<uint32_t>(sched_current_core()); }
+
 void svc_close_handle(::Ctx* c) {
     uint32_t h = static_cast<uint32_t>(c->x[0]);
     if (h == kPseudoCurrentThread || h == kPseudoCurrentProcess || !handle_get(h)) {
@@ -65,6 +133,11 @@ void svc_register_basic_threads() {
     svc_register(0x09, svc_start_thread);
     svc_register(0x0A, svc_exit_thread);
     svc_register(0x0B, svc_sleep_thread);
+    svc_register(0x0C, svc_get_thread_priority);
+    svc_register(0x0D, svc_set_thread_priority);
+    svc_register(0x0E, svc_get_thread_core_mask);
+    svc_register(0x0F, svc_set_thread_core_mask);
+    svc_register(0x10, svc_get_current_processor_number);
     svc_register(0x16, svc_close_handle);
     svc_register(0x1E, svc_get_system_tick);
 }

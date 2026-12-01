@@ -47,7 +47,7 @@ uint32_t thread_create(const ThreadParams& p) {
     int core = p.core == -2 ? 0 : p.core;
     const int top = app_core_count() - 1;
     t->ideal_core = core > top ? top : core;             // Switch 1: the fourth (system) core maps onto core 2
-    t->core_mask = 1ull << (t->ideal_core < 0 ? 0 : t->ideal_core);
+    t->core_mask = 1ull << std::max(0, static_cast<int>(t->ideal_core));
 
     // TLS region (read through TPIDRRO_EL0) and the static TLS block (TPIDR_EL0). The nn::os convention keeps the thread pointer at
     // TLS +0x1F0. The block holds the 16-byte TCB, then the initial TLS image of the first module that has a PT_TLS segment.
@@ -111,6 +111,39 @@ int app_core_count() {
         return k;
     }();
     return n;
+}
+
+bool thread_set_priority(KThread& t, int hos_prio) {
+    if (hos_prio < 0 || hos_prio > 63) return false;
+    t.prio = hos_prio;
+    sched_apply(t);
+    return true;
+}
+
+bool thread_set_core_mask(KThread& t, int ideal, uint64_t mask) {
+    std::lock_guard guard(t.placement_lock);
+    if (ideal == -3) ideal = t.ideal_core;
+    const int n = app_core_count();
+    uint64_t usable = mask & ((1ull << n) - 1);
+    if (n == 3 && (mask & 8)) usable |= 4;   // Switch 1: the system core maps onto core 2
+    if (!usable) return false;
+    if (ideal == -2) ideal = 0;
+    if (ideal == -1) {                                 // IdealCoreDontCare: the first core of the mask
+        ideal = 0;
+        for (int k = 0; k < n; k++)
+            if (usable >> k & 1) { ideal = k; break; }
+    }
+    if (ideal >= 0) {
+        if (ideal > n - 1) ideal = n - 1;
+        if (!(usable >> ideal & 1)) {                 // ideal core outside the mask: take the first core of the mask
+            for (int k = 0; k < n; k++)
+                if (usable >> k & 1) { ideal = k; break; }
+        }
+        t.ideal_core = ideal;
+    }
+    t.core_mask = usable;
+    sched_apply(t);
+    return true;
 }
 
 void detail::forget_threads() {
