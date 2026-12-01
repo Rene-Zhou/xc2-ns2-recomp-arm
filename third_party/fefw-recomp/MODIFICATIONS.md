@@ -19,6 +19,8 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 ## Changed files (date = last change)
 
+- 2026-12-01: The Darwin guest allocator walks the Mach VM map for a free alias window and reports failures by region.
+
 | `file` | date | change |
 |---|---|---|
 | Loader, dispatch, configuration, logging, frame trace, gauge registry and cheat memory access under `runtime/` | 2026-12-01 | Built the existing ELF/NSO loader and lifted function registry on POSIX, shared the host-independent gauge table, and applied segment protections at the host page size while retaining 4 KiB guest records. |

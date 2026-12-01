@@ -148,6 +148,39 @@ bool release(uint64_t addr) {
     return true;
 }
 
+#ifdef __APPLE__
+// Locate an entire free guest window even if libmalloc or dyld has split the
+// usual candidates. The subsequent fixed allocation checks the result again.
+bool reserve_darwin_alias_gap() {
+    const uint64_t limit = kMainBase;
+    uint64_t candidate = 0x0800000000ull;
+    while (candidate <= limit - kAliasSize) {
+        vm_address_t address = candidate;
+        vm_size_t length = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t rc = vm_region_64(mach_task_self(), &address, &length,
+                                        VM_REGION_BASIC_INFO_64,
+                                        reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (rc != KERN_SUCCESS && rc != KERN_INVALID_ADDRESS) return false;
+        if (rc == KERN_INVALID_ADDRESS || address >= candidate + kAliasSize) {
+            if (map_exact(candidate, kAliasSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
+                alias_window = candidate;
+                alias_guard = true;
+                return true;
+            }
+        }
+        if (rc == KERN_INVALID_ADDRESS || address >= limit || length >= limit - address) break;
+        uint64_t next = round_up(address + length, kAllocGranularity);
+        if (next <= candidate) break;
+        candidate = next;
+    }
+    return false;
+}
+#endif
+
 bool choose_alias_window() {
     if (alias_window) return true;
     for (uint64_t addr : {kAliasBase, kAliasBase + kAliasSize, kAliasBase / 2}) {
@@ -157,6 +190,9 @@ bool choose_alias_window() {
             return true;
         }
     }
+#ifdef __APPLE__
+    if (reserve_darwin_alias_gap()) return true;
+#endif
     // On macOS libmalloc may already own addresses inside every preferred
     // 128 GiB span. Keep a logical guest window, and claim each requested
     // mapping separately; occupied addresses are still never overwritten.
@@ -248,12 +284,17 @@ bool init(const Config& cfg) {
     std::lock_guard guard(lock);
     if (ready) return true;
     if (cfg.reserve_regions) {
-        if (!reserve(kStackBase, kStackSize)) return false;
+        if (!reserve(kStackBase, kStackSize)) {
+            std::perror("nxrt: reserve guest stack at 0x7c00000000");
+            return false;
+        }
         if (!reserve(kKernelBase, kKernelSize)) {
+            std::perror("nxrt: reserve kernel at 0x7e00000000");
             release(kStackBase);
             return false;
         }
         if (!choose_alias_window()) {
+            std::perror("nxrt: select guest alias window");
             release(kStackBase);
             release(kKernelBase);
             return false;
@@ -316,6 +357,7 @@ bool heap_create(uint64_t bytes) {
     section = std::tmpfile();
     if (!section || ftruncate(fileno(section), static_cast<off_t>(heap_size)) != 0 ||
         !map_section(kHeapBase, 0, heap_size, PROT_NONE, Kind::Heap)) {
+        std::perror("nxrt: create primary heap at 0x7800000000");
         if (section) std::fclose(section);
         section = nullptr;
         heap_size = 0;
