@@ -137,11 +137,7 @@ void svc_init() {
         svc_register_ipc_group();
         svc_register_info_group();
         svc_register_sync_group();
-#ifdef _WIN32
         svc_register_thread_group();
-#else
-        svc_register_basic_threads();
-#endif
         size_t n = 0;
         for (auto* h : g_handlers) n += h != nullptr;
         NXLOG_I("svc", "%zu SVC handlers registered", n);

@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: Arm hosts now dispatch guest process exit, abort notifications, fatal breaks and debug strings. The POSIX diagnostic path reads guest memory under its mapping lock and flushes the log before terminating.
 - 2026-12-01: Both Arm hosts support Horizon thread priorities, virtual core masks and current-core queries. Wait queues consume guest priority and pthreads use the priority range available under their scheduling policy.
 - 2026-12-01: Native gamepad sessions borrow SDL when the player already owns its video subsystem. The Vulkan surface and swapchain remain valid through controller shutdown.
 - 2026-12-01: The texture library builds the pinned Arm ASTC decoder with NEON on AArch64 and links the portable C++ BC7 encoder. POSIX hosts no longer require the Windows DLL loader or x86 CPUID dispatch.

@@ -29,6 +29,7 @@ set(nxrt_loader_sources
     "${nxrt_root}/src/ipc/stub.cpp"
     "${nxrt_root}/src/kernel/svc_memory.cpp"
     "${nxrt_root}/src/kernel/svc_basic_threads.cpp"
+    "${nxrt_root}/src/kernel/svc_thread.cpp"
     "${nxrt_root}/platform/posix/thread.cpp"
     "${nxrt_root}/platform/posix/fs_volume_host.cpp"
     "${nxrt_root}/src/services/fs_volume.cpp"

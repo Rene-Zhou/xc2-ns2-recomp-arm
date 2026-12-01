@@ -58,6 +58,11 @@ target_link_libraries(xc2_retail_sdk_boot_test PRIVATE nxrt_loader)
 add_test(NAME retail_sdk_boot COMMAND xc2_retail_sdk_boot_test)
 set_tests_properties(retail_sdk_boot PROPERTIES ENVIRONMENT "XC2_301_BOOTPARAM=1;XC2_301_VAMM=1" TIMEOUT 15)
 
+add_executable(xc2_process_svc_test process_svc.cpp)
+target_link_libraries(xc2_process_svc_test PRIVATE nxrt_loader)
+add_test(NAME process_svc COMMAND xc2_process_svc_test)
+set_tests_properties(process_svc PROPERTIES TIMEOUT 15)
+
 add_executable(nxrt_memory_svc_test svc_memory.cpp)
 target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_loader)
 add_test(NAME guest_memory_svc COMMAND nxrt_memory_svc_test)

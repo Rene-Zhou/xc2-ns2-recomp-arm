@@ -2,7 +2,12 @@
 // Thread, event, synchronisation, time and diagnostic SVCs. Semantics from the Switchbrew SVC page; structure of the handlers
 // adapted from SuperMarioWonderRecomp runtime/src/kernel.cpp svc_impl (MIT, Copyright (c) 2026 BelmanteGu; see THIRD_PARTY_NOTICES.md).
 // Argument registers (AArch64): see include/nxrt/svc.h.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "../../platform/posix/memory_copy.h"
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -30,6 +35,25 @@ using namespace kernel;
 
 uint64_t& X(::Ctx* c, int n) { return c->x[n]; }
 
+bool read_guest_debug(uint64_t address, void* out, size_t size) {
+    if (!size) return true;
+#ifdef _WIN32
+    if (!mem::is_mapped(address, size)) return false;
+    std::memcpy(out, reinterpret_cast<const void*>(address), size);
+    return true;
+#else
+    return mem::copy_from_guest(out, address, size);
+#endif
+}
+
+std::string process_state() {
+#ifdef _WIN32
+    return summary();
+#else
+    return svc_summary();
+#endif
+}
+
 void svc_exit_process(::Ctx* c) {
     NXLOG_I("svc", "svcExitProcess from thread %s", current_thread() ? current_thread()->name.c_str() : "?");
     {   // who asked: lr and the x29 frame chain (a game that quits during boot leaves no other trace)
@@ -38,8 +62,10 @@ void svc_exit_process(::Ctx* c) {
         std::snprintf(buf, sizeof buf, "lr=0x%llx", static_cast<unsigned long long>(c->x[30]));
         chain += buf;
         uint64_t f = c->x[29];
-        for (int i = 0; i < 24 && f && !IsBadReadPtr(reinterpret_cast<const void*>(f), 16); ++i) {
-            const uint64_t next = *reinterpret_cast<const uint64_t*>(f), ret = *reinterpret_cast<const uint64_t*>(f + 8);
+        for (int i = 0; i < 24 && f; ++i) {
+            uint64_t frame[2];
+            if (!read_guest_debug(f, frame, sizeof frame)) break;
+            const uint64_t next = frame[0], ret = frame[1];
             std::snprintf(buf, sizeof buf, " <- 0x%llx", static_cast<unsigned long long>(ret));
             if (ret) chain += buf;
             if (next <= f) break;
@@ -47,9 +73,13 @@ void svc_exit_process(::Ctx* c) {
         }
         NXLOG_I("svc", "svcExitProcess caller chain: %s", chain.c_str());
     }
-    NXLOG_I("runtime", "state at svcExitProcess:\n%s", summary().c_str());
+    NXLOG_I("runtime", "state at svcExitProcess:\n%s", process_state().c_str());
     log_flush();
+#ifdef _WIN32
     ExitProcess(0);
+#else
+    std::_Exit(0);
+#endif
 }
 
 void svc_nop_ok(::Ctx* c) { svc_ret(c, kOk); }
@@ -64,24 +94,28 @@ void svc_break(::Ctx* c) {
     bool notify_only = (reason & 0x80000000u) != 0;
     char extra[96] = "";
     // SDK 20's nn::diag abort passes the Result with reason 0 (Panic), older SDKs with reason 4: any 4-byte argument is shown.
-    if (size == 4 && arg && mem::is_mapped(arg, 4)) {
-        uint32_t r = *reinterpret_cast<uint32_t*>(arg);
+    uint32_t r = 0;
+    if (size == sizeof r && read_guest_debug(arg, &r, sizeof r)) {
         snprintf(extra, sizeof extra, " (4-byte argument 0x%x: as a Result module %u, description %u)", r, r & 0x1FF, (r >> 9) & 0x1FFF);
     }
     NXLOG_E("svc", "svcBreak reason 0x%x arg 0x%llx size 0x%llx%s lr=0x%llx in f_%llx", reason, (unsigned long long)arg, (unsigned long long)size, extra,
             (unsigned long long)X(c, 30), (unsigned long long)c->fn);
     if (notify_only) return;
-    NXLOG_I("runtime", "state at svcBreak:\n%s", summary().c_str());
+    NXLOG_I("runtime", "state at svcBreak:\n%s", process_state().c_str());
     log_flush();
+#ifdef _WIN32
     RaiseException(0xE0000003, EXCEPTION_NONCONTINUABLE, 0, nullptr);
     TerminateProcess(GetCurrentProcess(), 2);
+#else
+    std::_Exit(2);
+#endif
 }
 
 void svc_output_debug_string(::Ctx* c) {       // x0 pointer, x1 length
     uint64_t p = X(c, 0), n = X(c, 1);
     if (n > 1024) n = 1024;
-    if (n && !mem::is_mapped(p, n)) return svc_ret(c, kInvalidPointer);
-    std::string s(reinterpret_cast<const char*>(p), static_cast<size_t>(n));
+    std::string s(static_cast<size_t>(n), '\0');
+    if (!read_guest_debug(p, s.data(), s.size())) return svc_ret(c, kInvalidPointer);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == '\0')) s.pop_back();
     NXLOG_I("guest", "%s", s.c_str());
     svc_ret(c, kOk);
@@ -90,7 +124,11 @@ void svc_output_debug_string(::Ctx* c) {       // x0 pointer, x1 length
 void svc_return_from_exception(::Ctx* c) {
     NXLOG_E("svc", "svcReturnFromException(0x%llx): guest exception handlers are not supported", (unsigned long long)X(c, 0));
     log_flush();
+#ifdef _WIN32
     RaiseException(0xE0000003, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+#else
+    std::_Exit(2);
+#endif
 }
 
 }  // namespace
