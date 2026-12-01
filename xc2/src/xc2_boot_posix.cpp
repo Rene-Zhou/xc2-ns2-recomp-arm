@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_modules.h"
+#include "xc2_sdk_boot.h"
 #include "nvn_shaders.h"
 #include "nvn_impl.h"
 #include "nxrt/nvn.h"
@@ -158,7 +159,9 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     PlayerWindow window;
     if (windowed && !window.open()) return 1;
 #endif
-    if (!nxrt::kernel::main_thread_adopt(1024 * 1024, "main")) return 1;
+    const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
+    if (!main_handle) return 1;
+    xc2::install_retail_sdk_boot(nxrt::module_by_name("sdk")->base(), main_handle);
     auto* ctx = nxrt::kernel::current_ctx();
     // Host relocation followed by entry at rtld+0, with the retail boot register state.
     ctx->x[0] = ctx->x[1] = ctx->x[2] = ctx->x[3] = ctx->x[30] = 0;

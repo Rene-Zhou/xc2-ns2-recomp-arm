@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <string>
 
+#include "xc2_sdk_boot.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/render_quality.h"
@@ -3633,67 +3634,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "boot: boot-parameter hook wrote g_OsBootParamter[0] = 0x%x\\n", g_main_handle);
         return 0;
     });
-    // XC2_301_BOOTPARAM=1 (HANDOVER 89): the retail 3.0.1 sdk keeps the main thread's handle in a boot parameter block. Its
-    // thread manager ctor (sdk+0x170030, an entry site in build\sites-sdk.txt) reads *(*(sdk+0xe75408)) as that handle, and the
-    // block's first word is 0 on our loader path, so every handle comparison degenerates: GetThreadPriority(0)/GetThreadId(0)
-    // fail, and once 0 is answered with the calling thread,
-    // nn::os::detail::InternalCriticalSectionImplByHorizon::IsLockedByCurrentThread() says "locked by me" and
-    // nn::diag::detail::AbortImpl runs (measured: the abort predicate resolves through import slot 0xe7cba0). Writing the handle
-    // main_thread_adopt gave the main thread into the block before the ctor reads it makes both correct.
-    if (std::getenv("XC2_301_BOOTPARAM")) {
-        nxrt::hook_add_entry(g_sdk_base + 0x170030, [](Ctx*, uint64_t, void*) -> int {
-            const uint64_t pptr = g_sdk_base + 0xe75408;
-            uint64_t block = 0;
-            if (nxrt::mem::is_mapped(pptr, 8))
-                std::memcpy(&block, reinterpret_cast<const void*>(static_cast<uintptr_t>(pptr)), 8);
-            if (block && nxrt::mem::is_mapped(block, 4)) {
-                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(block)), &g_main_handle, 4);
-                static std::atomic<int> n{0};
-                if (n.fetch_add(1) == 0)
-                    NXLOG_W("boot", "3.0.1 boot parameter block 0x%llx: main thread handle 0x%x written",
-                            static_cast<unsigned long long>(block), g_main_handle);
-            }
-            return 0;
-        }, nullptr);
-        NXLOG_W("boot", "3.0.1 boot parameter hook armed at sdk+0x170030 (XC2_301_BOOTPARAM)");
-    }
-    // XC2_301_VAMM=1 (HANDOVER 90): the retail sdk's virtual address memory manager is enabled (GetInfo(16)
-    // SystemResourceSize is non-zero), but nothing in this ExeFS calls nn::os::detail::VammManager::InitializeIfEnabled: it is
-    // exported for other modules and no module here imports it, so VammManager::AllocateAddressRegion (sdk+0x16dcc0) reads the
-    // address-space allocator at manager+0x40 == null and the game ends up memsetting the null region it got back (host AV).
-    // Call the initializer once, right before the first AllocateAddressRegion, with the manager that call was handed - what
-    // nn::os::Initialize does on the console. The whole register context is put back afterwards.
-    if (std::getenv("XC2_301_VAMM")) {
-        nxrt::hook_add_entry(g_sdk_base + 0x16dcc0, [](Ctx* c, uint64_t, void*) -> int {
-            const uint64_t mgr = c->x[0];
-            uint64_t inited = 0;
-            if (nxrt::mem::is_mapped(mgr + 0x40, 8))
-                std::memcpy(&inited, reinterpret_cast<const void*>(static_cast<uintptr_t>(mgr + 0x40)), 8);
-            {
-                static std::atomic<int> n{0};
-                if (n.fetch_add(1) < 4)
-                    NXLOG_I("boot", "VammManager::AllocateAddressRegion(mgr 0x%llx, out 0x%llx, size 0x%llx), +0x40 = 0x%llx",
-                            static_cast<unsigned long long>(mgr), static_cast<unsigned long long>(c->x[1]),
-                            static_cast<unsigned long long>(c->x[2]), static_cast<unsigned long long>(inited));
-            }
-            if (!inited) {
-                static std::atomic<int> n{0};
-                const Ctx saved = *c;
-                c->x[0] = mgr;
-                nxrt::dispatch_call(c, g_sdk_base + 0x16daa0);
-                *c = saved;
-                uint64_t after = 0;
-                if (nxrt::mem::is_mapped(mgr + 0x40, 8))
-                    std::memcpy(&after, reinterpret_cast<const void*>(static_cast<uintptr_t>(mgr + 0x40)), 8);
-                if (n.fetch_add(1) == 0)
-                    NXLOG_W("boot", "VammManager 0x%llx: InitializeIfEnabled called, +0x40 0x%llx -> 0x%llx",
-                            static_cast<unsigned long long>(mgr), static_cast<unsigned long long>(inited),
-                            static_cast<unsigned long long>(after));
-            }
-            return 0;
-        }, nullptr);
-        NXLOG_W("boot", "VAMM init hook armed at sdk+0x16dcc0 (XC2_301_VAMM)");
-    }
+
     // rtld 0x1470: flag-setting helper (writes 1 at rtld+0x3000, returns to its caller). Handled in the host.
     nxrt::hook_add_entry(g_rtld_base + 0x1470, [](Ctx*, uint64_t, void*) -> int {
         *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(g_rtld_base + 0x3000)) = 1;
@@ -3743,6 +3684,7 @@ int main(int argc, char **argv) {
     // 5. The console path enters rtld at 0x7700000000; the experiments below skip rtld.
     uint64_t entry = entry_mode == "main" ? (main_base + 0x69fb7c) : module_base("rtld");
     if (addr_override) entry = addr_override;
+    xc2::install_retail_sdk_boot(g_sdk_base, h);
     g_main_handle = h;   // the SDK boot-parameter hook (ThreadManagerImplByHorizon) needs it
     uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     if (entry_mode == "start") {
