@@ -2,9 +2,9 @@
 
 This directory holds everything that is specific to this game: the boot glue, the module table and the lift
 configuration. The build, link and shader scripts live in `../tools/`. The general runtime lives in `../third_party/fefw-recomp`; the recompiler
-in `../third_party/nxrecomp` (clone it there yourself, it is not vendored).
+in `../third_party/nxrecomp`. Use the pinned source archive and checksum in the [build guide](../docs/BUILD.md).
 
-## Build
+## Windows x86-64 reference build
 
 ```powershell
 # lift the seven 3.0.1 modules (from the checkout root)
@@ -14,7 +14,7 @@ in `../third_party/nxrecomp` (clone it there yourself, it is not vendored).
 .\tools\build\build-release.ps1
 ```
 
-See `../docs/BUILD.md`.
+For Linux and macOS Arm64 development, start with the [host ABI check and port milestones](../docs/ARM64.md).
 
 ## Layout
 
@@ -24,7 +24,7 @@ See `../docs/BUILD.md`.
 | `sites/` | hook/patch/inline site tables (`sites-main.txt`, `sites-sdk.txt`, `sites-rtld.txt`) |
 | `release/` | CMake build & `.def` exports for the split `xc2_rt.dll` package runtime |
 | `recomp/xc2ns2/config.py` | the module table and build ids the lifter reads |
-| `tests/` | input scripts for the smoke test |
+| `tests/` | input scripts for the game smoke test and `host_abi.cpp` for the standalone host ABI check |
 
 ## Input
 

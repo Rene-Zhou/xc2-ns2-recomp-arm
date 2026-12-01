@@ -1,6 +1,8 @@
 # Building
 
-Windows x86-64 only. The build has three parts: the runtime libraries (C++/Vulkan), the lifted game code
+This guide builds the Windows x86-64 reference version. For the native Linux and macOS host ABI check, see the [Arm64 port plan](ARM64.md).
+
+The Windows build has three parts: the runtime libraries (C++/Vulkan), the lifted game code
 (the NSO modules translated to C++), and the boot executable that links them.
 
 The reference toolchain is described in [docs/ENVIRONMENT.md](ENVIRONMENT.md); this page is the shortest path.

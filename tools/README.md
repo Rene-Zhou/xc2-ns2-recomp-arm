@@ -46,6 +46,9 @@ With `NXRT_NVN_SPV_HOT` set (see `run\hot.cmd`) the replacement takes effect in 
 
 ## run/
 
+For the Windows reference build of retail 3.0.1, use [play-301.cmd](run/play-301.cmd). Pass `-60` for 60 fps.
+The [Arm64 port plan](../docs/ARM64.md) has the native host check for Linux and macOS.
+
 | file | what |
 |---|---|
 | `play.ps1` | starts the game from `config/profiles/<name>.ini`: paths, switches and frame rate are data, not set lines. `-Headless`, `-Fps`, `-Dump`, `-Shots`, `-Seconds` for scripted runs |

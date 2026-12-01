@@ -1,6 +1,7 @@
 # Quickstart
 
-Ten minutes from a clean clone to the title screen. If a step fails, see [Common failures](#common-failures).
+These steps launch retail 3.0.1 on Windows x86-64. If a step fails, see [Common failures](#common-failures).
+For `linux-arm64` and `macos-arm64`, the first runnable target is the [host ABI check](ARM64.md).
 
 ## If you downloaded the release package
 
