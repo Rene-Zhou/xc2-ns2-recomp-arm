@@ -2918,7 +2918,7 @@ def native_build(r, kit, install, exefs, romfs, jobs):
     if not cmake:
         return r.end_step("build", started, False, "CMake 3.25 or newer is required")
     rc = r.run([cmake, "-S", kit / "xc2/recomp", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
-                "-DNX_PYTHON=" + str(py), "-DXC2_EXEFS=" + str(install / "exefs")])
+                "-DNXRT_BUILD_GRAPHICS=ON", "-DNX_PYTHON=" + str(py), "-DXC2_EXEFS=" + str(install / "exefs")])
     if rc:
         return r.end_step("build", started, False, "configuring the seven-module build failed")
     requirements = build / "lifter-requirements.txt"

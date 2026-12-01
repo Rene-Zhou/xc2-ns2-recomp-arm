@@ -16,6 +16,7 @@ public:
     ~Session();
 private:
     bool active_ = false;
+    bool owns_platform_ = false;
 };
 
 void pump();

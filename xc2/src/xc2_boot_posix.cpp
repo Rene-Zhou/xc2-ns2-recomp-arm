@@ -10,6 +10,10 @@
 #ifdef XC2_NATIVE_INPUT
 #include "nxrt/controller.h"
 #endif
+#ifdef XC2_NATIVE_GRAPHICS
+#include "nxrt/gfx.h"
+#include "nxrt/platform.h"
+#endif
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
@@ -29,6 +33,33 @@ extern "C" void xc2_audio301_install();
 
 namespace {
 std::span<const ModEntry> modules;
+#ifdef XC2_NATIVE_GRAPHICS
+class PlayerWindow {
+public:
+    bool open() {
+        if (!nxrt::platform::init({.gamepads = true, .video = true})) return false;
+        active_ = true;
+        if (!nxrt::platform::create_window({.title = "Xenoblade Chronicles 2"})) return false;
+        nxrt::gfx::DeviceDesc desc;
+        desc.app_name = "XC2";
+        desc.headless = 0;
+        std::string error;
+        device_ = nxrt::gfx::Device::create(desc, &error);
+        if (device_) renderer_ = nxrt::gfx::Renderer::create(*device_, {}, &error);
+        if (!renderer_) NXLOG_E("boot", "Cannot start Vulkan presentation: %s", error.c_str());
+        return renderer_ != nullptr;
+    }
+    ~PlayerWindow() {
+        renderer_.reset();
+        device_.reset();
+        if (active_) nxrt::platform::shutdown();
+    }
+private:
+    bool active_ = false;
+    std::unique_ptr<nxrt::gfx::Device> device_;
+    std::unique_ptr<nxrt::gfx::Renderer> renderer_;
+};
+#endif
 }
 
 extern "C" const char* xc2_rt_build_stamp() { return "static"; }
@@ -39,6 +70,9 @@ extern "C" void xc2_rt_set_modules(const ModEntry* entries, int count) {
 
 extern "C" int xc2_rt_main(int argc, char** argv) {
     std::filesystem::path exefs, romfs;
+#ifdef XC2_NATIVE_GRAPHICS
+    bool windowed = false;
+#endif
     nxrt::LogOptions logging;
     logging.stderr_all = true;
     for (int i = 1; i < argc; ++i) {
@@ -49,13 +83,24 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
             if (key == "--romfs") { romfs = value; continue; }
             if (key == "--log") { logging.path = value; continue; }
             if (key == "--link" && std::string_view(value) == "host") continue;
-            if (key == "--gfx" && std::string_view(value) == "headless") continue;
+            if (key == "--gfx") {
+#ifdef XC2_NATIVE_GRAPHICS
+                if (std::string_view(value) == "window") { windowed = true; continue; }
+                windowed = false;
+#endif
+                if (std::string_view(value) == "headless") continue;
+            }
         }
         std::fprintf(stderr, "Unsupported option or value for %.*s\n", static_cast<int>(key.size()), key.data());
         return 2;
     }
     if (exefs.empty()) {
-        std::fputs("Usage: xc2_boot --exefs DIR [--romfs DIR] [--link host] [--gfx headless] [--log FILE]\n", stderr);
+#ifdef XC2_NATIVE_GRAPHICS
+        constexpr auto modes = "headless|window";
+#else
+        constexpr auto modes = "headless";
+#endif
+        std::fprintf(stderr, "Usage: xc2_boot --exefs DIR [--romfs DIR] [--link host] [--gfx %s] [--log FILE]\n", modes);
         return 2;
     }
     nxrt::log_init(logging);
@@ -109,6 +154,10 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         NXLOG_E("boot", "Missing lifted rtld entry");
         return 1;
     }
+#ifdef XC2_NATIVE_GRAPHICS
+    PlayerWindow window;
+    if (windowed && !window.open()) return 1;
+#endif
     if (!nxrt::kernel::main_thread_adopt(1024 * 1024, "main")) return 1;
     auto* ctx = nxrt::kernel::current_ctx();
     // Host relocation followed by entry at rtld+0, with the retail boot register state.

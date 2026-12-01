@@ -85,7 +85,7 @@ cmake --build "$out" --target xc2_boot --parallel 2
 cmake --install "$out" --prefix "$XC2_INSTALL"
 ```
 
-构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。将 `XC2_ROMFS` 设为 RomFS 的绝对路径，执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。当前启动程序仅支持无窗口模式，零售版需要的内核服务与图形路径仍在移植。单独构建七个静态库可使用目标 `xc2_modules`。
+构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。将 `XC2_ROMFS` 设为 RomFS 的绝对路径，执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。默认无窗口启动。传入 `--gfx window` 会在 SDL 窗口中建立 Vulkan 表面及交换链。零售版需要的内核服务和 NVN 命令回放仍在移植。单独构建七个静态库可使用目标 `xc2_modules`。
 
 ### 安装 Arm64 开发工具包
 
@@ -110,7 +110,7 @@ python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL"
 
 `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。本地预填充等待玩家退出；终端会提示何时可按 Ctrl+C 结束采集。已经收集到的块会翻译并保留，未取得首帧时安装器保留未完成状态。原生启动程序会读取安装生成的着色器索引。自编客体调用同一套 NVN 入口注册着色器时，运行时能采集归档里没有的 SM86 代码和控制块。完整游戏的命令回放和首帧仍待接入。自动测试还覆盖从已有压缩包读回着色器、缩短预加载顺序时保留旧条目，以及未写完的新包保留旧缓存。游戏二次启动仍待验收。
 
-本地安装的启动入口是 `"$XC2_INSTALL/xc2-play"`。它从安装目录读取 3.0.1 配置、ExeFS、RomFS 和已有着色器缓存，日志写入 `logs/player.log`。当前播放器支持无窗口启动。
+本地安装的启动入口是 `"$XC2_INSTALL/xc2-play"`。它从安装目录读取 3.0.1 配置、ExeFS、RomFS 和已有着色器缓存，日志写入 `logs/player.log`。需要检查本机的图形设备和窗口时，运行 `"$XC2_INSTALL/xc2-play" --gfx window`。
 
 ### 单独检查宿主 ABI
 

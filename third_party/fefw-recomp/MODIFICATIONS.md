@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: Native gamepad sessions borrow SDL when the player already owns its video subsystem. The Vulkan surface and swapchain remain valid through controller shutdown.
 - 2026-12-01: The texture library builds the pinned Arm ASTC decoder with NEON on AArch64 and links the portable C++ BC7 encoder. POSIX hosts no longer require the Windows DLL loader or x86 CPUID dispatch.
 - 2026-12-01: Recorded command lists keep their buffer pool alive through handle-table teardown on macOS and Linux.
 - 2026-12-01: The native guest can query texture storage, alignment and sparse layout through the shared Tegra tiler and NVN format table before a GPU texture exists.

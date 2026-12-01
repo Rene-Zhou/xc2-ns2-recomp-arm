@@ -61,7 +61,8 @@ def make_module(name, sites):
 
 
 if __name__ == "__main__":
-    kit, root = map(Path, sys.argv[1:])
+    kit, root = map(Path, sys.argv[1:3])
+    window = sys.argv[3:] == ["--window"]
     out = root / "dump/exefs"
     romfs = root / "dump/romfs"
     dest = root / "player"
@@ -90,9 +91,11 @@ if __name__ == "__main__":
     # the translated archive shader without changing it or rerunning setup.
     shader = dest / "shader_cache/spirv" / (digest + ".spv")
     before = (shader.stat().st_mtime_ns, shader.read_bytes())
-    result = subprocess.run([dest / "xc2-play"], cwd=root)
+    result = subprocess.run([dest / "xc2-play", *(["--gfx", "window"] if window else [])], cwd=root)
     log = (dest / "logs/player.log").read_text()
     if result.returncode != 23 or ": 1 records" not in log or "rtld returned 23;" not in log:
         raise ValueError("second launch did not reuse the installed cache: " + log[-1000:])
+    if window and "swapchain " not in log:
+        raise ValueError("the windowed player did not create its swapchain: " + log[-1000:])
     if before != (shader.stat().st_mtime_ns, shader.read_bytes()):
         raise ValueError("second launch modified the translated shader")

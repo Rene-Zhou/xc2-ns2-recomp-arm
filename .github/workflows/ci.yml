@@ -110,13 +110,31 @@ jobs:
           tar -xzf "$build"/xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/installed-tools"
           python3 "$GITHUB_WORKSPACE/xc2/tests/shader_install.py" "$RUNNER_TEMP/installed-tools"
 
+      - name: Install native window and Vulkan support on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers xvfb xauth libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
+          manifest=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "$manifest"
+          echo "VK_DRIVER_FILES=$manifest" >> "$GITHUB_ENV"
+      - name: Install native window and Vulkan support on Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          brew install molten-vk vulkan-loader
+          manifest=$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')
+          test -f "$manifest"
+          echo "VK_DRIVER_FILES=$manifest" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
       - name: Build and run the seven-module executable from the extracted package
         shell: bash
         run: |
           set -eu
           kit="$RUNNER_TEMP/installed-tools"
           python -m pip install lz4
-          python "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$kit" "$RUNNER_TEMP/native-setup"
+          runner=()
+          if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a); fi
+          "${runner[@]}" python "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$kit" "$RUNNER_TEMP/native-setup" --window
 
       - uses: actions/upload-artifact@v4
         with:

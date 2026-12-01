@@ -21,7 +21,9 @@ Clock::time_point next_sample;
 
 bool Session::open() {
     if (active_) return true;
+    const bool already_initialised = platform::initialised();
     if (source || !platform::init({.gamepads = true, .video = false})) return false;
+    owns_platform_ = !already_initialised;
     active_ = owner = true;
     source = std::make_shared<hid::ManualInputSource>();
     hid::set_input_source(source);
@@ -36,7 +38,7 @@ Session::~Session() {
     hid::set_input_source(nullptr);
     source.reset();
     slots.fill(0);
-    platform::shutdown();
+    if (owns_platform_) platform::shutdown();
 }
 
 void pump() {
