@@ -18,6 +18,12 @@
 #include <mach-o/dyld.h>
 #endif
 
+#ifndef _WIN32
+#include <cerrno>
+#include <cstdlib>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -1222,6 +1228,35 @@ bool ShaderCache::pack_read(const std::string& hash, std::string& out) {
     const PackEntry& e = it->second;
     return read_frame(pack_file_, e.offset, e.csize, e.usize, out) && spirv_module(out);
 }
+
+#ifndef _WIN32
+bool ShaderCache::export_for_sampler_retype(const std::string& hash) {
+    std::lock_guard lock(lock_);
+    if (!open_ || hash.size() != 16 || hash.find_first_not_of("0123456789abcdef") != std::string::npos) return false;
+    const auto dst = std::filesystem::u8path(dir_) / (hash + ".spv");
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(dst, ec)) return true;
+    std::string bytes;
+    if (!pack_read(hash, bytes)) return false;
+
+    std::string tmp = dst.string() + ".tmp.XXXXXX";
+    const int fd = mkstemp(tmp.data());
+    if (fd < 0) return false;
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) break;
+        offset += static_cast<size_t>(written);
+    }
+    bool ok = ::close(fd) == 0 && offset == bytes.size();
+    // link() publishes the completed inode without replacing an existing loose translation.
+    if (ok && ::link(tmp.c_str(), dst.c_str()) != 0)
+        ok = errno == EEXIST && std::filesystem::is_regular_file(dst, ec);
+    ::unlink(tmp.c_str());
+    return ok;
+}
+#endif
 
 bool ShaderCache::read_spv(const std::string& hash, std::string& out) {
     if (pack_read(hash, out)) {

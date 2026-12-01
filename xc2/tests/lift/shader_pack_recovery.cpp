@@ -64,8 +64,12 @@ bool shader_pack_recovery(const std::filesystem::path& root) {
         if (!cache.open(dir.string())) return false;
         const auto* shader = cache.load_stub(second);
         if (!shader) return false;
-        std::ofstream(dir / (second + ".spv"), std::ios::binary)
-            .write(reinterpret_cast<const char*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
+        const std::string original(reinterpret_cast<const char*>(shader->spirv.data()), shader->spirv.size() * sizeof(uint32_t));
+        const auto loose = dir / (second + ".spv");
+        if (!cache.export_for_sampler_retype(second) || bytes(loose) != original || fs::exists(dir / (first + ".spv"))) return false;
+        std::ofstream(loose, std::ios::binary) << "newer translation";
+        if (!cache.export_for_sampler_retype(second) || bytes(loose) != "newer translation") return false;
+        std::ofstream(loose, std::ios::binary).write(original.data(), original.size());
     }
     std::string results = bytes(dir / "results.tsv");
     const auto row = results.find("\n" + second + "\t");

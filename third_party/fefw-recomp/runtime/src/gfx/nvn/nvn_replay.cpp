@@ -816,6 +816,15 @@ void log_once(const char* key, const char* msg) {
     if (seen.emplace(key, true).second) NXLOG_W(kTag, "%s", msg);
 }
 
+#ifndef _WIN32
+void export_prefill_sampler(const std::string& hash) {
+    static const bool capture = nxrt::config_get_bool("nvn", "ds_debug", false) &&
+                                !nxrt::config_get_str("nvn", "dump_missing", "").empty();
+    if (capture && !shader_cache().export_for_sampler_retype(hash))
+        NXLOG_W(kTag, "prefill: could not export %s.spv for stencil sampler retyping", hash.c_str());
+}
+#endif
+
 bool first_time_key(const std::string& key) {   // render thread only
     static std::unordered_map<std::string, bool> seen;
     return seen.size() < 4096 && seen.emplace(key, true).second;
@@ -3039,9 +3048,13 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 if (tex_is_depth(r.tex) && vr.component == 1 && !vr.depth_aspect && S.stage[kFragment]) {
                     static std::unordered_set<uint64_t> told_ds;
                     const uint64_t tk = reinterpret_cast<uint64_t>(S.stage[kFragment]) ^ (static_cast<uint64_t>(b.set) << 56) ^ (static_cast<uint64_t>(b.binding) << 40);
-                    if (told_ds.insert(tk).second)
+                    if (told_ds.insert(tk).second) {
+#ifndef _WIN32
+                        export_prefill_sampler(S.stage[kFragment]->hash);
+#endif
                         NXLOG_I(kTag, "ds_debug: fs %s samples the stencil plane of texture %u through a float sampler (s%db%d)", S.stage[kFragment]->hash.c_str(),
                                 r.tex->id, int(b.set), int(b.binding));
+                    }
                 }
                 VkImageView v = tex_sampled_view(r.tex, vr);
                 if (v) {
@@ -3104,6 +3117,10 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                     }
                 } else if (first_time_key("dummy-view " + d.shader->hash + " " + b.name + " " + std::to_string(r.tex->id))) {
+#ifndef _WIN32
+                    if (r.tex->fmt && std::strcmp(r.tex->fmt->name, "R8UI") == 0)
+                        export_prefill_sampler(d.shader->hash);
+#endif
                     NXLOG_W(kTag, "sampled texture %u (%s, target %d, %dx%dx%d) has no view of the shader's type %d: shader %s binding %s (NVN slot %d, set %u binding %u) gets the dummy view",
                             r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.target, r.tex->b.width, r.tex->b.height, r.tex->b.depth,
                             static_cast<int>(view_type_for(b)), d.shader->hash.c_str(), b.name.c_str(), b.nvn.index, d.set, d.binding);
