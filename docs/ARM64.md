@@ -9,7 +9,7 @@
 | 1 · 最小举升闭环 | 同一份自编 AArch64 程序在 Linux Arm64 和 Apple Silicon 上完成举升、编译和执行 | 已通过 |
 | 2 · 无窗口运行时 | 两端均从只读文件卷加载 ELF，在带独立 TLS 的 guest 线程中执行，完成别名读写、权限切换、释放和正常退出。17 项同步测试和 13 项文件卷测试通过 | 已通过合成模块验收 |
 | 3 · 零售版启动 | 七模块完成 ABI 校验和重定位，自编 rtld 经系统时钟调用跳转到 main。已接入线程、内存、进程信息、事件等待与地址仲裁，客体可经 sm: 和 fsp-srv 读取本地 RomFS | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
-| 4 · 画面、声音与输入 | 游戏 SDK 的 OutputStream 已接入 SDL3，自编音频通过同一接口写入并唤醒等待缓冲区的线程。SDL 支持立体声与六声道，虚拟手柄可通过 SDK 读取 Plus 键和左摇杆 | 游戏画面、真实设备的声音和输入、过场及存档 |
+| 4 · 画面、声音与输入 | 已接入 NVN 绘图、清屏、复制和计算命令记录。游戏 SDK 的 OutputStream 已接入 SDL3，自编音频通过同一接口写入并唤醒等待缓冲区的线程。SDL 支持立体声与六声道，虚拟手柄可通过 SDK 读取 Plus 键和左摇杆 | 游戏命令的 Vulkan 回放、标题画面、真实设备的声音和输入、过场及存档 |
 | 5 · 本地安装与打包 | 已提供原生工具包：本地七模块构建、归档着色器翻译、运行时预填充入口及缓存复用。CI 从空目录解包，用自编归档检查两次扫描 | 可启动的零售版安装包、首帧时生成的着色器和第二次游戏启动 |
 
 两套原生 runner 的安装与打包记录见 [GitHub Actions](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46632077386)。云端没有零售版 ExeFS 或 RomFS。
@@ -70,7 +70,7 @@ ctest --test-dir "$out/build" --output-on-failure
 
 如需一起测试声音输出，在配置时增加 `-DNXRT_BUILD_AUDIO=ON`。这会编译与桌面版本相同的固定版本 SDL3。无显示服务的 Linux CI 另加 `-DSDL_UNIX_CONSOLE_BUILD=ON`。音频测试向独立的立体声和六声道流提交 PCM 数据，检查队列按设备时钟排空；CI 使用 SDL 虚拟音频设备，实际扬声器输出待验收。增加 `-DNXRT_BUILD_INPUT=ON` 可运行手柄测试，覆盖连接、按键、摇杆及断开后清除状态。
 
-增加 `-DNXRT_BUILD_GRAPHICS=ON` 会编译桌面版本使用的 Vulkan 设备层和 NVN 局部清屏。图形测试需要 Vulkan 1.3 驱动和 Khronos validation layer；它调用实际清屏管线，从图像读回像素并核对通道与边界。
+增加 `-DNXRT_BUILD_GRAPHICS=ON` 会编译桌面版本使用的 Vulkan 设备层、NVN 局部清屏和最终画面输出管线。图形测试需要 Vulkan 1.3 驱动和 Khronos validation layer；清屏测试从图像读回像素并核对通道与边界。画面输出测试使用自编图案核对裁切、黑边和缩放效果。
 
 ### 在本地构建七模块启动程序
 

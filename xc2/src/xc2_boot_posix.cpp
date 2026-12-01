@@ -90,6 +90,10 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     nxrt::nvn::install();
     nxrt::nvn::register_api_builders();
     nxrt::nvn::register_api_cmdbuf();
+    nxrt::nvn::register_api_texture_builder();
+    nxrt::nvn::register_api_sampler();
+    nxrt::nvn::register_api_cmd_state();
+    nxrt::nvn::register_api_cmd_work();
     nxrt::nvn::register_api_blend_color();
     nxrt::nvn::register_api_depth_poly_ms();
     nxrt::nvn::register_api_vertex();

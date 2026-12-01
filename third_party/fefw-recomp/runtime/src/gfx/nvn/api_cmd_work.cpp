@@ -12,19 +12,16 @@
 #include <mutex>
 
 #include "nvn_cmd.h"
-#include "nvn_gpu.h"
+#include "../../media/film_state.h"
 #include "nvn_impl.h"
 #include "nxrt/log.h"
 #include "nxrt/kernel.h"
 #include "nxrt/config.h"
 
-namespace nxrt::media {
-bool media_film_range_hit(uint64_t addr, uint64_t size);   // video_codec.cpp: was a film frame read into this range
-}
-
 namespace nxrt::nvn {
 using namespace be;
 namespace {
+bool (*labels_enabled)() = nullptr;
 
 constexpr uint32_t kMaxUniformUpdate = 65536;
 constexpr uint32_t kNoIndexType = 0xFFFFFFFFu;     // P_DrawIndirect::type for DrawArrays
@@ -651,7 +648,7 @@ void nvnCommandBufferResolveDepthBuffer(NVNcommandBuffer* cmd) {
 // The name is copied (the Static variants promise a string that outlives the call, the Dynamic ones do not). The Graphics / Compute
 // variants are the NVN2 per-engine forms; the engine makes no difference to a label.
 void push_debug_group(NVNcommandBuffer* cmd, uint32_t id, const char* name) {
-    if (!name || !gpu::debug_labels()) return;
+    if (!name || !labels_enabled || !labels_enabled()) return;
     std::unique_lock<std::mutex> lk;
     CommandBuffer* cb = begin_record(cmd, lk);
     if (!cb) return;
@@ -664,7 +661,7 @@ void push_debug_group(NVNcommandBuffer* cmd, uint32_t id, const char* name) {
     cb->rec->emit(Op::PushDebugGroup, p, text, p.length + 1);
 }
 void pop_debug_group(NVNcommandBuffer* cmd, uint32_t id) {
-    if (!gpu::debug_labels()) return;
+    if (!labels_enabled || !labels_enabled()) return;
     std::unique_lock<std::mutex> lk;
     CommandBuffer* cb = begin_record(cmd, lk);
     if (!cb) return;
@@ -723,7 +720,8 @@ void nvnCommandBufferSetZCullZF32CompressionEnable(NVNcommandBuffer*, NVNboolean
 
 }  // namespace
 
-void register_api_cmd_work() {
+void register_api_cmd_work(bool (*debug_labels)()) {
+    labels_enabled = debug_labels;
     NVN_REG(nvnCommandBufferDrawArrays);
     NVN_REG(nvnCommandBufferDrawArraysInstanced);
     NVN_REG(nvnCommandBufferDrawElements);

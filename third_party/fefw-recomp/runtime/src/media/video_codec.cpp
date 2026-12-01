@@ -229,26 +229,6 @@ std::atomic<int> g_signals_owed{0};   // signals the decoder workers owe; svc.cp
 // storage addresses, so the frame buffer the client reads into can be matched against them (2026-11-21).
 
 
-// The guest buffers the client has read a picture into. The movie library puts them into a texture with a GPU copy, not a CPU
-// upload (no 4K texture is ever uploaded during a film), so the copy is where the frame either reaches the screen or does not.
-struct FilmRange {
-    uint64_t addr = 0;
-    uint64_t size = 0;
-};
-std::mutex g_film_range_mu;
-FilmRange g_film_ranges[16];
-int g_film_range_n = 0;
-
-void film_range_note(uint64_t addr, uint64_t size) {
-    if (!addr || size < 4096) return;
-    std::lock_guard<std::mutex> lk(g_film_range_mu);
-    for (int i = 0; i < g_film_range_n; ++i)
-        if (g_film_ranges[i].addr == addr) return;
-    if (g_film_range_n < 16) g_film_ranges[g_film_range_n++] = FilmRange{addr, size};
-}
-
-// True when [addr, addr+size) overlaps a buffer a film frame was read into.
-
 void film_state_tick();   // defined after the decoder registry
 void film_trace(const char* what, unsigned long long a = 0, unsigned long long b = 0, unsigned long long c = 0) {
     if (!film_trace_on()) return;
@@ -633,9 +613,6 @@ void after_change(::Ctx* c, Decoder& d, bool fences) {
 
 }  // namespace
 
-// See the note above g_film_ranges: true when [addr, addr+size) overlaps a buffer a film frame was read into. Outside the
-// anonymous namespace so the NVN copy path can ask (api_cmd_work.cpp).
-
 int64_t media_film_video_pts() { return g_film_video_pts.load(std::memory_order_relaxed); }
 
 bool media_decoder_has_backlog() {
@@ -682,16 +659,6 @@ void media_dump_state(const char* why) {
                 kv.second.dec, (unsigned long long)(kv.second.seq >> 32), (unsigned long long)(kv.second.seq & 0xffffffffull),
                 reached ? "REACHED (the picture is there; our signal never went out)" : "not reached (no picture was placed)");
     }
-}
-
-bool media_film_range_hit(uint64_t addr, uint64_t size) {
-    if (!addr || !size) return false;
-    std::lock_guard<std::mutex> lk(g_film_range_mu);
-    for (int i = 0; i < g_film_range_n; ++i) {
-        const FilmRange& r = g_film_ranges[i];
-        if (addr < r.addr + r.size && r.addr < addr + size) return true;
-    }
-    return false;
 }
 
 // Delivers signals the decoder workers owe (see g_signals_owed). Called from the SVC dispatcher with the calling guest thread's

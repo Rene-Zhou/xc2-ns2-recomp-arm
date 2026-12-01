@@ -71,12 +71,16 @@ set_tests_properties(guest_fsp PROPERTIES ENVIRONMENT "NXRT_FS_ROMFS=${CMAKE_CUR
 
 if(TARGET nxrt_shader_cache)
     add_executable(xc2_nvn_api_tests "${runtime_tests}/test_main.cpp"
+        "${runtime_tests}/../src/gfx/nvn/nvn_gpu_stub.cpp"
         "${runtime_tests}/gfx/test_nvn_builders.cpp" "${runtime_tests}/gfx/test_nvn_blend_color.cpp"
         "${runtime_tests}/gfx/test_nvn_depth_poly_ms.cpp" "${runtime_tests}/gfx/test_nvn_vertex.cpp"
-        "${runtime_tests}/gfx/test_nvn_program.cpp")
+        "${runtime_tests}/gfx/test_nvn_program.cpp" "${runtime_tests}/gfx/test_nvn_texture_builder.cpp"
+        "${runtime_tests}/gfx/test_nvn_sampler.cpp" "${runtime_tests}/gfx/test_nvn_cmd_state.cpp"
+        "${runtime_tests}/gfx/test_nvn_cmd_work.cpp")
     target_include_directories(xc2_nvn_api_tests PRIVATE "${runtime_tests}")
     target_link_libraries(xc2_nvn_api_tests PRIVATE nxrt_nvn)
-    foreach(group gfx_nvn_builders gfx_nvn_blend_color gfx_nvn_depth_poly_ms gfx_nvn_vertex gfx_nvn_program)
+    foreach(group gfx_nvn_builders gfx_nvn_blend_color gfx_nvn_depth_poly_ms gfx_nvn_vertex gfx_nvn_program
+            gfx_nvn_texture_builder gfx_nvn_sampler gfx_nvn_cmd_state gfx_nvn_cmd_work)
         add_test(NAME ${group} COMMAND xc2_nvn_api_tests ${group})
     endforeach()
     add_executable(xc2_shader_pack_test shader_pack.cpp)
