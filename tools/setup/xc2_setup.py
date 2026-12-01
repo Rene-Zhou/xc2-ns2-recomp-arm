@@ -25,6 +25,7 @@ import re
 import shutil
 import struct
 import subprocess
+import signal
 import sys
 import tarfile
 import time
@@ -2452,6 +2453,38 @@ def prefill_stderr_reason(path):
 
 
 # Give cold driver pipeline builds time to finish before ending discovery.
+def wait_native_prefill(r, process, log, seconds):
+    """Watch the operator's session until it exits and report whether it rendered."""
+    marker = b"first frame with 16+ draws"
+    announced = False
+    deadline = time.monotonic() + seconds
+    offset = 0
+    overlap = b""
+    presented = False
+    while True:
+        try:
+            finished = process.poll()
+            if log.is_file():
+                with log.open("rb") as stream:
+                    stream.seek(offset)
+                    while chunk := stream.read(65536):
+                        if not presented and marker in overlap + chunk:
+                            presented = True
+                            r.log("  prefill: first rendered frame recorded; close the run when ready (Ctrl+C in this terminal)")
+                        overlap = (overlap + chunk)[1 - len(marker):]
+                    offset = stream.tell()
+            if finished is not None:
+                return finished, presented
+            if not announced and time.monotonic() >= deadline:
+                r.log("  prefill: still waiting for runtime PID %d; Ctrl+C in this terminal ends the session" % process.pid)
+                announced = True
+            time.sleep(0.5)
+        except KeyboardInterrupt:
+            # A terminal interrupt also reaches the foreground child. Keep its last
+            # capture and finish translation after the operator closes the runtime.
+            r.log("  prefill: waiting for runtime PID %d to exit" % process.pid)
+
+
 def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     """Run the game headless once and translate whatever the archive scan could not name.
 
@@ -2465,7 +2498,7 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         return "runtime prefill requires the locally linked executable at " + str(exe)
     missing = install / "build" / "missing"
     prefilled = install / "build" / "prefilled"
-    if missing.is_dir():
+    if missing.is_dir() and not native:
         shutil.rmtree(missing, ignore_errors=True)
     missing.mkdir(parents=True, exist_ok=True)
     env = {
@@ -2508,6 +2541,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     except OSError:
         errfile = subprocess.DEVNULL
     try:
+        if native and log.exists():
+            log.replace(log.with_suffix(".log.prev"))
         p = subprocess.Popen(argv, cwd=str(install), env=full,
                              stdout=subprocess.DEVNULL, stderr=errfile)
     except OSError as e:
@@ -2516,61 +2551,64 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         r.log("  prefill: could not start the game (%s); the cache stays as the archive left it" % e)
         return "the headless prefill could not start: %s" % e
     started_wait = time.time()
-    deadline = started_wait + seconds
-    seen = 0
-    ds_count = 0
-    log_pos = 0
-    presented = False
-    frame_marker = b"first frame with 16+ draws"
-    log_overlap = b""
-    last_activity = started_wait
-    while time.time() < deadline and p.poll() is None:
-        n = len(list(missing.glob("code_*.bin")))
-        if n != seen:
-            seen = n
-            last_activity = time.time()
-            r.note_progress("prefill: %d block(s) collected" % n)
-        if log.is_file():
-            try:
-                with open(log, "rb") as lf:
-                    lf.seek(log_pos)
-                    chunk = lf.read()
-                    log_pos += len(chunk)
-                if not presented and frame_marker in log_overlap + chunk:
-                    presented = True
-                    last_activity = time.time()
-                log_overlap = (log_overlap + chunk)[1 - len(frame_marker):]
-                hits = chunk.count(b"ds_debug:")
-                if hits:
-                    ds_count += hits
-                    last_activity = time.time()
-            except OSError:
-                pass
-        now_t = time.time()
-        active = presented if native else (seen > 0 or ds_count > 0)
-        if active and now_t - started_wait >= 12.0 and now_t - last_activity >= 6.0:
-            r.log("  prefill: settled after %.1f s (%d block(s), %d ds line(s))" % (now_t - started_wait, seen, ds_count))
-            break
-        time.sleep(0.5)
-    finished = p.poll()
-    killed = finished is None
-    if killed:
-        p.kill()
-        p.wait()
+    if native:
+        finished, presented = wait_native_prefill(r, p, log, seconds)
+        killed = False
+        if finished == -signal.SIGINT:
+            finished = 0
+    else:
+        deadline = started_wait + seconds
+        seen = 0
+        ds_count = 0
+        log_pos = 0
+        presented = False
+        frame_marker = b"first frame with 16+ draws"
+        log_overlap = b""
+        last_activity = started_wait
+        while time.time() < deadline and p.poll() is None:
+            n = len(list(missing.glob("code_*.bin")))
+            if n != seen:
+                seen = n
+                last_activity = time.time()
+                r.note_progress("prefill: %d block(s) collected" % n)
+            if log.is_file():
+                try:
+                    with open(log, "rb") as lf:
+                        lf.seek(log_pos)
+                        chunk = lf.read()
+                        log_pos += len(chunk)
+                    if not presented and frame_marker in log_overlap + chunk:
+                        presented = True
+                        last_activity = time.time()
+                    log_overlap = (log_overlap + chunk)[1 - len(frame_marker):]
+                    hits = chunk.count(b"ds_debug:")
+                    if hits:
+                        ds_count += hits
+                        last_activity = time.time()
+                except OSError:
+                    pass
+            now_t = time.time()
+            active = seen > 0 or ds_count > 0
+            if active and now_t - started_wait >= 12.0 and now_t - last_activity >= 6.0:
+                r.log("  prefill: settled after %.1f s (%d block(s), %d ds line(s))" % (now_t - started_wait, seen, ds_count))
+                break
+            time.sleep(0.5)
+        finished = p.poll()
+        killed = finished is None
+        if killed:
+            p.kill()
+            p.wait()
     if hasattr(errfile, "close"):
         errfile.close()
     blocks = sorted(missing.glob("code_*.bin"))
     r.log("  prefill: collected %d block(s)" % len(blocks))
-    if native and finished not in (None, 0):
-        return "native runtime prefill failed: " + (prefill_stderr_reason(errlog) or exit_text(finished))
-    if native and not presented:
-        try:
-            with log.open("rb") as stream:
-                presented = any(frame_marker in line for line in stream)
-        except OSError:
-            presented = False
-        if not presented:
-            return "native runtime did not report a rendered frame; see " + str(log)
+    incomplete = ""
+    if native and finished != 0:
+        incomplete = "native runtime prefill failed: " + (prefill_stderr_reason(errlog) or exit_text(finished))
+    elif native and not presented:
+        incomplete = "native runtime did not report a rendered frame; see " + str(log)
+    if incomplete and not blocks:
+        return incomplete
     if not blocks:
         # Nothing missing is the normal second run, and a failed one must not look like it: that is how the missing
         # switches went unnoticed. The failure is the case the reports called "stuck at the prefill step" - the reason
@@ -2606,6 +2644,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         remaining = [block.stem[5:] for block in blocks if not (spirv / (block.stem[5:] + ".spv")).is_file()]
         if remaining:
             return "prefill left %d runtime shader(s) untranslated" % len(remaining)
+        if incomplete:
+            return incomplete
     retype_ds_samplers(r, repo, py, spirv, log)
     prefilled.write_text("%d collected and translated\n" % len(blocks), encoding="utf-8")
     return ""

@@ -25,7 +25,7 @@ Extract the archive into an empty directory. The shader translator includes the 
 
 From the extracted package, run `python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS"`. This links the input directories, creates a local Python build environment, builds and installs the executable, then prepares its cache. Python 3.12, CMake, a C++20 compiler and `patch` are required.
 
-The native cache entry point is `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"`. The installation directory supplies `exefs/`, `romfs/bf2.ard` and the locally linked `xc2_boot`. The tools package currently provides the archive phase. Completing prefill requires a runtime capable of presenting the retail title. Setup records that result separately in `setup/status.json` and retains the archive shaders if prefill cannot finish.
+The native cache entry point is `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"`. The installation directory supplies `exefs/`, `romfs/bf2.ard` and the locally linked `xc2_boot`. The native runner captures runtime shader blocks, waits for the operator to exit, and translates captured blocks even after an incomplete run. A full prefill also requires a recorded game frame. In a terminal, Ctrl+C closes the foreground run. Setup records that result separately in `setup/status.json` and retains the archive shaders if prefill cannot finish.
 
 ## The seven Windows steps
 

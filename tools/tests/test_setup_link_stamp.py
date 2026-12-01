@@ -12,6 +12,7 @@ import pathlib
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -30,6 +31,16 @@ class LinkStampTest(unittest.TestCase):
         self.dll = self.dir / "xc2_rt.dll"
         self.dll.write_bytes(b"x" * 128)
         self.stamp = self.dir / "link-stamp.json"
+
+    def test_native_prefill_waits_past_deadline_for_operator_exit(self):
+        log = self.dir / "prefill.log"
+        log.write_bytes(b"." * 65530 + b"first frame with 16+ draws")
+        process = mock.Mock(pid=123)
+        process.poll.side_effect = [None, 0]
+        with mock.patch.object(self.setup.time, "sleep"):
+            self.assertEqual(self.setup.wait_native_prefill(mock.Mock(), process, log, 0), (0, True))
+        process.kill.assert_not_called()
+        process.terminate.assert_not_called()
 
     def test_missing_stamp_means_relink(self):
         """An install from before the stamp existed has no proof, so it relinks once."""
