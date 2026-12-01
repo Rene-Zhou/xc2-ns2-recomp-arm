@@ -2,7 +2,8 @@
 // Background preparation of texture upload data. See nvn_texprep.h for the design and the correctness argument.
 #include "nvn_texprep.h"
 
-#include <windows.h>
+#include "nvn_texture_memory.h"
+#include "nvn_texture_worker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -84,16 +85,21 @@ const bool g_hitch_registered = (nxrt::hitch_add_counter("texprep_staged_kb", []
 State& S() { return *g_state; }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
+#ifdef _WIN32
     __try {
         return prepare_texture(t, caps, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         crashed = true;
         return false;
     }
+#else
+    return prepare_texture(t, caps, out);
+#endif
 }
 
-// Reads the storage under SEH: a page the game unmapped must not take the process down.
+// Refuse results whose backing storage disappeared during preparation.
 bool hash_guarded(const Texture& t, uint64_t& h) {
+#ifdef _WIN32
     __try {
         if (t.mem) {
             h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
@@ -103,6 +109,14 @@ bool hash_guarded(const Texture& t, uint64_t& h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    if (!t.mem) return texture_hash_virtual(t, h);
+    std::vector<uint8_t> snapshot;
+    const uint8_t* src = texture_source(t.mem, t.storage_size, snapshot);
+    if (!src) return false;
+    h = hash_bytes(src, snapshot.size());
+    return true;
+#endif
 }
 
 uint64_t now_ns() { return ft::now_ns(); }
@@ -194,7 +208,7 @@ void debounce_locked(Texture* t) {
 
 void worker_main() {
     log_set_thread_name("nvn-texprep");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    lower_texture_worker_priority();
     State& s = S();
     std::unique_lock<std::mutex> lk(s.mu);
     for (;;) {
