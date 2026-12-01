@@ -24,7 +24,8 @@ set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
 add_executable(nxrt_service_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
-    "${runtime_tests}/test_svc_fs_volume.cpp")
+    "${runtime_tests}/test_svc_fs_volume.cpp" "${runtime_tests}/test_eh.cpp"
+    "${runtime_tests}/test_eh_abi3.cpp" "${runtime_tests}/test_eh_typeinfo.cpp")
 target_link_libraries(nxrt_service_tests PRIVATE nxrt_loader)
 add_test(NAME guest_sync COMMAND nxrt_service_tests sync)
 set_tests_properties(guest_sync PROPERTIES TIMEOUT 90)
@@ -37,3 +38,8 @@ if(NXRT_BUILD_AUDIO)
     add_test(NAME guest_audio COMMAND nxrt_audio_test)
     set_tests_properties(guest_audio PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy" TIMEOUT 10)
 endif()
+
+foreach(group eh eh_abi3 eh_typeinfo)
+    add_test(NAME ${group} COMMAND nxrt_service_tests ${group})
+    set_tests_properties(${group} PROPERTIES TIMEOUT 30)
+endforeach()

@@ -4,7 +4,7 @@
 
 # Xenoblade Chronicles 2 · Nintendo Switch 2 Edition
 
-**Arm64 port in preparation · Linux and macOS**
+**Arm64 port in development · Linux and macOS**
 
 The release links, build instructions and performance figures below describe the upstream Windows x86-64 build. For this fork's milestones and native build checks, see the [Arm64 port plan](docs/ARM64.md).
 
@@ -154,7 +154,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 # 异度之刃 2 · Nintendo Switch 2 Edition
 
-**Arm64 移植准备中 · Linux 与 macOS**
+**Arm64 移植开发中 · Linux 与 macOS**
 
 下文的发行包、构建步骤和性能数据来自上游 Windows x86-64 版本。本 fork 的开发顺序、验收条件和原生编译检查见 [Arm64 移植计划](docs/ARM64.md)。
 

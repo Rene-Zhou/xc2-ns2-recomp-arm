@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "memory_copy.h"
 #include <map>
@@ -280,9 +281,49 @@ static bool accessible(uint64_t addr, uint64_t size, int required) {
                        [required](int8_t p) { return p >= 0 && (p & required) == required; });
 }
 
+// The ABI also permits runtime-provided data (e.g. a host typeinfo slot).
+// Like VirtualQuery on Windows, report readable mappings beyond our guest regions.
+static bool host_readable(uint64_t addr, uint64_t end) {
+#ifdef __APPLE__
+    while (addr < end) {
+        vm_address_t start = addr;
+        vm_size_t length = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        auto rc = vm_region_64(mach_task_self(), &start, &length, VM_REGION_BASIC_INFO_64,
+                               reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (rc != KERN_SUCCESS || start > addr || !(info.protection & VM_PROT_READ) ||
+            length <= addr - start) return false;
+        if (length >= end - start) return true;
+        addr = start + length;
+    }
+    return true;
+#else
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) return false;
+    char* line = nullptr;
+    size_t size = 0;
+    while (addr < end && getline(&line, &size, maps) != -1) {
+        unsigned long long lo, hi;
+        char permissions[5];
+        if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, permissions) != 3 || hi <= addr) continue;
+        if (lo > addr || permissions[0] != 'r') break;
+        addr = hi;
+    }
+    std::free(line);
+    std::fclose(maps);
+    return addr >= end;
+#endif
+}
+
 bool is_mapped(uint64_t addr, uint64_t size) {
+    if (!size) return true;
+    if (!addr || size > UINT64_MAX - addr) return false;
     std::lock_guard guard(lock);
-    return accessible(addr, size, PROT_READ);
+    if (containing(addr, size) != regions.end()) return accessible(addr, size, PROT_READ);
+    return host_readable(addr, addr + size);
 }
 
 bool copy_from_guest(void* dst, uint64_t addr, size_t size) {

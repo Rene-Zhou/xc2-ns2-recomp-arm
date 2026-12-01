@@ -10,6 +10,10 @@ add_library(nxrt_loader STATIC
     "${nxrt_src}/core/dispatch.cpp"
     "${nxrt_src}/core/guest_calls.cpp"
     "${nxrt_src}/core/hooks.cpp"
+    "${nxrt_src}/eh/catch_call.cpp"
+    "${nxrt_src}/eh/handlers.cpp"
+    "${nxrt_src}/eh/typeinfo.cpp"
+    "${nxrt_src}/eh/unwind.cpp"
     thread.cpp
     fs_volume_host.cpp
     "${nxrt_src}/services/fs_volume.cpp"
