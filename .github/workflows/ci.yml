@@ -32,9 +32,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Linux movie decoder dependencies
+      - name: Install Linux Vulkan and movie decoder dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y pkg-config libdav1d-dev libvorbis-dev libogg-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers pkg-config libdav1d-dev libvorbis-dev libogg-dev
       - name: Install Apple Vulkan runtime and validation
         if: runner.os == 'macOS'
         run: |
@@ -58,18 +58,18 @@ jobs:
       - name: Render and read back NVN clears and frames on Linux Arm64
         if: runner.os == 'Linux'
         run: |
-          # Keep Mesa and its Vulkan validation layer on the same Debian stable release.
-          docker run --rm -i --platform linux/arm64 -v "$RUNNER_TEMP/xc2-lift:/build:ro" \
-            -v /etc/ssl/certs:/etc/ssl/certs:ro debian:trixie-slim bash -eu <<'GPU_TEST'
-          sed -i 's#http://deb.debian.org/#https://deb.debian.org/#g' /etc/apt/sources.list.d/debian.sources
-          apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update -qq
-          apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          # Noble's validation layer predates KHR_compute_shader_derivatives. Use a
+          # newer Arm64 layer with compatible glibc/libstdc++ and the runner's Mesa driver.
+          layer="$RUNNER_TEMP/validation"
+          mkdir -p "$layer"
+          curl --fail --location --retry 3 https://deb.debian.org/debian/pool/main/v/vulkan-validationlayers/vulkan-validationlayers_1.4.309.0-1_arm64.deb -o "$layer/layer.deb"
+          echo "b81a8ada938d71a3344c52f77d94d031a2d7722fcbd066cca067c19124f312ee  $layer/layer.deb" | sha256sum -c
+          dpkg-deb -x "$layer/layer.deb" "$layer"
+          export VK_LAYER_PATH="$layer/usr/share/vulkan/explicit_layer.d"
+          export LD_LIBRARY_PATH="$layer/usr/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}"
           export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)
           test -f "$VK_DRIVER_FILES"
-          /build/nxrt_graphics_tests gfx_nvn_mask_clear
-          /build/nxrt_graphics_tests gfx_nvn_present_pass
-          /build/nxrt_graphics_tests gfx_nvn_scene_clear
-          GPU_TEST
+          ctest --test-dir "$RUNNER_TEMP/xc2-lift" --output-on-failure -R '^nvn_(mask_clear|present_pass|scene_clear)$'
       - name: Check for a Metal device on Apple Silicon
         if: runner.os == 'macOS'
         id: metal
