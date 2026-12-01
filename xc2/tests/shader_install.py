@@ -1,12 +1,58 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise both cache passes with the programs from a clean tools installation."""
+import argparse
+import filecmp
 import hashlib
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import zlib
 from pathlib import Path
+
+
+def check_package_inputs(prefix, build):
+    """Match files from the unpacked CPack archive to the commit or the locked .NET publish."""
+    repo = Path(__file__).resolve().parents[2]
+    tree = subprocess.check_output(["git", "-C", repo, "ls-tree", "-rz", "HEAD"])
+    blobs = {}
+    for entry in tree.split(b"\0"):
+        if entry:
+            metadata, name = entry.split(b"\t", 1)
+            blobs[Path(name.decode())] = metadata.split()[2].decode()
+
+    harness = Path("tools/spirv_harness")
+    dotnet = Path(shutil.which("dotnet")).resolve().parent
+    external = {Path("licenses/dotnet") / name: dotnet / name for name in ("LICENSE.txt", "ThirdPartyNotices.txt")}
+    for name in (build / "published-files.txt").read_text(encoding="utf-8-sig").splitlines():
+        external[harness / name] = build / "publish" / name
+
+    count = 0
+    for path in prefix.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"unexpected link in player archive: {path.relative_to(prefix)}")
+        if path.is_dir():
+            continue
+        name = path.relative_to(prefix)
+        if name in external:
+            if not filecmp.cmp(path, external.pop(name), shallow=False):
+                raise ValueError(f"published component differs from build output: {name}")
+        else:
+            source = name
+            if name.is_relative_to("licenses/shaders"):
+                source = Path("third_party/fefw-recomp/tools/shaders/licenses") / name.relative_to("licenses/shaders")
+            oid = blobs.get(source)
+            if not oid:
+                raise ValueError(f"file has no declared package source: {name}")
+            data = path.read_bytes()
+            header = f"blob {len(data)}\0".encode()
+            if hashlib.new("sha1" if len(oid) == 40 else "sha256", header + data).hexdigest() != oid:
+                raise ValueError(f"source in player archive differs from release commit: {name}")
+        count += 1
+    if external:
+        raise ValueError(f"missing published files: {', '.join(map(str, external))}")
+    print(f"Verified all {count} files in the unpacked tools archive.", flush=True)
 
 
 def make_archive(path):
@@ -64,5 +110,12 @@ def check(prefix, root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("--package-build", type=Path, help="verify unpacked files against Git and the .NET publish manifest")
+    args = parser.parse_args()
+    prefix = args.prefix.resolve()
+    if args.package_build:
+        check_package_inputs(prefix, args.package_build.resolve())
     with tempfile.TemporaryDirectory() as root:
-        check(Path(sys.argv[1]).resolve(), Path(root))
+        check(prefix, Path(root))

@@ -101,7 +101,25 @@ kit=$(mktemp -d)
 tar -xzf xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$kit"
 ```
 
-从空目录安装需要 Python 3.12、CMake 3.25 以上、C++20 编译器和 `patch`。设置三个绝对路径后运行：
+从空目录安装需要 Python 3.12、CMake 3.25 以上、C++20 编译器、`patch`、pkg-config 和上文列出的过场解码库。
+
+**Linux** 桌面安装需要 Vulkan 1.3 驱动、Vulkan loader 和至少一个 SDL 桌面后端。Ubuntu CI 使用以下 X11 开发包：
+
+```bash
+sudo apt-get install libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
+```
+
+Ubuntu 的 Vulkan loader 包为 `libvulkan1`，CI 使用 `mesa-vulkan-drivers`。也可以选择 Wayland，安装所在发行版提供的 `wayland-client`、`wayland-egl`、`wayland-cursor`、EGL、xkbcommon 开发文件和 `wayland-scanner`。SDL 在配置时检查可用后端。开发者手动配置无窗口构建时，可显式传入 `-DSDL_UNIX_CONSOLE_BUILD=ON`。使用 `-DNXRT_BUILD_GRAPHICS=OFF` 可关闭 Vulkan 图形后端。
+
+**macOS** 使用 Homebrew 安装 MoltenVK 和 Vulkan loader。在运行安装器及播放器的终端设置与 CI 一致的驱动和动态库路径：
+
+```bash
+brew install molten-vk vulkan-loader pkgconf dav1d libvorbis libogg
+export VK_DRIVER_FILES="$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')"
+export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib"
+```
+
+设置三个绝对路径后运行：
 
 ```bash
 python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL" \

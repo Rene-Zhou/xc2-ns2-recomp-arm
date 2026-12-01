@@ -55,8 +55,9 @@ option(NXRT_BUILD_AUDIO "Build SDL output for the retail SDK audio stream" ON)
 option(NXRT_BUILD_GRAPHICS "Build the native SDL and Vulkan presentation path" ON)
 option(NXRT_BUILD_MEDIA "Build AV1 and Vorbis support for cutscenes" ON)
 option(NXRT_BUILD_INPUT "Build SDL gamepad support in the native boot executable" ON)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    option(SDL_UNIX_CONSOLE_BUILD "Allow building without X11 or Wayland development files" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NXRT_BUILD_GRAPHICS)
+    # Audio and input can use SDL without a desktop video backend.
+    set(SDL_UNIX_CONSOLE_BUILD ON)
 endif()
 add_subdirectory("${runtime}/platform/posix" nxrt-posix)
 add_executable(xc2_boot ../src/xc2_stub.cpp ../src/xc2_boot_posix.cpp ../src/x2_opus301.cpp

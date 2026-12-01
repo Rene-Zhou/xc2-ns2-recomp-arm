@@ -117,10 +117,10 @@ jobs:
           host=desktop
           if [[ "$RUNNER_OS" == macOS ]]; then host=moltenvk; fi
           "$prefix/tools/spirv_harness/spirv_harness" --warp-tests "$RUNNER_TEMP/warp-tests" --host "$host"
-          (cd "$build" && cpack -G TGZ)
+          (cd "$build" && cpack -G TGZ && shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256)
           mkdir "$RUNNER_TEMP/installed-tools"
           tar -xzf "$build"/xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/installed-tools"
-          python3 "$GITHUB_WORKSPACE/xc2/tests/shader_install.py" "$RUNNER_TEMP/installed-tools"
+          python3 "$GITHUB_WORKSPACE/xc2/tests/shader_install.py" "$RUNNER_TEMP/installed-tools" --package-build "$build"
 
       - name: Install native window and Vulkan support on Linux
         if: runner.os == 'Linux'

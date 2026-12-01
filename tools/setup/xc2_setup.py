@@ -3046,6 +3046,7 @@ def native_build(r, kit, install, exefs, romfs, jobs):
     if not cmake:
         return r.end_step("build", started, False, "CMake 3.25 or newer is required")
     rc = r.run([cmake, "-S", kit / "xc2/recomp", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+                *(["-DSDL_UNIX_CONSOLE_BUILD=OFF"] if sys.platform == "linux" else []),
                 "-DNXRT_BUILD_GRAPHICS=ON", "-DNXRT_BUILD_MEDIA=ON", "-DNX_PYTHON=" + str(py), "-DXC2_EXEFS=" + str(install / "exefs")])
     if rc:
         return r.end_step("build", started, False, "configuring the seven-module build failed")
