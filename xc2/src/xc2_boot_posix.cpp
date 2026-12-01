@@ -20,6 +20,9 @@
 #include <string_view>
 
 extern "C" void xc2_opus301_install();
+#ifdef XC2_NATIVE_AUDIO
+extern "C" void xc2_audio301_install();
+#endif
 
 namespace {
 std::span<const ModEntry> modules;
@@ -77,6 +80,9 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
 #ifdef XC2_NATIVE_INPUT
     nxrt::services::register_npad_readers();
 #endif
+#ifdef XC2_NATIVE_AUDIO
+    if (std::getenv("XC2_301_AUDIO")) xc2_audio301_install();
+#endif
     if (std::getenv("XC2_301_OPUS")) xc2_opus301_install();
     if (!nxrt::module_link_all()) return 1;
     const auto* rtld = nxrt::module_by_name("rtld");
@@ -91,12 +97,16 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     NXLOG_I("boot", "Entering rtld at %#llx", static_cast<unsigned long long>(rtld->base()));
 #ifdef XC2_NATIVE_INPUT
     nxrt::controller::Session controllers;
-    if (controllers.open()) nxrt::svc_set_busy_hook(nxrt::controller::pump);
+    if (controllers.open()) {
+        nxrt::svc_set_busy_hook(nxrt::controller::pump);
+        nxrt::kernel::set_blocked_hook(nxrt::kernel::current_thread()->host_tid, nxrt::controller::pump);
+    }
 #endif
     nxrt::dispatch_call(ctx, rtld->base());
     const auto status = static_cast<int>(ctx->x[0] & 0xff);
     NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());
 #ifdef XC2_NATIVE_INPUT
+    nxrt::kernel::set_blocked_hook(0, nullptr);
     nxrt::svc_set_busy_hook(nullptr);
 #endif
     nxrt::kernel::main_thread_release();

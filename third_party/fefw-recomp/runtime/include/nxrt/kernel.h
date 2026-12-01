@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #ifndef _WIN32
+#include <condition_variable>
 #include <optional>
 #include <pthread.h>
 #endif
@@ -120,7 +121,11 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
+#ifndef _WIN32
+    std::condition_variable wait_cv;
+#else
     void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
+#endif
     std::weak_ptr<KThread> self;
     ~KThread() override;                // closes host_handle
     ObjType type() const override { return ObjType::Thread; }

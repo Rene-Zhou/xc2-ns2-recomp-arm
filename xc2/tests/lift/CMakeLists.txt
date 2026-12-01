@@ -24,7 +24,7 @@ set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
 add_executable(nxrt_service_tests fsp.cpp "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
-    "${runtime_tests}/test_svc_info.cpp"
+    "${runtime_tests}/test_kernel_sync.cpp" "${runtime_tests}/test_svc_info.cpp"
     "${runtime_tests}/test_ipc.cpp" "${runtime_tests}/test_svc_fs_romfs.cpp" "${runtime_tests}/test_svc_fs_volume.cpp" "${runtime_tests}/test_eh.cpp"
     "${runtime_tests}/test_eh_abi3.cpp" "${runtime_tests}/test_eh_typeinfo.cpp")
 target_include_directories(nxrt_service_tests PRIVATE "${runtime_tests}")
@@ -35,11 +35,18 @@ add_test(NAME guest_volumes COMMAND nxrt_service_tests svc_fs_volume)
 set_tests_properties(guest_volumes PROPERTIES TIMEOUT 30)
 
 if(NXRT_BUILD_AUDIO)
+    add_executable(xc2_retail_audio_test retail_audio.cpp ../../src/x2_audio301.cpp)
+    target_link_libraries(xc2_retail_audio_test PRIVATE nxrt_audio)
+    add_test(NAME retail_audio COMMAND xc2_retail_audio_test)
+    set_tests_properties(retail_audio PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy" TIMEOUT 10)
     add_executable(nxrt_audio_test audio.cpp)
     target_link_libraries(nxrt_audio_test PRIVATE nxrt_audio)
     add_test(NAME guest_audio COMMAND nxrt_audio_test)
     set_tests_properties(guest_audio PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy" TIMEOUT 10)
 endif()
+
+add_test(NAME kernel_sync COMMAND nxrt_service_tests kernel_sync)
+set_tests_properties(kernel_sync PROPERTIES TIMEOUT 90)
 
 foreach(group ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
     add_test(NAME ${group} COMMAND nxrt_service_tests ${group})

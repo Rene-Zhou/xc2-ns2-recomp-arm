@@ -6,6 +6,7 @@
 #include "nxrt/memory.h"
 #include "../../src/diag/host_thread_id.h"
 #include "../../src/kernel/thread_list.h"
+#include "../../src/kernel/kernel_internal.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -55,7 +56,7 @@ void leave_thread(void*) {
         std::lock_guard guard(state_lock);
         self->final_cpu_ticks = read_cpu_ticks(pthread_self());
         self->host_thread.reset();
-        self->exited = true;
+        detail::thread_mark_exited(*self);
         self.reset();
     }
     finished.notify_all();
@@ -159,6 +160,7 @@ void kernel_reset() {
             return;
         }
     }
+    detail::sync_reset();
     detail::forget_threads();
     handles_reset();
 }

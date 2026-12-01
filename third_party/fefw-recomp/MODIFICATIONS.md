@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: Ported Horizon wait queues, address arbitration, events and their SVC handlers to POSIX condition variables. Thread exit and SDL event pumping also wake or service blocked guest threads.
 - 2026-12-01: Linux and macOS share the process, memory and resource information SVCs. Thread tick queries use each guest thread's host CPU time and retain the last value after exit.
 - 2026-12-01: Open IPC sessions retain their lock and domain counter through handle-table teardown on macOS and Linux.
 - Linux and macOS run the shared HIPC/CMIF service manager and filesystem service. RomFS reads use the host volume backend for positioned reads; the shared image builder and file-read diagnostic ring also build on POSIX.

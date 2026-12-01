@@ -136,6 +136,7 @@ void svc_init() {
         svc_register_memory_group();
         svc_register_ipc_group();
         svc_register_info_group();
+        svc_register_sync_group();
 #ifdef _WIN32
         svc_register_thread_group();
 #else
