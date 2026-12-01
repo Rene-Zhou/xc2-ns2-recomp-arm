@@ -152,8 +152,9 @@ bool release(uint64_t addr) {
 // Locate an entire free guest window even if libmalloc or dyld has split the
 // usual candidates. The subsequent fixed allocation checks the result again.
 bool reserve_darwin_alias_gap() {
-    const uint64_t limit = kMainBase;
+    constexpr uint64_t limit = kMainBase;
     uint64_t candidate = 0x0800000000ull;
+    uint64_t best_addr = 0, best_size = 0;
     while (candidate <= limit - kAliasSize) {
         vm_address_t address = candidate;
         vm_size_t length = 0;
@@ -164,12 +165,23 @@ bool reserve_darwin_alias_gap() {
                                         VM_REGION_BASIC_INFO_64,
                                         reinterpret_cast<vm_region_info_t>(&info), &count, &object);
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-        if (rc != KERN_SUCCESS && rc != KERN_INVALID_ADDRESS) return false;
-        if (rc == KERN_INVALID_ADDRESS || address >= candidate + kAliasSize) {
-            if (map_exact(candidate, kAliasSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
+        if (rc != KERN_SUCCESS && rc != KERN_INVALID_ADDRESS) {
+            std::fprintf(stderr, "nxrt: vm_region_64 at 0x%llx: %s\n",
+                         (unsigned long long)candidate, mach_error_string(rc));
+            break;
+        }
+        const uint64_t end = rc == KERN_INVALID_ADDRESS ? limit : std::min<uint64_t>(address, limit);
+        if (end > candidate) {
+            const uint64_t gap = end - candidate;
+            if (gap >= kAliasSize &&
+                map_exact(candidate, kAliasSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
                 alias_window = candidate;
                 alias_guard = true;
                 return true;
+            }
+            if (gap > best_size && gap >= kAllocGranularity) {
+                best_addr = candidate;
+                best_size = gap;
             }
         }
         if (rc == KERN_INVALID_ADDRESS || address >= limit || length >= limit - address) break;
@@ -177,6 +189,13 @@ bool reserve_darwin_alias_gap() {
         if (next <= candidate) break;
         candidate = next;
     }
+    if (best_addr && map_exact(best_addr, kAllocGranularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
+        munmap(reinterpret_cast<void*>(best_addr), kAllocGranularity);
+        alias_window = best_addr;
+        return true;
+    }
+    std::fprintf(stderr, "nxrt: largest eligible alias gap at 0x%llx, 0x%llx bytes\n",
+                 (unsigned long long)best_addr, (unsigned long long)best_size);
     return false;
 }
 #endif
