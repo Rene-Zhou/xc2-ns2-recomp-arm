@@ -55,7 +55,7 @@ jobs:
         run: |
           # Noble's validation layer predates the compute derivatives extension offered by its updated Mesa driver.
           docker run --rm --platform linux/arm64 -v "$RUNNER_TEMP/xc2-lift:/build:ro" ubuntu:26.04 \
-            bash -ec 'apt-get update -qq && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && /build/nxrt_mask_clear_test gfx_nvn_mask_clear'
+            bash -ec 'apt-get update -qq && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json) && test -f "$VK_DRIVER_FILES" && /build/nxrt_mask_clear_test gfx_nvn_mask_clear'
       - name: Check for a Metal device on Apple Silicon
         if: runner.os == 'macOS'
         id: metal

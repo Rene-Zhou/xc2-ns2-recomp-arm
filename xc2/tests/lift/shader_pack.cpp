@@ -3,6 +3,7 @@
 #include "nxrt/config.h"
 #include <chrono>
 #include <cstdlib>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <thread>
