@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: The native shader cache validates candidate pack frames before promotion and preserves records available only in the active pack. Corrupt packed SPIR-V falls back to loose data when available.
 - 2026-12-01: POSIX hosts register the HID sampler and Horizon time services. The sampler stops at player exit, and service writers hold the shared-memory view through guest mapping changes. Calendar conversion uses host timezone transitions on macOS and Linux.
 - 2026-12-01: POSIX players execute NVN command lists on Vulkan, including GPU memory pools, texture uploads, shaders, draw/compute replay, presentation, TAAU and spatial/HDR passes. Portable snapshot-based write tracking detects changes through guest aliases. Thread diagnostics, counters and the frame watchdog use native host APIs. The main thread services window events during blocking sleeps.
 - 2026-12-01: Native hosts decode Switch 2 AV1 video with dav1d and Vorbis audio with libvorbis. The player delivers decoder signals at guest SVC calls and marks written frame textures for GPU upload.
