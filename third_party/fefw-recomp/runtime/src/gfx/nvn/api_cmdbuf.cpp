@@ -292,7 +292,7 @@ size_t nvnCommandBufferGetControlMemoryFree(const NVNcommandBuffer* c) { const C
 
 // Pooled uninitialized byte buffer for CmdList (nvn_cmd.h): recycles buffers across recording / replay threads so
 // guest-83 avoids malloc/free heap contention and per-record std::vector zero-fills across ~45k commands/frame.
-namespace {
+namespace be {
 struct CmdBufPool {
     std::mutex mu;
     struct Entry { uint8_t* ptr; size_t cap; };
@@ -302,16 +302,18 @@ struct CmdBufPool {
         free_list.clear();
     }
 };
-CmdBufPool& cmd_buf_pool() {
-    static CmdBufPool p;
-    return p;
+// Command handles can release their last buffer during global teardown.
+static const std::shared_ptr<CmdBufPool>& cmd_buf_pool() {
+    static const auto pool = std::make_shared<CmdBufPool>();
+    return pool;
 }
 }  // namespace
 
 void be::CmdBytes::reserve(size_t need) {
     if (need <= cap) return;
     if (!ptr) {
-        CmdBufPool& pool = cmd_buf_pool();
+        if (!owner) owner = cmd_buf_pool();
+        CmdBufPool& pool = *owner;
         std::lock_guard<std::mutex> lk(pool.mu);
         for (size_t i = pool.free_list.size(); i-- > 0;) {
             if (pool.free_list[i].cap >= need) {
@@ -333,7 +335,7 @@ void be::CmdBytes::reserve(size_t need) {
 void be::CmdBytes::release() {
     if (!ptr) return;
     if (cap >= 16384 && cap <= (4u << 20)) {
-        CmdBufPool& pool = cmd_buf_pool();
+        CmdBufPool& pool = *owner;
         std::lock_guard<std::mutex> lk(pool.mu);
         if (pool.free_list.size() < 64) {
             pool.free_list.push_back({ptr, cap});

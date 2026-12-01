@@ -532,33 +532,13 @@ NVNtextureAddress nvnTextureGetTextureAddress(const NVNtexture* texture) {
     return pool ? pool->gpu_base + static_cast<uint64_t>(t->b.offset) : 0;
 }
 
-void fill_sparse_layout(const TextureBuilderInfo& b, NVNtextureSparseTileLayout* layout) {
-    if (!layout) return;
-    std::memset(layout, 0, sizeof *layout);
-    int shape[3];
-    if (!be::sparse_tile_shape(b.target, format_info(b.format), shape)) return;
-    layout->tileWidth = shape[0];
-    layout->tileHeight = shape[1];
-    layout->tileDepth = shape[2];
-    // Word 0: how many levels, from the base, are whole sparse tiles (NVN numTiledLevels); the smaller levels form the mip tail.
-    // Games size per-level tile tables by it (Mario Kart World's virtual textures index level 0's entry unconditionally).
-    const bool is3d = b.target == NVN_TEXTURE_TARGET_3D;
-    int tiled = 0;
-    for (int l = 0; l < (b.levels > 0 ? b.levels : 1); ++l) {
-        const int w = b.width >> l, h = b.height >> l, d = is3d ? (b.depth >> l) : 1;
-        if (w < shape[0] || h < shape[1] || (is3d && d < shape[2])) break;
-        ++tiled;
-    }
-    layout->numTiledLevels = tiled;
-}
-
 void nvnTextureGetSparseTileLayout(const NVNtexture* texture, NVNtextureSparseTileLayout* layout) {
     const Texture* t = tex_of(texture);
     if (!t) {
         if (layout) std::memset(layout, 0, sizeof *layout);
         return;
     }
-    fill_sparse_layout(t->b, layout);
+    be::fill_sparse_layout(t->b, layout);
 }
 
 void nvnTextureWriteTexels(const NVNtexture* texture, const NVNtextureView* view, const NVNcopyRegion* region, const void* data) {
@@ -659,37 +639,6 @@ uint64_t nvnTextureGetDebugID(const NVNtexture* texture) {
     return t ? t->id : 0;
 }
 
-// ---- builder queries that need the layout (the rest of the builder is in api_texture_builder.cpp) -----------------------
-size_t nvnTextureBuilderGetStorageSize(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.storage_size) : 0;
-}
-
-size_t nvnTextureBuilderGetStorageAlignment(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.alignment) : 0;
-}
-
-NVNstorageClass nvnTextureBuilderGetStorageClass(const NVNtextureBuilder* builder) {
-    (void)builder;
-    return 0;
-}
-
-void nvnTextureBuilderGetSparseTileLayout(const NVNtextureBuilder* builder, NVNtextureSparseTileLayout* layout) {
-    if (!builder) {
-        if (layout) std::memset(layout, 0, sizeof *layout);
-        return;
-    }
-    fill_sparse_layout(decode(builder), layout);
-}
-
-size_t nvnTextureBuilderGetZCullStorageSize(const NVNtextureBuilder* builder) {
-    (void)builder;
-    return 0;
-}
-
 }  // namespace
 
 void register_api_texture() {
@@ -724,11 +673,7 @@ void register_api_texture() {
     NVN_REG(nvnTextureGetStorageSize);
     NVN_REG(nvnTextureCompare);
     NVN_REG(nvnTextureGetDebugID);
-    NVN_REG(nvnTextureBuilderGetStorageSize);
-    NVN_REG(nvnTextureBuilderGetStorageAlignment);
-    NVN_REG(nvnTextureBuilderGetStorageClass);
-    NVN_REG(nvnTextureBuilderGetSparseTileLayout);
-    NVN_REG(nvnTextureBuilderGetZCullStorageSize);
+    register_api_texture_layout();
 }
 
 }  // namespace nxrt::nvn

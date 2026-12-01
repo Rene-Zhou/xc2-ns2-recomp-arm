@@ -28,6 +28,7 @@ void register_api_cmd_work(bool (*debug_labels)() = nullptr);
 // Host-side families that talk to the GPU layer only through nvn_gpu.h.
 void register_api_device();         // Device, Queue, Sync, Event, Window (api_device.cpp)
 void register_api_memory();         // MemoryPool, Buffer, TexturePool, SamplerPool (api_memory.cpp)
+void register_api_texture_layout(); // Storage size, alignment and sparse tile layout
 void register_api_texture();        // Texture and the builder functions that need the layout (api_texture.cpp)
 void register_api_program(PrewarmProgram prewarm = nullptr);        // Program (api_program.cpp)
 void register_api_dlss();           // NVN2 DLSS network, builder, parameters and nvnCommandBufferEvaluateDlss (api_dlss.cpp)

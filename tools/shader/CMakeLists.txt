@@ -94,6 +94,8 @@ install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 set(vendor third_party/fefw-recomp)
 set(nxrt_root "${repo}/${vendor}/runtime")
 include("${nxrt_root}/platform/posix/sources.cmake")
+install(DIRECTORY "${nxrt_root}/../tools/tiling/include" "${nxrt_root}/../tools/tiling/licenses"
+    DESTINATION "${vendor}/tools/tiling")
 foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources nxrt_graphics_sources nxrt_platform_sources nxrt_shader_cache_sources nxrt_nvn_sources)
     file(RELATIVE_PATH relative "${repo}" "${source}")
     cmake_path(GET relative PARENT_PATH directory)

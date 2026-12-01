@@ -91,6 +91,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     nxrt::nvn::register_api_builders();
     nxrt::nvn::register_api_cmdbuf();
     nxrt::nvn::register_api_texture_builder();
+    nxrt::nvn::register_api_texture_layout();
     nxrt::nvn::register_api_sampler();
     nxrt::nvn::register_api_cmd_state();
     nxrt::nvn::register_api_cmd_work();

@@ -23,6 +23,7 @@
 // layout byte; Wonder docs/nvn/TILING.md (MIT) and runtime/src/nvn/nvn_texture_layout.cpp for the level and alignment rules.
 // No code was copied.
 #include "nvn_texture_layout.h"
+#include <cstring>
 #include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nxrt/log.h"
@@ -268,6 +269,26 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     }
     out.valid = true;
     return out;
+}
+
+void fill_sparse_layout(const TextureBuilderInfo& b, NVNtextureSparseTileLayout* layout) {
+    if (!layout) return;
+    std::memset(layout, 0, sizeof *layout);
+    int shape[3];
+    if (!sparse_tile_shape(b.target, format_info(b.format), shape)) return;
+    layout->tileWidth = shape[0];
+    layout->tileHeight = shape[1];
+    layout->tileDepth = shape[2];
+    // Word 0: how many levels, from the base, are whole sparse tiles (NVN numTiledLevels); the smaller levels form the mip tail.
+    // Games size per-level tile tables by it (Mario Kart World's virtual textures index level 0's entry unconditionally).
+    const bool is3d = b.target == NVN_TEXTURE_TARGET_3D;
+    int tiled = 0;
+    for (int l = 0; l < (b.levels > 0 ? b.levels : 1); ++l) {
+        const int w = b.width >> l, h = b.height >> l, d = is3d ? (b.depth >> l) : 1;
+        if (w < shape[0] || h < shape[1] || (is3d && d < shape[2])) break;
+        ++tiled;
+    }
+    layout->numTiledLevels = tiled;
 }
 
 }  // namespace nxrt::nvn::be

@@ -74,6 +74,10 @@ set(nxrt_graphics_sources
     "${nxrt_root}/src/gfx/vk_device.cpp"
     "${nxrt_root}/src/gfx/vma_impl.cpp")
 set(nxrt_nvn_sources
+    "${nxrt_root}/../tools/tiling/src/tegra_tiling.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_format.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_texture_layout.cpp"
+    "${nxrt_root}/src/gfx/nvn/api_texture_layout.cpp"
     "${nxrt_root}/src/gfx/nvn/api_texture_builder.cpp"
     "${nxrt_root}/src/gfx/nvn/api_sampler.cpp"
     "${nxrt_root}/src/gfx/nvn/api_cmd_state.cpp"

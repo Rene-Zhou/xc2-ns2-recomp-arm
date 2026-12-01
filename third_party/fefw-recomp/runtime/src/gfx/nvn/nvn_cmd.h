@@ -9,6 +9,7 @@
 // copied by value (raw bytes of the guest object), because the game reuses its structs right after the call. Memory
 // addresses (NVNbufferAddress) are stored as given; the replay resolves them against the pool registry at submit time.
 #pragma once
+#include <memory>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -123,7 +124,9 @@ void cmdmem_charge(CommandBuffer* cb, Op op, uint32_t blob_size);
 
 // Pooled uninitialized byte buffer for CmdList: avoids per-record std::vector zero-fill (double-writing every byte of ~45k
 // commands/frame on the guest thread) and recycles >=32 KiB buffers across CmdLists to avoid malloc/free heap contention.
+struct CmdBufPool;
 struct CmdBytes {
+    std::shared_ptr<CmdBufPool> owner;
     uint8_t* ptr = nullptr;
     size_t len = 0;
     size_t cap = 0;
