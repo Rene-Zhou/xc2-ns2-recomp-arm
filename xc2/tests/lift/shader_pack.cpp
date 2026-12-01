@@ -102,10 +102,12 @@ bool run(const fs::path& root) {
 }
 }
 
+bool shader_pack_recovery(const std::filesystem::path& root);
+
 int main() {
     auto pattern = (fs::temp_directory_path() / "xc2-shader-pack-XXXXXX").string();
     if (!mkdtemp(pattern.data())) return 1;
-    const bool ok = run(pattern) && capture_program(pattern);
+    const bool ok = run(pattern) && shader_pack_recovery(pattern) && capture_program(pattern);
     fs::remove_all(pattern);
     return ok ? 0 : 1;
 }
