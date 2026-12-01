@@ -59,8 +59,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           # Noble's validation layer predates the compute derivatives extension offered by its updated Mesa driver.
-          docker run --rm --platform linux/arm64 -v "$RUNNER_TEMP/xc2-lift:/build:ro" ubuntu:26.04 \
-            bash -ec 'sed -i -E "s|http://(archive|security).ubuntu.com/ubuntu/?|https://ports.ubuntu.com/ubuntu-ports|g; s|http://ports.ubuntu.com|https://ports.ubuntu.com|g" /etc/apt/sources.list.d/ubuntu.sources && apt-get -o Acquire::Retries=3 update -qq && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json) && test -f "$VK_DRIVER_FILES" && /build/nxrt_graphics_tests gfx_nvn_mask_clear && /build/nxrt_graphics_tests gfx_nvn_present_pass && /build/nxrt_graphics_tests gfx_nvn_scene_clear'
+          docker run --rm -i --platform linux/arm64 -v "$RUNNER_TEMP/xc2-lift:/build:ro" \
+            -v /etc/ssl/certs:/etc/ssl/certs:ro ubuntu:26.04 bash -eu <<'GPU_TEST'
+          sed -Ei 's#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://ports.ubuntu.com/ubuntu-ports/#g; s#http://ports\.ubuntu\.com#https://ports.ubuntu.com#g' /etc/apt/sources.list.d/ubuntu.sources
+          apt-get -o Acquire::Retries=3 update -qq
+          apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "$VK_DRIVER_FILES"
+          /build/nxrt_graphics_tests gfx_nvn_mask_clear
+          /build/nxrt_graphics_tests gfx_nvn_present_pass
+          /build/nxrt_graphics_tests gfx_nvn_scene_clear
+          GPU_TEST
       - name: Check for a Metal device on Apple Silicon
         if: runner.os == 'macOS'
         id: metal

@@ -115,7 +115,7 @@ private:
         desc.device = player.device_.get();
         desc.renderer = player.renderer_.get();
         desc.limiter = &player.limiter_;
-        desc.keep_aspect = nxrt::config_get_bool("gfx", "keep_aspect", true);
+        desc.keep_aspect = true;
         desc.register_entry_points = false;
 #ifdef XC2_NATIVE_MEDIA
         desc.movie_tick = nxrt::media::movie_tick;
