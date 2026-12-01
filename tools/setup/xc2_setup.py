@@ -18,10 +18,12 @@ Nothing is written into the dump; the romfs is linked, never copied.
 """
 import argparse
 import collections
+import csv
 import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -1208,7 +1210,7 @@ def link_inputs_hash(repo, install, rtlib, lift_state, cpu_var):
     return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
 
 
-def shader_inputs_hash(repo, install):
+def shader_input_components(repo, install, native=False):
     """Content hash covering bf2.ard, the shader translator (spirv_harness + Ryujinx DLLs), and cache scripts."""
     repo = Path(repo)
     install = Path(install)
@@ -1225,6 +1227,7 @@ def shader_inputs_hash(repo, install):
                 continue
             if n == "spirv_harness" or n.endswith((".dll", ".exe", ".json", ".so", ".dylib")):
                 pairs.append(("harness/" + f.name, f))
+    harness_hash = _hash_named_files(pairs) if native else None
     for sdir in (repo / "tools" / "shader-cache", repo / "tools" / "shader" / "cache"):
         if sdir.is_dir():
             for f in sorted(sdir.glob("*.py")):
@@ -1239,7 +1242,24 @@ def shader_inputs_hash(repo, install):
     }
     if sys.platform == "darwin":
         payload["profile"] = "moltenvk"
+    if native:
+        payload["translator"] = harness_hash
+    return payload
+
+
+def shader_inputs_hash(repo, install):
+    payload = shader_input_components(repo, install)
     return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+
+def native_shader_archive(archive, previous):
+    # Detect same-size changes anywhere in bf2.ard. Reuse the full digest on a
+    # repeated setup of the same unmodified file.
+    st = archive.stat()
+    identity = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    if isinstance(previous, dict) and previous.get("identity") == identity and previous.get("sha256"):
+        return previous
+    return {"identity": identity, "sha256": sha256_of(archive)}
 
 
 def prefill_inputs_hash(shader_hash):
@@ -2201,6 +2221,64 @@ def launch_env(install):
     return dict(GAME_ENV)
 
 
+NATIVE_ARCHIVE_BLOCKS = 12154  # Includes 22 untranslatable slices; all hashes identify archive provenance.
+NATIVE_ARCHIVE_PROGRAMS = 12132
+NATIVE_RUNTIME_PROGRAMS = 5
+
+
+def native_manifest_hashes(path):
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            rows = csv.DictReader(stream, delimiter="\t", quoting=csv.QUOTE_NONE)
+            return {key for row in rows if re.fullmatch("[0-9a-f]{16}", key := row.get("code_sha1_16") or "")}
+    except FileNotFoundError:
+        return set()
+
+
+class NativeShaderCoverage:
+    def __init__(self, repo, install, spirv):
+        self.stored, self.archive, seen = set(), set(), set()
+        self.read_error = ""
+        self.rendered = False
+        try:
+            if (spirv / "results.tsv").is_file():
+                tool = first_file(repo / "tools/shader/cache/build_cache.py", repo / "tools/shader-cache/build_cache.py")
+                self.stored = runpy.run_path(str(tool))["cached"](spirv, preserve_pack=True)
+            self.archive = native_manifest_hashes(install / "build/shader-cache/blocks/manifest.tsv")
+            seen = native_manifest_hashes(install / "build/missing/manifest.tsv")
+        except (OSError, ValueError, csv.Error) as error:
+            self.read_error = "cannot read native shader coverage: " + str(error)
+        marker = install / "build/prefilled"
+        if marker.is_file():
+            # New markers retain the evidence when the operator clears the temporary capture directory.
+            try:
+                record = json.loads(marker.read_text(encoding="utf-8"))
+                hashes = record.get("runtime_hashes") if isinstance(record, dict) else None
+                if (isinstance(hashes, list) and record.get("rendered") is True
+                        and all(isinstance(h, str) and re.fullmatch("[0-9a-f]{16}", h) for h in hashes)):
+                    seen.update(hashes)
+                    self.rendered = True
+            except (OSError, ValueError):
+                pass  # Earlier installations used a plain-text block count.
+        self.archive_count = len(self.stored & self.archive)
+        requested = seen - self.archive
+        self.runtime = self.stored & requested
+        self.missing = requested - self.stored
+
+    def incomplete(self):
+        if self.read_error:
+            return self.read_error
+        if len(self.archive) < NATIVE_ARCHIVE_BLOCKS:
+            return "retail archive manifest covers %d/%d shader blocks" % (len(self.archive), NATIVE_ARCHIVE_BLOCKS)
+        if self.missing:
+            return "prefill lacks translations for %d observed runtime-only shader(s)" % len(self.missing)
+        if self.archive_count < NATIVE_ARCHIVE_PROGRAMS or len(self.runtime) < NATIVE_RUNTIME_PROGRAMS:
+            return ("retail 3.0.1 cache coverage: %d/%d archive translations and %d/%d "
+                    "observed runtime-only translations; resume cache preparation to continue"
+                    % (self.archive_count, NATIVE_ARCHIVE_PROGRAMS, len(self.runtime), NATIVE_RUNTIME_PROGRAMS))
+        return ""
+
+
 def step_shaders_package(r, repo, install, py, jobs, native=False):
     """Translate the game's shaders into the cache the runtime reads.
 
@@ -2211,7 +2289,7 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
 
     The shader cache is append-only (12,137 complete programs = 12,132 from bf2.ard + 5 runtime-generated prefill
     blocks). When the shader translator changes, existing archive shaders are refreshed in-place (--refresh) without
-    deleting the cache, and any stale spirv.preload.pack is explicitly dropped so the runtime rebuilds it.
+    deleting the cache. Native installations retain packed shaders and fingerprint refreshed rows.
     """
     started = r.step("shaders")
     spirv = install / "shader_cache" / "spirv"
@@ -2219,13 +2297,32 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
     # Two halves, two markers: results.tsv says the archive was walked, "prefilled" says the headless run named what no
     # file contains. They are separate on purpose - a setup that dies between them used to look finished (12,132 in the
     # cache, 5 missing, black title) and every later setup skipped the step entirely.
-    scanned = (spirv / "results.tsv").is_file() and any(spirv.glob("*.spv"))
+    packed = spirv.with_suffix(".preload.pack").is_file()
+    scanned = (spirv / "results.tsv").is_file() and (any(spirv.glob("*.spv")) or (native and packed))
     prefilled = install / "build" / "prefilled"
     sig = runtime_signature(install / "xc2_boot") if native else install_runtime_signature(install, repo)
     prefill_stamp = install / "build" / "prefill-stamp.json"
 
     manifest = load_install_manifest(install)
-    want_shaders = shader_inputs_hash(repo, install)
+    components = shader_input_components(repo, install, native=native)
+    harness_hash = components.pop("translator", None)
+    legacy_hash = _sha256_bytes(json.dumps(components, sort_keys=True).encode("utf-8"))
+    want_shaders = legacy_hash
+    translator_changed = False
+    if native:
+        archive = install / "romfs" / "bf2.ard"
+        if not archive.is_file():
+            return r.end_step("shaders", started, False, "no bf2.ard under " + str(archive.parent))
+        archive_state = native_shader_archive(archive, manifest.get("native_shader_archive"))
+        translator = {"tools": harness_hash, "profile": components.get("profile", "desktop")}
+        previous = manifest.get("native_shader_translator")
+        translator_changed = (previous != translator if previous is not None
+                              else manifest.get("shaders") != legacy_hash)
+        # The old combined stamp proves matching translator inputs on first upgrade.
+        inputs = {"archive": archive_state["sha256"], "translator": translator, "scripts_and_tools": components["tools"]}
+        want_shaders = _sha256_bytes(json.dumps(inputs, sort_keys=True).encode("utf-8"))
+        manifest["native_shader_archive"] = archive_state
+        manifest["native_shader_translator"] = translator
     want_prefill = prefill_inputs_hash(want_shaders)
     prev_shaders = manifest.get("shaders")
     prev_prefill = manifest.get("prefill")
@@ -2243,8 +2340,13 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
 
     need_refresh = scanned and (prev_shaders != want_shaders)
     if native:
+        coverage = NativeShaderCoverage(repo, install, spirv)
+        if scanned and not need_refresh and (len(coverage.archive) < NATIVE_ARCHIVE_BLOCKS
+                                             or coverage.archive_count < NATIVE_ARCHIVE_PROGRAMS):
+            scanned = False  # Regenerate the archive manifest and fill any missing translations.
         prefill_stale = prefilled.is_file() and (
-            need_refresh or prev_prefill != want_prefill or not link_stamp_matches(prefill_stamp, sig))
+            not coverage.rendered or coverage.incomplete() or need_refresh or prev_prefill != want_prefill
+            or not link_stamp_matches(prefill_stamp, sig))
     elif prev_prefill is not None:
         prefill_stale = prefilled.is_file() and (prev_prefill != want_prefill or need_refresh)
     else:
@@ -2269,7 +2371,9 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
         if not ard.is_file():
             return r.end_step("shaders", started, False, "no bf2.ard under " + str(install / "romfs"))
         n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
-        if need_refresh:
+        if need_refresh and native and not translator_changed:
+            r.log("  scanning the archive for new or changed shader blocks")
+        elif need_refresh:
             r.log("  shader translator or archive changed; re-translating archive shaders in-place (append-only; takes about as long as first-time setup)")
         else:
             r.log("  reading the archive and translating what the cache lacks; this is the long step")
@@ -2285,7 +2389,9 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
 
         cmd = [str(py), str(tool), "--ard", str(ard), "--cache", str(spirv), "--harness", str(harness),
                "--work", str(install / "build" / "shader-cache"), "--jobs", str(n), "--no-val"]
-        if need_refresh:
+        if native:
+            cmd.append("--preserve-pack")
+        if need_refresh and (not native or translator_changed):
             cmd.append("--refresh")
         rc = r.run(cmd, cwd=repo, on_line=keep)
         if rc != 0:
@@ -2294,7 +2400,7 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
                 r.log("  | " + ln.rstrip()[:300])
             return r.end_step("shaders", started, False, "the shader chain failed (exit %d); see the lines above" % rc)
         r.log("  %d shader(s) from the archive" % len(list(spirv.glob("*.spv"))))
-        if need_refresh:
+        if need_refresh and not native:
             # spirv.preload.pack is read before loose .spv files; explicitly drop it after refreshing shaders.
             drop_preload_pack(r, spirv)
         manifest["shaders"] = want_shaders
@@ -2330,7 +2436,7 @@ def step_shaders_package(r, repo, install, py, jobs, native=False):
         prefill_stamp.parent.mkdir(parents=True, exist_ok=True)
         prefill_stamp.write_text(json.dumps(sig), encoding="utf-8")
     exe = install / ("xc2_boot" if native else "xc2_boot.exe")
-    if exe.is_file() and programs.is_file():
+    if not native and exe.is_file() and programs.is_file():
         patched = install / "build" / "exefs-patched"
         exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
         env = launch_env(install)
@@ -2530,6 +2636,13 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         r.log("  prefill: the ExeFS at %s is missing %s" % (exefs_dir, ", ".join(absent)))
         return "the ExeFS the prefill loads from is incomplete (%s missing in %s)" % (", ".join(absent), exefs_dir)
     if native:
+        before = NativeShaderCoverage(repo, install, spirv)
+        if before.read_error:
+            return before.read_error
+        if before.stored - before.archive - before.runtime and len(before.runtime) < NATIVE_RUNTIME_PROGRAMS:
+            # A previously installed shader is a cache hit and would never be dumped as missing.
+            # Record the game's actual requests so unrelated entries from another cache cannot count.
+            env["NXRT_NVN_DUMP_ALL"] = "1"
         r.log("  prefill: starting the headless runtime; close the session with Ctrl+C when ready")
     else:
         r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
@@ -2606,6 +2719,21 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         errfile.close()
     blocks = sorted(missing.glob("code_*.bin"))
     r.log("  prefill: collected %d block(s)" % len(blocks))
+
+    def finish_prefill(note):
+        if native:
+            coverage = NativeShaderCoverage(repo, install, spirv)
+            remaining = sum(block.stem[5:] not in coverage.stored for block in blocks)
+            if remaining:
+                return "prefill left %d runtime shader(s) untranslated" % remaining
+            if why := coverage.incomplete():
+                return why
+            note = json.dumps({"rendered": True, "runtime_hashes": sorted(coverage.runtime)})
+        if why := retype_ds_samplers(r, repo, py, spirv, log, native=native):
+            return why
+        prefilled.write_text(note + "\n", encoding="utf-8")
+        return ""
+
     incomplete = ""
     if native and finished != 0:
         incomplete = "native runtime prefill failed: " + (prefill_stderr_reason(errlog) or exit_text(finished))
@@ -2635,26 +2763,20 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
             # "after 40 s", which reads like a timeout and hides that it crashed on start-up (issue #75).
             ran = max(0.0, time.time() - started_wait)
             return "the headless prefill %s after %.0f s without naming a block: %s" % (how, ran, short or reason[:96] or hint[:96])
-        retype_ds_samplers(r, repo, py, spirv, log)
-        prefilled.write_text("0 collected: nothing was missing\n", encoding="utf-8")
-        return ""
+        return finish_prefill("0 collected: nothing was missing")
     n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
-    rc = r.run([str(py), str(first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")), "--blocks", str(missing),
-                "--cache", str(spirv), "--harness", str(harness), "--jobs", str(n), "--no-val"], cwd=repo,
-               on_line=shader_progress(r))
+    cmd = [str(py), str(first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")),
+           "--blocks", str(missing), "--cache", str(spirv), "--harness", str(harness), "--jobs", str(n), "--no-val"]
+    if native:
+        cmd.append("--preserve-pack")
+    rc = r.run(cmd, cwd=repo, on_line=shader_progress(r))
     if rc != 0:
         return "the collected shader blocks did not translate (exit %d)" % rc
-    if native:
-        remaining = [block.stem[5:] for block in blocks if not (spirv / (block.stem[5:] + ".spv")).is_file()]
-        if remaining:
-            return "prefill left %d runtime shader(s) untranslated" % len(remaining)
-        if incomplete:
-            return incomplete
-    retype_ds_samplers(r, repo, py, spirv, log)
-    prefilled.write_text("%d collected and translated\n" % len(blocks), encoding="utf-8")
-    return ""
+    if incomplete:
+        return incomplete
+    return finish_prefill("%d collected and translated" % len(blocks))
 
-def retype_ds_samplers(r, repo, py, spirv, log):
+def retype_ds_samplers(r, repo, py, spirv, log, native=False):
     """Retype the stencil-plane samplers the prefill's ds_debug lines named (format-07753).
 
     A cache translated from the archive alone declares those samplers as float while the runtime binds an S8_UINT
@@ -2666,9 +2788,14 @@ def retype_ds_samplers(r, repo, py, spirv, log):
     if not patch.is_file():
         r.log("  prefill: no tools/shader/patch_ds_samplers.py in the package; stencil samplers stay as they are")
         return
-    rc = r.run([str(py), str(patch), "--cache", str(spirv), "--log", str(log)], cwd=repo)
+    cmd = [str(py), str(patch), "--cache", str(spirv), "--log", str(log)]
+    if native:
+        cmd.append("--preserve-pack")
+    rc = r.run(cmd, cwd=repo)
     if rc == 0:
         r.log("  prefill: stencil-plane samplers retyped from the ds_debug lines")
+    elif native and rc != 3:
+        return "updating the native stencil-plane shader cache failed (exit %d); see the setup log" % rc
     else:
         r.log("  prefill: no stencil sampler needed retyping (exit %d)" % rc)
 

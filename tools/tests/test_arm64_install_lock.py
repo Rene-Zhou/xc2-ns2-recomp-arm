@@ -90,12 +90,13 @@ class InstallationLockTest(unittest.TestCase):
             self.assert_busy([sys.executable, self.player])
             with mock.patch.dict(os.environ, TEST_INSTALL_LOCK_FD=str(runner.pass_fds[0])):
                 note = setup.prefill_package(runner, kit, install, py, Path("spirv_harness"), install / "spirv")
-            self.assertFalse(note, note)
-            return True
+            self.assertIn("archive manifest covers 0/", note)
+            self.assertIn("first frame", (install / "setup/prefill.log").read_text())
+            return False
 
         args = [str(SETUP), "--prepare-cache", "--install", str(self.install), "--repo", str(self.install)]
         with mock.patch.object(sys, "argv", args), mock.patch.object(setup, "step_shaders_package", run_prefill):
-            self.assertEqual(setup.native_setup(), 0)
+            self.assertEqual(setup.native_setup(), 1)
 
 
 if __name__ == "__main__":
