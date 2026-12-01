@@ -51,13 +51,13 @@ jobs:
           cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++ -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON -DSDL_UNIX_CONSOLE_BUILD=ON
           python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
           cmake --build "$build" --parallel 2
-          ctest --test-dir "$build" --output-on-failure -E '^nvn_mask_clear$'
-      - name: Render and read back NVN clears on Linux Arm64
+          ctest --test-dir "$build" --output-on-failure -E '^nvn_(mask_clear|present_pass)$'
+      - name: Render and read back NVN clears and frames on Linux Arm64
         if: runner.os == 'Linux'
         run: |
           # Noble's validation layer predates the compute derivatives extension offered by its updated Mesa driver.
           docker run --rm --platform linux/arm64 -v "$RUNNER_TEMP/xc2-lift:/build:ro" ubuntu:26.04 \
-            bash -ec 'apt-get update -qq && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json) && test -f "$VK_DRIVER_FILES" && /build/nxrt_mask_clear_test gfx_nvn_mask_clear'
+            bash -ec 'apt-get update -qq && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json) && test -f "$VK_DRIVER_FILES" && /build/nxrt_graphics_tests gfx_nvn_mask_clear && /build/nxrt_graphics_tests gfx_nvn_present_pass'
       - name: Check for a Metal device on Apple Silicon
         if: runner.os == 'macOS'
         id: metal
@@ -67,9 +67,9 @@ jobs:
           if [[ "$count" = 0 ]]; then
             echo 'MoltenVK rendering awaits an Apple Silicon machine with a Metal device. This runner exposed none.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Render and read back NVN clears on MoltenVK
+      - name: Render and read back NVN clears and frames on MoltenVK
         if: runner.os == 'macOS' && steps.metal.outputs.devices != '0'
-        run: ctest --test-dir "$RUNNER_TEMP/xc2-lift" --output-on-failure -R '^nvn_mask_clear$'
+        run: ctest --test-dir "$RUNNER_TEMP/xc2-lift" --output-on-failure -R '^nvn_(mask_clear|present_pass)$'
 
   arm64-shader-tools:
     name: Install shader tools on ${{ matrix.runner }}

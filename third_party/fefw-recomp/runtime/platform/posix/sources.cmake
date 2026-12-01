@@ -61,6 +61,15 @@ set(nxrt_platform_sources
     "${nxrt_root}/src/gfx/input.cpp")
 set(nxrt_shader_cache_sources "${nxrt_root}/src/gfx/nvn/nvn_shaders.cpp")
 set(nxrt_graphics_sources
+    "${nxrt_root}/platform/posix/display.cpp"
+    "${nxrt_root}/src/gfx/extras/extras_state.cpp"
+    "${nxrt_root}/src/gfx/extras/hdr_capture.cpp"
+    "${nxrt_root}/src/gfx/extras/hdr_live.cpp"
+    "${nxrt_root}/src/gfx/extras/hdr_math.cpp"
+    "${nxrt_root}/src/gfx/extras/lowlat.cpp"
+    "${nxrt_root}/src/gfx/frame_limiter.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_present_pass.cpp"
+    "${nxrt_root}/src/gfx/vk_renderer.cpp"
     "${nxrt_root}/src/gfx/nvn/nvn_mask_clear.cpp"
     "${nxrt_root}/src/gfx/vk_device.cpp"
     "${nxrt_root}/src/gfx/vma_impl.cpp")

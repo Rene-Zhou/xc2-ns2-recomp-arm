@@ -5,8 +5,13 @@
 
 #include "nxrt/log.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <emmintrin.h>  // _mm_pause
+#else
+#include <chrono>
+#include <SDL3/SDL_timer.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -34,8 +39,10 @@ struct FrameLimiter::Impl {
     std::atomic<double> game_fps{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
+#ifdef _WIN32
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
 
+#endif
     // Guards the state below. begin_frame holds it only for bookkeeping, never during the wait.
     std::mutex mu;
     bool has_sched = false;
@@ -62,6 +69,7 @@ struct FrameLimiter::Impl {
         prev_start = t;
     }
 
+#ifdef _WIN32
     // How long before the target the timer stops and the spin takes over.
     uint64_t margin_ns() const {
         const double m = std::min(std::max(kMinMarginNs, 2.0 * overshoot_ema_ns), kMaxMarginNs);
@@ -87,8 +95,14 @@ struct FrameLimiter::Impl {
         return true;
     }
 
+#endif
+
     // Returns once the monotonic clock has reached target (absolute ns).
     void wait_until(uint64_t target) {
+#ifndef _WIN32
+        const uint64_t now = FrameLimiter::now_ns();
+        if (now < target) SDL_DelayPrecise(target - now);
+#else
         for (;;) {
             const uint64_t t = FrameLimiter::now_ns();
             if (t >= target) return;
@@ -105,15 +119,20 @@ struct FrameLimiter::Impl {
             while (FrameLimiter::now_ns() < target) _mm_pause();
             return;
         }
+#endif
     }
 };
 
 FrameLimiter::FrameLimiter() : impl_(new Impl) {
+#ifdef _WIN32
     impl_->timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
 }
 
 FrameLimiter::~FrameLimiter() {
+#ifdef _WIN32
     if (impl_->timer) CloseHandle(impl_->timer);
+#endif
     delete impl_;
 }
 
@@ -301,6 +320,7 @@ uint64_t FrameLimiter::last_late_ns() const {
 }
 
 uint64_t FrameLimiter::now_ns() {
+#ifdef _WIN32
     static const uint64_t freq = [] {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -311,6 +331,9 @@ uint64_t FrameLimiter::now_ns() {
     const uint64_t q = static_cast<uint64_t>(c.QuadPart);
     // Split so the multiplication cannot overflow: (q % freq) < freq, so the product stays below 1e9 * freq.
     return (q / freq) * 1000000000ull + ((q % freq) * 1000000000ull) / freq;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }
 
 double suggest_vrr_cap(double refresh_hz) {

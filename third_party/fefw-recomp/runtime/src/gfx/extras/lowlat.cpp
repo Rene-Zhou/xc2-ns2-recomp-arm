@@ -182,11 +182,13 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     s.dev = &dev;
     s.cap_fps = g_cap_fps.load();
     s.cfg = settings().latency;
+#ifdef _WIN32
     if (extras::streamline_framegen_available()) {
         if (s.cfg.mode != LatencyMode::Off)
             NXLOG_I(kTag, "DLSS-G owns Reflex: disabling the runtime latency backend");
         s.cfg.mode = LatencyMode::Off;
     }
+#endif
     const gfx::DeviceFeatures& f = dev.features();
     if (s.cfg.mode != LatencyMode::Off) {
         if (f.low_latency2) { s.reflex = true; backend_ = Backend::Reflex; }

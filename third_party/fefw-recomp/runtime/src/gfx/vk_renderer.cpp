@@ -334,13 +334,17 @@ struct Renderer::Impl {
                     if (f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && (f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) o10 = true;
                     if (f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && f.format == VK_FORMAT_R16G16B16A16_SFLOAT) osc = true;
                 }
+#ifdef _WIN32
                 extras::query_display_hdr(platform::native_hwnd(), &di);
+#else
+                extras::query_display_hdr(platform::native_window(), &di);
+#endif
                 NXLOG_I(kTag, "HDR: surface offers HDR10 %s, scRGB %s; display %s: hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", o10 ? "yes" : "no", osc ? "yes" : "no",
                         di.monitor, di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);
             }
             if (!headless && mode == extras::HdrMode::Auto && !(di.valid && di.hdr_enabled)) {
                 // the NVIDIA driver lists HDR10 and scRGB surface formats whether or not Windows HDR is on for the monitor, so "auto" needs Windows' own answer
-                if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but Windows does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
+                if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but HDR is inactive on this display (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
                 o10 = osc = false;
             }
             const bool pick10 = es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
@@ -464,7 +468,7 @@ struct Renderer::Impl {
             if (wanted == extras::OutputKind::Hdr10) got = hdr10() ? extras::OutputKind::Hdr10 : scrgb() ? extras::OutputKind::ScRgb : extras::OutputKind::Sdr8;
             else got = scrgb() ? extras::OutputKind::ScRgb : hdr10() ? extras::OutputKind::Hdr10 : extras::OutputKind::Sdr8;
             if (got == extras::OutputKind::Sdr8)
-                NXLOG_W(kTag, "HDR output was chosen but the surface does not offer it any more (Windows HDR off?): the picture is shown as SDR");
+                NXLOG_W(kTag, "HDR output was chosen but the surface does not offer it any more: the picture is shown as SDR");
         }
         if (got == extras::OutputKind::Sdr8) {
             for (VkFormat want : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
@@ -533,7 +537,9 @@ struct Renderer::Impl {
             ci.pNext = &fse;
         }
 #endif
+#ifdef _WIN32
         extras::framegen_swapchain_reset();
+#endif
         VkSwapchainKHR fresh = VK_NULL_HANDLE;
         VkResult r = vkCreateSwapchainKHR(vk(), &ci, nullptr, &fresh);
         if (r == VK_SUCCESS) vk_gauge_swapchains().add(1);
@@ -635,7 +641,9 @@ struct Renderer::Impl {
         }
         slots.clear();
         destroy_targets();
+#ifdef _WIN32
         extras::framegen_swapchain_reset();
+#endif
         if (swapchain) { vkDestroySwapchainKHR(vk(), swapchain, nullptr); vk_gauge_swapchains().sub(1); }
         swapchain = VK_NULL_HANDLE;
     }
