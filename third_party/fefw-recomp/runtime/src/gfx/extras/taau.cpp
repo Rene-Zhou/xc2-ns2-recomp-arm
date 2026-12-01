@@ -98,7 +98,6 @@ bool Taau::init() {
         li.pBindings = b;
         return vkCreateDescriptorSetLayout(d, &li, nullptr, out) == VK_SUCCESS;
     };
-    if (!make_layout(5, 1, &set_layout_) || !make_layout(3, 3, &prep_set_layout_) || !make_layout(0, 1, &alpha_set_layout_)) return false;
 
     auto make_pipe = [&](VkDescriptorSetLayout sl, uint32_t push, const uint32_t* code, size_t code_size, VkPipelineLayout* pl, VkPipeline* pipe) {
         VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
@@ -120,9 +119,15 @@ bool Taau::init() {
         vkDestroyShaderModule(d, mod, nullptr);
         return r == VK_SUCCESS;
     };
-    return make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) &&
+    if (!make_layout(5, 1, &set_layout_) || !make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_)) return false;
+#ifdef _WIN32
+    // These passes prepare inputs and repair the output alpha for the vendor SDKs.
+    return make_layout(3, 3, &prep_set_layout_) && make_layout(0, 1, &alpha_set_layout_) &&
            make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_) &&
            make_pipe(alpha_set_layout_, 8, kTaauOpaqueAlphaComp, sizeof(kTaauOpaqueAlphaComp), &alpha_layout_, &alpha_pipe_);
+#else
+    return true;
+#endif
 }
 
 void Taau::destroy() {

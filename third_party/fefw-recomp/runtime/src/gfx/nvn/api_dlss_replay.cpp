@@ -24,9 +24,11 @@
 #include <vector>
 
 #include "api_dlss.h"
+#ifdef _WIN32
 #include "extras/framegen.h"
-#include "extras/hdr_nvn.h"
 #include "nvn_framegen.h"
+#endif
+#include "extras/hdr_nvn.h"
 #include "extras/taau.h"
 #include "extras/temporal.h"
 #include "nvn_format.h"
@@ -587,6 +589,7 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
 }
 
 // The SDK upscalers through the TemporalFrame interface (temporal.h). False: nothing recorded.
+#ifdef _WIN32
 bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::TaauPrepFrame& prep, VkExtent2D in, VkExtent2D out, const float jitter[2],
              bool reset, float frame_ms) {
     extras::TemporalBackend* be = u == Upscaler::Fsr3 ? extras::temporal_ffx(&device()) : extras::temporal_dlss(&device(), e.net->method == 2);
@@ -677,6 +680,7 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     extras::framegen_inputs(&device(), f.cb, fi);
     gpu::fg_note_eval();
 }
+#endif
 
 }  // namespace
 
@@ -712,7 +716,15 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     History& h = n.hist;
 
     Upscaler u = s.upscaler;
+#ifdef _WIN32
     if (u == Upscaler::Auto) u = extras::temporal_dlss_started() ? Upscaler::Dlss : extras::temporal_ffx_available() ? Upscaler::Fsr3 : Upscaler::Taau;
+#else
+    if (u == Upscaler::Dlss || u == Upscaler::Fsr3) {
+        if (!n.logged) NXLOG_W(kTag, "%s SDK unavailable on this platform; using Vulkan TAAU", upscaler_name(u));
+        u = Upscaler::Taau;
+    }
+    if (u == Upscaler::Auto) u = Upscaler::Taau;
+#endif
     if (!n.logged) {
         n.logged = true;
         log_first(*e, c, ro, u);
@@ -790,9 +802,6 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     tf.depth_inverted = (net.flags & kDlssFlagDepthInverted) != 0;
     tf.max_weight = s.max_weight;
 
-    const auto now = std::chrono::steady_clock::now();
-    const float frame_ms = n.evals ? static_cast<float>(std::clamp(std::chrono::duration<double, std::milli>(now - n.last).count(), 1.0, 100.0)) : 16.7f;
-    n.last = now;
     bool reset = p.reset != 0 || !h.valid || h.size.width != out_img.width || h.size.height != out_img.height;
     // the upscaler was swapped through [dlss] hot_file: the history came from another one, so it starts over
     if (n.gen != g_upscaler_gen.load()) {
@@ -802,6 +811,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         n.sdk_valid = false;
     }
 
+#ifdef _WIN32
+    const auto now = std::chrono::steady_clock::now();
+    const float frame_ms = n.evals ? static_cast<float>(std::clamp(std::chrono::duration<double, std::milli>(now - n.last).count(), 1.0, 100.0)) : 16.7f;
+    n.last = now;
     // the SDK upscalers' inputs (also frame generation's)
     extras::TaauPrepFrame prep;
     prep.color = tf.color;
@@ -847,6 +860,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         }
     }
 
+#endif
+
     // the built-in upscaler
     extras::Taau* t = extras::Taau::get(device());
     if (!t) return;
@@ -884,7 +899,9 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     g_in_use.store(static_cast<int>(active), std::memory_order_relaxed);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
+#ifdef _WIN32
     feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
+#endif
     if (n.evals % 1800 == 0)
         NXLOG_I(kTag, "network %u: %llu evaluations, %llu history resets, %s %ux%u -> %ux%u", net.id, static_cast<unsigned long long>(n.evals),
                 static_cast<unsigned long long>(n.resets), upscaler_name(active), in_img.width, in_img.height, out_img.width, out_img.height);
@@ -936,7 +953,9 @@ void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sha
             log_sharp = g_live_sharpness;
         }
     }
+#ifdef _WIN32
     if (!log_fv.empty()) extras::set_ffx_version_live(log_fv.c_str());
+#endif
     if (bump_gen) g_upscaler_gen.fetch_add(1, std::memory_order_release);
     g_live_seq.fetch_add(1, std::memory_order_release);
     NXLOG_I("nvn.dlss", "live menu switch: upscaler=%s fsr_version=%s sharpness=%.2f (reset=%d)",
@@ -953,12 +972,16 @@ DlssLiveInfo dlss_live_info_impl() {
         info.sharpness = g_live_has_sharp ? g_live_sharpness
                                           : static_cast<float>(std::clamp(config_get_double("dlss", "sharpness", 0.0), 0.0, 1.0));
     }
-    info.fsr_available = extras::temporal_ffx_available();
     const int cur = g_in_use.load(std::memory_order_relaxed);
+#ifdef _WIN32
+    info.fsr_available = extras::temporal_ffx_available();
     if (cur == static_cast<int>(Upscaler::Fsr3)) {
         const std::string v = extras::temporal_ffx_active_version();
         info.active_name = v.empty() ? "FSR 3" : v;
-    } else if (cur >= 0) {
+        return info;
+    }
+#endif
+    if (cur >= 0) {
         info.active_name = upscaler_name(static_cast<Upscaler>(cur));
     }
     return info;

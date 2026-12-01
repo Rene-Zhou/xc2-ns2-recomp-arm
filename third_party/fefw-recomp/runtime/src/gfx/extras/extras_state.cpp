@@ -20,6 +20,17 @@ std::string lower(std::string s) {
     return s;
 }
 
+UpscaleMode supported_scene_mode(UpscaleMode mode) {
+#ifndef _WIN32
+    // The scene pass uses vendor SDKs for temporal modes. FSR 1 runs entirely on Vulkan.
+    if (mode == UpscaleMode::Fsr3 || mode == UpscaleMode::Dlss || mode == UpscaleMode::Dlaa) {
+        NXLOG_W("upscale", "requested scene upscaler SDK unavailable on this platform; using Vulkan FSR 1");
+        return UpscaleMode::Fsr1;
+    }
+#endif
+    return mode;
+}
+
 std::mutex g_mu;
 Settings g_settings;
 bool g_settings_set = false;
@@ -48,6 +59,11 @@ const char* output_kind_name(OutputKind k) {
 
 Settings settings_from_config() {
     Settings s;
+#ifndef _WIN32
+    const std::string frame_gen = lower(config_get_str("dlss", "frame_gen", "0"));
+    if (!frame_gen.empty() && frame_gen != "0" && frame_gen != "off")
+        NXLOG_W("framegen", "frame generation SDK unavailable on this platform; presenting rendered frames");
+#endif
     // Off by default since 0.1.4: the film overlay does not go through the HDR10 encode yet, so on a display Windows reports as
 // HDR every cutscene's frame came out green (2026-11-21). HDR is one key away - [hdr] mode = auto, or the launcher's video
 // page - and the 3D scene renders in HDR once it is on.
@@ -67,6 +83,7 @@ const std::string hm = lower(config_get_str("hdr", "mode", "off"));
 
     const std::string um = lower(config_get_str("upscale", "mode", "off"));
     s.upscale.mode = um == "fsr1" || um == "spatial" ? UpscaleMode::Fsr1 : um == "fsr3" ? UpscaleMode::Fsr3 : um == "dlss" ? UpscaleMode::Dlss : um == "xess" ? UpscaleMode::Xess : um == "nis" ? UpscaleMode::Nis : um == "dlaa" ? UpscaleMode::Dlaa : UpscaleMode::Off;
+    s.upscale.mode = supported_scene_mode(s.upscale.mode);
     const std::string uq = lower(config_get_str("upscale", "quality", "quality"));
     s.upscale.quality = uq == "native" || uq == "nativeaa" || uq == "aa" ? UpscaleQuality::Native : uq == "balanced" ? UpscaleQuality::Balanced
                       : uq == "performance" ? UpscaleQuality::Performance : uq == "ultra_performance" || uq == "ultraperformance" ? UpscaleQuality::UltraPerformance
@@ -111,8 +128,9 @@ Settings settings() {
 void set_settings(const Settings& s) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_settings = s;
+    g_settings.upscale.mode = supported_scene_mode(s.upscale.mode);
     g_settings_set = true;
-    g_upscale_mode.store(static_cast<int>(s.upscale.mode));
+    g_upscale_mode.store(static_cast<int>(g_settings.upscale.mode));
     g_upscale_sharp.store(static_cast<float>(s.upscale.sharpness));
     g_scene_scale.store(s.upscale.scene_scale);
     g_upscale_quality.store(static_cast<int>(s.upscale.quality));
