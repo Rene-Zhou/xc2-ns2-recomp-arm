@@ -23,7 +23,10 @@ add_test(NAME lifted_guest COMMAND run_lifted_guest "${guest}")
 set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
-add_executable(nxrt_sync_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp")
-target_link_libraries(nxrt_sync_tests PRIVATE nxrt_loader)
-add_test(NAME guest_sync COMMAND nxrt_sync_tests sync)
+add_executable(nxrt_service_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
+    "${runtime_tests}/test_svc_fs_volume.cpp")
+target_link_libraries(nxrt_service_tests PRIVATE nxrt_loader)
+add_test(NAME guest_sync COMMAND nxrt_service_tests sync)
 set_tests_properties(guest_sync PROPERTIES TIMEOUT 90)
+add_test(NAME guest_volumes COMMAND nxrt_service_tests svc_fs_volume)
+set_tests_properties(guest_volumes PROPERTIES TIMEOUT 30)

@@ -11,6 +11,8 @@ add_library(nxrt_loader STATIC
     "${nxrt_src}/core/guest_calls.cpp"
     "${nxrt_src}/core/hooks.cpp"
     thread.cpp
+    fs_volume_host.cpp
+    "${nxrt_src}/services/fs_volume.cpp"
     "${nxrt_src}/kernel/handles.cpp"
     "${nxrt_src}/kernel/thread_list.cpp"
     "${nxrt_src}/os/sync.cpp"

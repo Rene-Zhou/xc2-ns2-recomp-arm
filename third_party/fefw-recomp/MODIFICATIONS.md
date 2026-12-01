@@ -19,6 +19,8 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 ## Changed files (date = last change)
 
+- 2026-12-01: Extracted host-dependent file operations from guest filesystem volumes. POSIX uses positioned I/O, directory locks and rename to publish save journals. Both platforms share the existing volume and recovery tests.
+
 - 2026-12-01: Guest handle ownership, register initialisation and TLS allocation are shared by Windows and POSIX. POSIX can adopt the main thread and start and wait for guest workers with a configured native stack.
 
 - 2026-12-01: Guest synchronisation uses standard C++ mutexes, condition variables and the monotonic clock. Moved the film activity flag to a shared source and enabled the upstream synchronisation suite on POSIX.
