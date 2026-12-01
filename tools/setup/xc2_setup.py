@@ -2199,7 +2199,7 @@ def launch_env(install):
     return dict(GAME_ENV)
 
 
-def step_shaders_package(r, repo, install, py, jobs):
+def step_shaders_package(r, repo, install, py, jobs, native=False):
     """Translate the game's shaders into the cache the runtime reads.
 
     The shaders are embedded in the romfs's bf2.ard, not in nn::gfx containers, so this walks the archive's embedded
@@ -2213,13 +2213,13 @@ def step_shaders_package(r, repo, install, py, jobs):
     """
     started = r.step("shaders")
     spirv = install / "shader_cache" / "spirv"
-    harness = repo / "tools" / "spirv_harness" / "spirv_harness.exe"
+    harness = repo / "tools" / "spirv_harness" / ("spirv_harness" if native else "spirv_harness.exe")
     # Two halves, two markers: results.tsv says the archive was walked, "prefilled" says the headless run named what no
     # file contains. They are separate on purpose - a setup that dies between them used to look finished (12,132 in the
     # cache, 5 missing, black title) and every later setup skipped the step entirely.
     scanned = (spirv / "results.tsv").is_file() and any(spirv.glob("*.spv"))
     prefilled = install / "build" / "prefilled"
-    sig = install_runtime_signature(install, repo)
+    sig = runtime_signature(install / "xc2_boot") if native else install_runtime_signature(install, repo)
     prefill_stamp = install / "build" / "prefill-stamp.json"
 
     manifest = load_install_manifest(install)
@@ -2230,7 +2230,7 @@ def step_shaders_package(r, repo, install, py, jobs):
 
     # Legacy seeding: an existing install without an install-manifest.json must not be forced to re-translate all
     # 12,132 archive shaders on its first manifest-enabled upgrade.
-    if prev_shaders is None and scanned:
+    if not native and prev_shaders is None and scanned:
         r.log("  manifest: seeded shaders from existing cache (legacy install)")
         manifest["shaders"] = want_shaders
         prev_shaders = want_shaders
@@ -2240,7 +2240,10 @@ def step_shaders_package(r, repo, install, py, jobs):
         save_install_manifest(install, manifest, dry=r.dry)
 
     need_refresh = scanned and (prev_shaders != want_shaders)
-    if prev_prefill is not None:
+    if native:
+        prefill_stale = prefilled.is_file() and (
+            need_refresh or prev_prefill != want_prefill or not link_stamp_matches(prefill_stamp, sig))
+    elif prev_prefill is not None:
         prefill_stale = prefilled.is_file() and (prev_prefill != want_prefill or need_refresh)
     else:
         # Legacy install whose prefill-stamp.json was already mismatched against the runtime (#83).
@@ -2324,7 +2327,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     if not r.dry and sig is not None:
         prefill_stamp.parent.mkdir(parents=True, exist_ok=True)
         prefill_stamp.write_text(json.dumps(sig), encoding="utf-8")
-    exe = install / "xc2_boot.exe"
+    exe = install / ("xc2_boot" if native else "xc2_boot.exe")
     if exe.is_file() and programs.is_file():
         patched = install / "build" / "exefs-patched"
         exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
@@ -2456,10 +2459,10 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     can never be complete on its own (measured: 12,154 from the archive, 5 more that exist nowhere). The runtime
     already knows which blocks it is missing, so one short headless run collects exactly those.
     """
-    exe = install / "xc2_boot.exe"
+    native = Path(harness).name == "spirv_harness"
+    exe = install / ("xc2_boot" if native else "xc2_boot.exe")
     if not exe.is_file():
-        r.log("  prefill: no xc2_boot.exe yet, skipping")
-        return ""
+        return "runtime prefill requires the locally linked executable at " + str(exe)
     missing = install / "build" / "missing"
     prefilled = install / "build" / "prefilled"
     if missing.is_dir():
@@ -2517,6 +2520,9 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     seen = 0
     ds_count = 0
     log_pos = 0
+    presented = False
+    frame_marker = b"first frame with 16+ draws"
+    log_overlap = b""
     last_activity = started_wait
     while time.time() < deadline and p.poll() is None:
         n = len(list(missing.glob("code_*.bin")))
@@ -2530,6 +2536,10 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
                     lf.seek(log_pos)
                     chunk = lf.read()
                     log_pos += len(chunk)
+                if not presented and frame_marker in log_overlap + chunk:
+                    presented = True
+                    last_activity = time.time()
+                log_overlap = (log_overlap + chunk)[1 - len(frame_marker):]
                 hits = chunk.count(b"ds_debug:")
                 if hits:
                     ds_count += hits
@@ -2537,7 +2547,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
             except OSError:
                 pass
         now_t = time.time()
-        if (seen > 0 or ds_count > 0) and (now_t - started_wait >= 12.0) and (now_t - last_activity >= 6.0):
+        active = presented if native else (seen > 0 or ds_count > 0)
+        if active and now_t - started_wait >= 12.0 and now_t - last_activity >= 6.0:
             r.log("  prefill: settled after %.1f s (%d block(s), %d ds line(s))" % (now_t - started_wait, seen, ds_count))
             break
         time.sleep(0.5)
@@ -2550,6 +2561,16 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         errfile.close()
     blocks = sorted(missing.glob("code_*.bin"))
     r.log("  prefill: collected %d block(s)" % len(blocks))
+    if native and finished not in (None, 0):
+        return "native runtime prefill failed: " + (prefill_stderr_reason(errlog) or exit_text(finished))
+    if native and not presented:
+        try:
+            with log.open("rb") as stream:
+                presented = any(frame_marker in line for line in stream)
+        except OSError:
+            presented = False
+        if not presented:
+            return "native runtime did not report a rendered frame; see " + str(log)
     if not blocks:
         # Nothing missing is the normal second run, and a failed one must not look like it: that is how the missing
         # switches went unnoticed. The failure is the case the reports called "stuck at the prefill step" - the reason
@@ -2580,8 +2601,11 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
                 "--cache", str(spirv), "--harness", str(harness), "--jobs", str(n), "--no-val"], cwd=repo,
                on_line=shader_progress(r))
     if rc != 0:
-        r.log("  prefill: the collected blocks did not translate; the game will still run")
-        return ""
+        return "the collected shader blocks did not translate (exit %d)" % rc
+    if native:
+        remaining = [block.stem[5:] for block in blocks if not (spirv / (block.stem[5:] + ".spv")).is_file()]
+        if remaining:
+            return "prefill left %d runtime shader(s) untranslated" % len(remaining)
     retype_ds_samplers(r, repo, py, spirv, log)
     prefilled.write_text("%d collected and translated\n" % len(blocks), encoding="utf-8")
     return ""
@@ -2824,6 +2848,25 @@ def restart_from_payload(repo, argv):
 
 def main():
     global PYTHON_EXE
+    if "--prepare-cache" in sys.argv[1:]:
+        cli = argparse.ArgumentParser(description="Prepare the local shader cache from an Arm64 tools installation")
+        cli.add_argument("--prepare-cache", action="store_true")
+        cli.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2],
+                         help="extracted tools package")
+        cli.add_argument("--install", type=Path, required=True, help="game installation containing romfs and exefs")
+        cli.add_argument("--jobs", type=int, default=0)
+        args = cli.parse_args()
+        if os.name != "posix":
+            cli.error("--prepare-cache requires the Linux or macOS tools package")
+        import fcntl
+        install = args.install.resolve()
+        runner = Runner(install, False)
+        runner.total_steps = 1
+        with (runner.state_dir / "prepare-cache.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            ok = step_shaders_package(runner, args.repo.resolve(), install, Path(sys.executable), args.jobs, native=True)
+            runner.write_status(state="done" if ok else "failed")
+        return 0 if ok else 1
     if "--emit-env" in sys.argv[1:]:
         # Prints GAME_ENV as KEY=VALUE lines. tools/run/play.ps1 sources this before launching, so a dev run gets the
         # same switches a package gets from launch.env - the profile no longer keeps a copy that can drift (2026-11-26:
