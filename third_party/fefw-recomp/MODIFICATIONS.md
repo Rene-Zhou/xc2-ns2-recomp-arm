@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- Linux and macOS run the shared HIPC/CMIF service manager and filesystem service. RomFS reads use the host volume backend for positioned reads; the shared image builder and file-read diagnostic ring also build on POSIX.
 - The native SDL controller path feeds the existing SDK Npad readers and shares button and stick mapping with play mode. Headless input and audio manage their SDL subsystem lifetimes separately.
 - The host-independent heap, protection, query, stack and shared/transfer memory SVC handlers now use the POSIX guest memory backend on Linux and macOS. Windows physical-pool allocation remains platform-specific.
 - The POSIX runtime shares the SVC dispatcher, thread, handle and tick handlers with Windows. It supplies a monotonic host clock and pthread scheduling for guest calls.

@@ -8,11 +8,11 @@
 |---|---|---|
 | 1 · 最小举升闭环 | 同一份自编 AArch64 程序在 Linux Arm64 和 Apple Silicon 上完成举升、编译和执行 | 已通过 |
 | 2 · 无窗口运行时 | 两端均从只读文件卷加载 ELF，在带独立 TLS 的 guest 线程中执行，完成别名读写、权限切换、释放和正常退出。17 项同步测试和 13 项文件卷测试通过 | 已通过合成模块验收 |
-| 3 · 零售版启动 | 原生启动程序从本地 ExeFS 映射七个模块、校验 ABI、完成重定位并进入 rtld；接入线程、句柄、时钟、堆、栈映射和共享内存系统调用 | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
+| 3 · 零售版启动 | 七模块完成 ABI 校验和重定位，自编 rtld 经系统时钟调用跳转到 main。已接入线程、内存、IPC，客体可经 sm: 和 fsp-srv 读取本地 RomFS | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
 | 4 · 画面、声音与输入 | SDL3 已接入立体声、六声道和手柄；虚拟手柄测试通过 SDK 接口读取 Plus 键和左摇杆，解码器可使用游戏自带的 Opus 实现 | 游戏画面、真实设备的声音和输入、过场及存档 |
 | 5 · 本地安装与打包 | 已提供原生工具包：本地七模块构建、归档着色器翻译、运行时预填充入口及缓存复用。CI 从空目录解包，用自编归档检查两次扫描 | 可启动的零售版安装包、首帧时生成的着色器和第二次游戏启动 |
 
-两套原生 runner 的运行记录见 [GitHub Actions](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46626076267)。云端没有零售版 ExeFS 或 RomFS。
+两套原生 runner 的安装与打包记录见 [GitHub Actions](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46632077386)。云端没有零售版 ExeFS 或 RomFS。
 
 ## 从哪里开始
 
@@ -83,7 +83,7 @@ cmake --build "$out" --target xc2_boot --parallel 2
 cmake --install "$out" --prefix "$XC2_INSTALL"
 ```
 
-构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。当前启动程序仅支持无窗口模式，零售版需要的内核服务与图形路径仍在移植。单独构建七个静态库可使用目标 `xc2_modules`。
+构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。将 `XC2_ROMFS` 设为 RomFS 的绝对路径，执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。当前启动程序仅支持无窗口模式，零售版需要的内核服务与图形路径仍在移植。单独构建七个静态库可使用目标 `xc2_modules`。
 
 ### 安装 Arm64 开发工具包
 

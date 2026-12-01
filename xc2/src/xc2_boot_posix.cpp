@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_modules.h"
 #include "xc2ns2_game.h"
+#include "nxrt/config.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/services.h"
 #ifdef XC2_NATIVE_INPUT
 #include "nxrt/controller.h"
 #endif
@@ -30,7 +32,7 @@ extern "C" void xc2_rt_set_modules(const ModEntry* entries, int count) {
 }
 
 extern "C" int xc2_rt_main(int argc, char** argv) {
-    std::filesystem::path exefs;
+    std::filesystem::path exefs, romfs;
     nxrt::LogOptions logging;
     logging.stderr_all = true;
     for (int i = 1; i < argc; ++i) {
@@ -38,6 +40,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         if (i + 1 < argc) {
             const char* value = argv[++i];
             if (key == "--exefs") { exefs = value; continue; }
+            if (key == "--romfs") { romfs = value; continue; }
             if (key == "--log") { logging.path = value; continue; }
             if (key == "--link" && std::string_view(value) == "host") continue;
             if (key == "--gfx" && std::string_view(value) == "headless") continue;
@@ -46,12 +49,16 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         return 2;
     }
     if (exefs.empty()) {
-        std::fputs("Usage: xc2_boot --exefs DIR [--link host] [--gfx headless] [--log FILE]\n", stderr);
+        std::fputs("Usage: xc2_boot --exefs DIR [--romfs DIR] [--link host] [--gfx headless] [--log FILE]\n", stderr);
         return 2;
     }
     nxrt::log_init(logging);
     nxrt_register_game_xc2ns2_core();
+    if (romfs.empty()) romfs = exefs.parent_path() / "romfs";
+    nxrt::config_set("fs", "romfs", std::filesystem::absolute(romfs).string().c_str());
+    nxrt::config_set("fs", "save_dir", std::filesystem::absolute(exefs.parent_path() / "save").string().c_str());
     nxrt::svc_init();
+    nxrt::services::register_all();
     for (const auto& mod : modules) {
         nxrt::LoadOptions options;
         options.base = mod.nx->base;
