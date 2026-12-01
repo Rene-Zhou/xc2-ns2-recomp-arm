@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: The masked-clear test reports the MoltenVK 1.4.2 integer-format blending diagnostic separately. The driver emits it even with blending disabled. Pixel checks and all validation-layer messages remain part of the test.
 - 2026-12-01: Linux and macOS register the shared NVN command recorders, texture builders and samplers. Optional renderer hooks receive bind and debug events. Film buffer ranges are shared between the decoder and the recorder.
 - 2026-12-01: The renderer, NVN presentation pass, frame pacer and SDL display queries build on POSIX. NVN masked clears use typed fragment output and a full write mask for single-component integer targets when red is selected.
 - 2026-12-01: The POSIX guest NVN bootstrap now exposes the common program, command-buffer, builder, blend, depth and vertex entry points. Program prewarming and command profiling are supplied by the active replay backend.
