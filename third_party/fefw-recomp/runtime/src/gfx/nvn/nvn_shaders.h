@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+namespace nxrt::services::fs { class VFile; }
+
 namespace nxrt::nvn::be {
 
 // ---- hashing ----------------------------------------------------------------------------------------------------
@@ -366,7 +368,7 @@ private:
     void pack_prefetch();                                              // own thread
     void preload_done();                                               // the last preload worker as it ends
     void pack_build(size_t missing);                                   // own thread
-    void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
+    std::shared_ptr<services::fs::VFile> pack_file_;                  // set in open(), then read-only
     uint64_t pack_data_end_ = 0;
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
     std::atomic<bool> pack_stop_{false};

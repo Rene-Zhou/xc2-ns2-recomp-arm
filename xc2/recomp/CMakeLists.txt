@@ -50,6 +50,7 @@ endforeach()
 
 set(runtime "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/fefw-recomp/runtime")
 set(game "${runtime}/games/xc2ns2")
+set(NXRT_BUILD_SHADER_CACHE ON)
 option(NXRT_BUILD_AUDIO "Build SDL output for the retail SDK audio stream" ON)
 option(NXRT_BUILD_INPUT "Build SDL gamepad support in the native boot executable" ON)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -61,7 +62,7 @@ add_executable(xc2_boot ../src/xc2_stub.cpp ../src/xc2_boot_posix.cpp ../src/x2_
 target_compile_definitions(xc2_boot PRIVATE XC2_MODULES_7 XC2_BUILD_STAMP="static")
 target_include_directories(xc2_boot PRIVATE "${game}")
 target_link_libraries(xc2_boot PRIVATE xc2_mod_rtld xc2_mod_main xc2_mod_subsdk0
-    xc2_mod_subsdk1 xc2_mod_subsdk2 xc2_mod_subsdk3 xc2_mod_sdk nxrt_loader)
+    xc2_mod_subsdk1 xc2_mod_subsdk2 xc2_mod_subsdk3 xc2_mod_sdk nxrt_loader nxrt_shader_cache)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(xc2_boot PRIVATE atomic)
 endif()

@@ -81,5 +81,7 @@ if __name__ == "__main__":
     if not (dest / "shader_cache/spirv" / (digest + ".spv")).is_file() or (dest / "build/prefilled").exists():
         raise ValueError("incorrect archive or prefill state")
     boot_log = (dest / "setup/prefill.log").read_text()
+    if "shader cache " not in boot_log or ": 1 records" not in boot_log:
+        raise ValueError("the installed runtime did not open the translated shader index: " + boot_log[-1000:])
     if "rtld returned 23; svc: 1 calls, 1 distinct, 0 unknown" not in boot_log:
         raise ValueError("guest syscall or cross-module call failed: " + boot_log[-1000:])

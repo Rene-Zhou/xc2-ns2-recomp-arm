@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_modules.h"
+#include "nvn_shaders.h"
 #include "xc2ns2_game.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -85,6 +86,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
 #endif
     if (std::getenv("XC2_301_OPUS")) xc2_opus301_install();
     if (!nxrt::module_link_all()) return 1;
+    nxrt::nvn::be::shader_cache();
     const auto* rtld = nxrt::module_by_name("rtld");
     if (!rtld || !nxrt::fn_lookup(rtld->base())) {
         NXLOG_E("boot", "Missing lifted rtld entry");

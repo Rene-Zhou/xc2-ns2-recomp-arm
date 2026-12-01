@@ -69,6 +69,13 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/romfs/hello.txt" CONTENT "gues
 add_test(NAME guest_fsp COMMAND nxrt_service_tests guest_fsp)
 set_tests_properties(guest_fsp PROPERTIES ENVIRONMENT "NXRT_FS_ROMFS=${CMAKE_CURRENT_BINARY_DIR}/romfs" TIMEOUT 15)
 
+if(TARGET nxrt_shader_cache)
+    add_executable(xc2_shader_pack_test shader_pack.cpp)
+    target_link_libraries(xc2_shader_pack_test PRIVATE nxrt_shader_cache)
+    add_test(NAME shader_pack COMMAND xc2_shader_pack_test)
+    set_tests_properties(shader_pack PROPERTIES TIMEOUT 30)
+endif()
+
 if(NXRT_BUILD_GRAPHICS)
     add_executable(nxrt_mask_clear_test "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp")
     target_include_directories(nxrt_mask_clear_test PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")

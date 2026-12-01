@@ -108,7 +108,7 @@ python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL"
 
 工具包内的翻译器自带 .NET 运行时。上节的七模块构建命令也适用于解包目录，将源码路径改为 `"$kit/xc2/recomp"`。本地构建工具包的步骤见[安装工具说明](../tools/setup/README.md)。
 
-`python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。两种情况下都保留已生成的归档缓存。已有的合成归档测试覆盖第二次扫描，游戏二次启动仍待验收。
+`python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。两种情况下都保留已生成的归档缓存。原生启动程序会读取这次安装生成的着色器索引。自动测试还覆盖从已有压缩包读回着色器、缩短预加载顺序时保留旧条目，以及未写完的新包保留旧缓存。游戏二次启动仍待验收。
 
 ### 单独检查宿主 ABI
 
