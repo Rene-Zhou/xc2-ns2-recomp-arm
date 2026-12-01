@@ -21,11 +21,14 @@ Design notes, because this is meant to be driven by something other than a perso
 """
 import argparse
 import collections
+import csv
+import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 EXIT_OK = 0
 EXIT_ARGS = 2
@@ -108,14 +111,76 @@ def move_or_copy(src, dst):
     """Prefer an O(1) same-volume replace over copying bytes and NTFS metadata."""
     try:
         os.replace(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst), delete=False) as f:
+        tmp = f.name
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_results(path):
+    """Read plain TSV (shader messages may contain literal quote characters)."""
+    with open(path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+        fields = reader.fieldnames or []
+        if fields[:1] != ["hash"] or "resources" not in fields:
+            raise ValueError("expected hash and resources columns in " + path)
+        rows = {row["hash"]: row for row in reader if row.get("hash")}
+    return fields, rows
 
 
 def cached(path):
-    if not os.path.isdir(path):
+    results = os.path.join(path, "results.tsv")
+    if not os.path.isfile(results):
         return set()
-    return set(os.path.splitext(n)[0] for n in os.listdir(path) if n.endswith(".spv"))
+    _, rows = read_results(results)
+    return {h for h, row in rows.items() if row.get("resources") is not None
+            and os.path.isfile(os.path.join(path, h + ".spv"))}
+
+
+def install_results(cache, stage_out, filenames):
+    results = os.path.join(cache, "results.tsv")
+    fields, fresh = read_results(os.path.join(stage_out, "results.tsv"))
+    hashes = [os.path.splitext(name)[0] for name in filenames]
+    for h in hashes:
+        if h not in fresh or None in fresh[h] or None in fresh[h].values():
+            raise ValueError("incomplete translator metadata for " + h)
+
+    merged = {}
+    if os.path.isfile(results):
+        old_fields, merged = read_results(results)
+        # Retain columns that only exist in an older harness' metadata.
+        fields.extend(key for key in old_fields if key not in fields)
+        if not os.path.exists(results + ".bak-before-build"):
+            shutil.copy2(results, results + ".bak-before-build")
+    for h in hashes:
+        merged[h] = fresh[h]
+
+    with tempfile.NamedTemporaryFile(mode="w", dir=cache, encoding="utf-8",
+                                     newline="", delete=False) as f:
+        tmp = f.name
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, delimiter="\t", quoting=csv.QUOTE_NONE, lineterminator="\n",
+                                quotechar=None)
+            writer.writerow(fields)
+            for row in merged.values():
+                if None in row:
+                    raise ValueError("unexpected extra columns in cached shader " + row["hash"])
+                writer.writerow([row.get(key, "") for key in fields])
+        for name in filenames:
+            move_or_copy(os.path.join(stage_out, name), os.path.join(cache, name))
+        os.replace(tmp, results)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def main(argv):
@@ -186,7 +251,11 @@ def main(argv):
     if not rows:
         rep.fail(EXIT_INPUT, "the manifest has no rows")
         return EXIT_INPUT
-    have = cached(a.cache)
+    try:
+        have = cached(a.cache)
+    except (OSError, ValueError, csv.Error) as error:
+        rep.fail(EXIT_INPUT, str(error))
+        return EXIT_INPUT
     missing = list(rows) if a.refresh else [r for r in rows if r["hash"] not in have]
     rep.step("plan", blocks=len(rows), cached=len(have), missing=len(missing), refresh=a.refresh)
     if not missing:
@@ -265,99 +334,14 @@ def main(argv):
     spv_files = [n for n in sorted(os.listdir(stage_out)) if n.endswith(".spv")]
     # Only the rows of shaders that actually produced a .spv: the harness writes a row for a block it could
     # not translate too, and a row without a .spv would make the runtime resolve a shader that is not there.
-    produced = set(os.path.splitext(n)[0] for n in spv_files)
-    copied = 0
-    for n in spv_files:
-        move_or_copy(os.path.join(stage_out, n), os.path.join(a.cache, n))
-        copied += 1
-    added = 0
+    copied = len(spv_files)
+    if spv_files:
+        try:
+            install_results(a.cache, stage_out, spv_files)
+        except (OSError, ValueError, csv.Error) as error:
+            rep.fail(EXIT_STEP, str(error))
+            return EXIT_STEP
     results = os.path.join(a.cache, "results.tsv")
-    new_rows = os.path.join(stage_out, "results.tsv")
-    if os.path.exists(new_rows):
-        # The header has to come from the harness, not from us: the runtime finds the resource records by
-        # looking for a column literally named "resources" (parse_results_tsv in nvn_shaders.cpp), and a cache
-        # written under any other header silently loses every shader's descriptor bindings.
-        known = set()
-        with open(new_rows, encoding="utf-8") as f:
-            head = f.readline().rstrip("\n")
-        if "resources" not in head.split("\t"):
-            rep.fail(EXIT_INPUT, "the harness output has no 'resources' column: " + head)
-            return EXIT_INPUT
-        if a.refresh and os.path.exists(results):
-            # Append-only refresh: update rows for newly produced shaders in place while preserving every other
-            # cached row (such as the 5 runtime-generated prefill shaders that never appear in bf2.ard).
-            updated = {}
-            with open(new_rows, encoding="utf-8") as f:
-                f.readline()
-                for line in f:
-                    line = line.rstrip("\n")
-                    if line:
-                        h = line.split("\t", 1)[0]
-                        if h in produced:
-                            updated[h] = line
-            if updated:
-                bak = results + ".bak-before-build"
-                if not os.path.exists(bak):
-                    shutil.copy2(results, bak)
-                merged = []
-                seen = set()
-                with open(results, encoding="utf-8") as f:
-                    old_head = f.readline().rstrip("\n")
-                    if old_head != head:
-                        rep.say("note: the cache was written under a different header")
-                        rep.say("      cache : " + old_head)
-                        rep.say("      harness: " + head)
-                    for line in f:
-                        raw = line.rstrip("\n")
-                        if not raw.strip():
-                            continue
-                        h = raw.split("\t", 1)[0]
-                        if h in updated:
-                            merged.append(updated[h])
-                            seen.add(h)
-                        else:
-                            merged.append(raw)
-                            seen.add(h)
-                for h, line in updated.items():
-                    if h not in seen:
-                        merged.append(line)
-                tmp_results = results + ".tmp"
-                with open(tmp_results, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(head + "\n")
-                    for line in merged:
-                        f.write(line + "\n")
-                os.replace(tmp_results, results)
-                added = len(updated)
-        else:
-            if os.path.exists(results):
-                with open(results, encoding="utf-8") as f:
-                    old_head = f.readline().rstrip("\n")
-                    if old_head != head:
-                        rep.say("note: the cache was written under a different header")
-                        rep.say("      cache : " + old_head)
-                        rep.say("      harness: " + head)
-                    for line in f:
-                        if line.strip():
-                            known.add(line.split("\t", 1)[0])
-            add = []
-            with open(new_rows, encoding="utf-8") as f:
-                f.readline()
-                for line in f:
-                    line = line.rstrip("\n")
-                    if line and line.split("\t", 1)[0] not in known and line.split("\t", 1)[0] in produced:
-                        add.append(line)
-            if add:
-                if os.path.exists(results):
-                    bak = results + ".bak-before-build"
-                    if not os.path.exists(bak):
-                        shutil.copy2(results, bak)
-                else:
-                    with open(results, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(head + "\n")
-                with open(results, "a", encoding="utf-8", newline="\n") as f:
-                    for line in add:
-                        f.write(line + "\n")
-                added = len(add)
 
     packed = "left alone"
     pack_tool = a.pack_tool or os.path.join(here, "pack.py")
@@ -396,7 +380,7 @@ def main(argv):
     # 12,126 extracted blocks are misaligned garbage whose hashes the game never asks for. Report them, and only
     # fail when nothing at all came out.
     rejected = sorted(r["hash"] for r in missing if r["hash"] not in after)
-    rep.done(translated=len(missing), installed=copied, results_rows=added, pack=packed,
+    rep.done(translated=len(missing), installed=copied, results_rows=copied, pack=packed,
              cache_entries=len(after), rejected=len(rejected))
     if rejected:
         rep.say("rejected by the translator (their hashes are not ones the game requests):")

@@ -44,6 +44,24 @@ def check(prefix, root):
     if snapshot != [(p.read_bytes(), p.stat().st_mtime_ns) for p in (shader, rows)]:
         raise ValueError("second scan rewrote the installed shader or its descriptor row")
 
+    # Interrupted between publishing the shader and publishing its descriptor row.
+    rows.write_text(rows.read_text().splitlines()[0] + "\n")
+    subprocess.run(cmd, check=True, cwd=root)
+    if digest not in rows.read_text() or shader.read_bytes() != snapshot[0][0]:
+        raise ValueError("retry did not recover the shader descriptor")
+
+    install = root / "install"
+    (install / "romfs").mkdir(parents=True)
+    (install / "romfs/bf2.ard").write_bytes(archive.read_bytes())
+    setup = prefix / "tools/setup/xc2_setup.py"
+    result = subprocess.run([sys.executable, str(setup), "--prepare-cache", "--install",
+                             str(install), "--jobs", "1"], cwd=root, capture_output=True, text=True)
+    log = (install / "setup/setup.log").read_text()
+    if (result.returncode == 0 or "locally linked executable" not in log
+            or (install / "build/prefilled").exists()
+            or not (install / "shader_cache/spirv" / shader.name).is_file()):
+        raise ValueError("setup did not preserve archive progress at the missing runtime: " + log[-2000:])
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
