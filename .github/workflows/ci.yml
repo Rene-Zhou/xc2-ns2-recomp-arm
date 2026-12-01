@@ -32,16 +32,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Linux Vulkan driver and validation
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers
       - name: Install Apple Vulkan runtime and validation
         if: runner.os == 'macOS'
         run: |
           brew install molten-vk vulkan-loader vulkan-validationlayers
-          echo "VK_DRIVER_FILES=$(brew --prefix molten-vk)/share/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          manifest=$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')
+          test -f "$manifest"
+          echo "VK_DRIVER_FILES=$manifest" >> "$GITHUB_ENV"
+          echo "VK_LOADER_DEBUG=error,warn" >> "$GITHUB_ENV"
           echo "VK_LAYER_PATH=$(brew --prefix vulkan-validationlayers)/share/vulkan/explicit_layer.d" >> "$GITHUB_ENV"
           echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix vulkan-loader)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
       - name: Build and run a lifted AArch64 program
@@ -51,7 +49,25 @@ jobs:
           cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++ -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON -DSDL_UNIX_CONSOLE_BUILD=ON
           python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
           cmake --build "$build" --parallel 2
-          ctest --test-dir "$build" --output-on-failure
+          ctest --test-dir "$build" --output-on-failure -E '^nvn_mask_clear$'
+      - name: Render and read back NVN clears on Linux Arm64
+        if: runner.os == 'Linux'
+        run: |
+          # Noble's validation layer predates the compute derivatives extension offered by its updated Mesa driver.
+          docker run --rm --platform linux/arm64 -v "$RUNNER_TEMP/xc2-lift:/build:ro" ubuntu:26.04 \
+            bash -ec 'apt-get update -qq && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && /build/nxrt_mask_clear_test gfx_nvn_mask_clear'
+      - name: Check for a Metal device on Apple Silicon
+        if: runner.os == 'macOS'
+        id: metal
+        run: |
+          count=$(swift -e 'import Metal; print(MTLCopyAllDevices().count)')
+          echo "devices=$count" >> "$GITHUB_OUTPUT"
+          if [[ "$count" = 0 ]]; then
+            echo 'MoltenVK rendering awaits an Apple Silicon machine with a Metal device. This runner exposed none.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Render and read back NVN clears on MoltenVK
+        if: runner.os == 'macOS' && steps.metal.outputs.devices != '0'
+        run: ctest --test-dir "$RUNNER_TEMP/xc2-lift" --output-on-failure -R '^nvn_mask_clear$'
 
   arm64-shader-tools:
     name: Install shader tools on ${{ matrix.runner }}
