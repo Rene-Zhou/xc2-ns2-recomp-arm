@@ -7,12 +7,15 @@
 #endif
 #include "bc7e_cpp.h"
 
+#ifdef BC7E_CPP_HAVE_AVX2
 #include <intrin.h>
+#endif
 #include <stdlib.h>
 
 namespace bc7e_cpp {
 namespace {
 
+#ifdef BC7E_CPP_HAVE_AVX2
 bool cpu_has_avx2_fma() {
     int r[4];
     __cpuid(r, 0);
@@ -23,6 +26,8 @@ bool cpu_has_avx2_fma() {
     __cpuidex(r, 7, 0);
     return (r[1] >> 5) & 1;
 }
+
+#endif
 
 bool use_avx2() {
 #ifdef BC7E_CPP_HAVE_AVX2

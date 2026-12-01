@@ -35,9 +35,16 @@ if(NXRT_BUILD_SHADER_CACHE OR NXRT_BUILD_GRAPHICS)
     target_link_libraries(nxrt_nvn PUBLIC nxrt_shader_cache nxrt_volk)
 endif()
 if(NXRT_BUILD_GRAPHICS)
+    FetchContent_Declare(astcenc
+        URL https://codeload.github.com/ARM-software/astc-encoder/tar.gz/refs/tags/5.7.0
+        URL_HASH SHA256=7c1b28ece59c9c2737e297123a9910c1c548676c7aed87a09d5734e2fa7bdaf0
+        DOWNLOAD_DIR "${NXRT_DEPS_DIR}" SOURCE_SUBDIR none)
+    FetchContent_MakeAvailable(astcenc)
+    include("${nxrt_root}/../tools/textures/cmake/a2b_cpp.cmake")
+    a2b_add_cpp_library(nxrt_astc2bc7 "${astcenc_SOURCE_DIR}")
     add_library(nxrt_graphics STATIC ${nxrt_graphics_sources})
     target_include_directories(nxrt_graphics PRIVATE "${nxrt_root}/src/gfx")
-    target_link_libraries(nxrt_graphics PUBLIC nxrt_platform nxrt_volk nxrt_shader_cache PRIVATE nxrt_vma SDL3::SDL3-static)
+    target_link_libraries(nxrt_graphics PUBLIC nxrt_platform nxrt_volk nxrt_nvn nxrt_astc2bc7 PRIVATE nxrt_vma SDL3::SDL3-static)
 endif()
 if(NXRT_BUILD_INPUT)
     add_library(nxrt_input STATIC ${nxrt_input_sources})

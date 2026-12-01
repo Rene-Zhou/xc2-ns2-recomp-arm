@@ -90,6 +90,12 @@ if(TARGET nxrt_shader_cache)
 endif()
 
 if(NXRT_BUILD_GRAPHICS)
+    add_executable(nxrt_texture_tests "${runtime_tests}/test_main.cpp" texture_codec.cpp
+        "${runtime_tests}/gfx/test_nvn_format.cpp")
+    target_include_directories(nxrt_texture_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
+    target_link_libraries(nxrt_texture_tests PRIVATE nxrt_graphics)
+    add_test(NAME texture_codec COMMAND nxrt_texture_tests texture_codec)
+    add_test(NAME texture_formats COMMAND nxrt_texture_tests gfx_nvn_format)
     add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_present_pass.cpp")
     target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")

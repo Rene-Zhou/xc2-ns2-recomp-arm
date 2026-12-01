@@ -4,6 +4,7 @@
 // astcenc decoder linked into the program instead of loading the DLLs (cmake/a2b_cpp.cmake sets both).
 #include "astc2bc7.h"
 
+#ifndef A2B_ASTC_STATIC
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,6 +13,7 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,7 +37,9 @@ namespace {
 
 // ---------------------------------------------------------------- astcenc DLL dispatch
 struct AstcApi {
+#ifndef A2B_ASTC_STATIC
     HMODULE module = nullptr;
+#endif
     const char* isa = nullptr;
     decltype(&astcenc_config_init) config_init = nullptr;
     decltype(&astcenc_context_alloc) context_alloc = nullptr;
@@ -163,7 +167,7 @@ a2b_status a2b_init(const char* dll_dir) { return ensure_astc(dll_dir); }
 
 a2b_encoder a2b_bc7_encoder(const char** name) {
 #ifdef A2B_BC7E_CPP
-    if (name) *name = std::strcmp(bc7e_cpp::bc7e_cpp_variant(), "avx2") == 0 ? "bc7e C++ (AVX2)" : "bc7e C++ (x86-64)";
+    if (name) *name = std::strcmp(bc7e_cpp::bc7e_cpp_variant(), "avx2") == 0 ? "bc7e C++ (AVX2)" : "bc7e C++ (baseline)";
     return A2B_ENCODER_CPP;
 #else
     if (name) *name = "bc7e ISPC";
