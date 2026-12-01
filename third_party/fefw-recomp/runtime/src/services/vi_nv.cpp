@@ -153,6 +153,16 @@ struct ViState {
     bool vsync_stop = false;
     std::condition_variable cv;
     std::thread th;
+
+    ~ViState() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            vsync_stop = true;
+            cv.notify_all();
+        }
+        th.join();
+    }
 };
 ViState& vi() {
     static ViState s;

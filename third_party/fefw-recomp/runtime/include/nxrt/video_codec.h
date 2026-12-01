@@ -24,11 +24,20 @@
 #pragma once
 #include <cstdint>
 
+struct Ctx;
+
 namespace nxrt::media {
+
+void media_drain_signals(::Ctx* c);
 
 // Registers the host handlers (Switch 2 games only) and forces the imports to them. False when off, not Switch 2, or built without
 // libvpx (NXRT_HAVE_LIBVPX). Safe to call more than once.
 bool install_video_codec_hle();
+
+// The renderer can track guest texture writes as decoded images are copied out of their pools.
+using MovieTextureWrite = void (*)(const void*, uint64_t);
+using MovieBegin = void (*)();
+void set_movie_texture_callbacks(MovieTextureWrite write, MovieBegin begin);
 
 // True once install_video_codec_hle() routed the decoders to the host.
 bool video_codec_enabled();

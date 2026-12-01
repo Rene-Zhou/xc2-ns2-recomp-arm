@@ -91,7 +91,7 @@ if __name__ == "__main__":
     # the translated archive shader without changing it or rerunning setup.
     shader = dest / "shader_cache/spirv" / (digest + ".spv")
     before = (shader.stat().st_mtime_ns, shader.read_bytes())
-    result = subprocess.run([dest / "xc2-play", *(["--gfx", "window"] if window else [])], cwd=root)
+    result = subprocess.run([dest / "xc2-play", *([] if window else ["--gfx", "headless"])], cwd=root)
     log = (dest / "logs/player.log").read_text()
     if result.returncode != 23 or ": 1 records" not in log or "rtld returned 23;" not in log:
         raise ValueError("second launch did not reuse the installed cache: " + log[-1000:])

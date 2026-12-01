@@ -34,8 +34,6 @@
 #include <thread>
 #include <vector>
 
-#include <windows.h>
-
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -85,10 +83,15 @@ std::atomic<uint64_t> s_packets{0}, s_pictures{0}, s_acquired{0}, s_released{0};
 // Decode time of the packets since the last stats line (worker threads): total and the slowest, in microseconds.
 std::atomic<uint64_t> s_dec_us{0}, s_dec_n{0}, s_dec_max_us{0};
 
+int64_t monotonic_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // A stats line at most every 5 s while a movie plays: packets in, pictures decoded, frames acquired and released by the player.
 void stats_tick() {
     static std::atomic<int64_t> last_ns{0};
-    const int64_t now = static_cast<int64_t>(GetTickCount64()) * 1000000;
+    const int64_t now = monotonic_ms() * 1000000;
     int64_t prev = last_ns.load(std::memory_order_relaxed);
     if (prev && now - prev < 5'000'000'000ll) return;
     if (!last_ns.compare_exchange_strong(prev, now)) return;
@@ -406,12 +409,10 @@ void worker_main(Decoder* d) {
             out.emplace_back();
             out.back().eos = true;
         } else if (av1) {
-            LARGE_INTEGER t0, t1, hz;
-            QueryPerformanceCounter(&t0);
+            const auto start = std::chrono::steady_clock::now();
             decode_packet(*d, av1, k, out);
-            QueryPerformanceCounter(&t1);
-            QueryPerformanceFrequency(&hz);
-            const uint64_t us = static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000000 / hz.QuadPart);
+            const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
             s_dec_us += us;
             s_dec_n++;
             for (uint64_t m = s_dec_max_us.load(); us > m && !s_dec_max_us.compare_exchange_weak(m, us);) {}
@@ -641,7 +642,7 @@ void vd_stop(::Ctx* c) { RET(0); }
 
 void vd_decode_async(::Ctx* c) {   // (self, const nn::movie::Buffer*)
     Decoder* d = dec_of(A(0));
-    if (d) d->last_call = static_cast<int64_t>(GetTickCount64());
+    if (d) d->last_call = monotonic_ms();
     const uint64_t buf = A(1);
     if (!d || !buf) { RET(0); return; }
     const uint64_t data = rd64(buf + kBufData), n = rd64(buf + kBufFilled);
@@ -671,7 +672,7 @@ void vd_decode_async(::Ctx* c) {   // (self, const nn::movie::Buffer*)
 }
 
 uint32_t acquire(Decoder* d, uint64_t* out, int* idx) {
-    d->last_call = static_cast<int64_t>(GetTickCount64());
+    d->last_call = monotonic_ms();
     std::unique_lock<std::mutex> lk(d->mu);
     // The library's Acquire waits for a picture: the player calls it when it needs one, and a "nothing ready" answer here sends it
     // into a wait of its own that nothing ever wakes (measured 2026-11-18: it asked once, got 0x7b, and the movie stopped while four
@@ -733,7 +734,7 @@ void vd_acquire_index(::Ctx* c) {   // (self, VideoFrame** out, int* index)
 
 void vd_release(::Ctx* c) {   // (self, VideoFrame*)
     Decoder* d = dec_of(A(0));
-    if (d) d->last_call = static_cast<int64_t>(GetTickCount64());
+    if (d) d->last_call = monotonic_ms();
     const uint64_t f = A(1);
     if (!d) { RET(0); return; }
     {
@@ -956,7 +957,7 @@ void movie_tick() {
         live = g_reg;
     }
     bool handed = false;
-    const int64_t now = static_cast<int64_t>(GetTickCount64());
+    const int64_t now = monotonic_ms();
     for (Decoder* d : live) {
         if (!d) continue;
         {
@@ -973,7 +974,7 @@ void movie_tick() {
                 NXLOG_I(kTag, "tick %llu: frames %zu free %zu ready %zu decoded %zu pending %zu queue %zu, last call %lld ms ago",
                         static_cast<unsigned long long>(t), d->frames.size(), d->free_.size(), d->ready.size(), d->decoded.size(),
                         d->pending_free.size(), d->queue.size(),
-                        static_cast<long long>(d->last_call.load() ? GetTickCount64() - static_cast<uint64_t>(d->last_call.load()) : -1));
+                        static_cast<long long>(d->last_call.load() ? now - d->last_call.load() : -1));
         }
         const bool work = !d->queue.empty() || !d->decoded.empty();
         if (work && d->last_call.load() && now - d->last_call.load() > 2000) {

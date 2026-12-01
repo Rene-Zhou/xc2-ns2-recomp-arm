@@ -99,7 +99,7 @@ NXTEST(set_available_language_codes) {
     CHECK_EQ(r.get<int32_t>(0), 18);
 
     // cmd 1 into a 160-byte C buffer: 15 codes, the 16th slot stays untouched (zero).
-    uint8_t buf[160];
+    auto& buf = nxsvc::guest_array<160>();
     std::memset(buf, 0, sizeof buf);
     r = s.call(1, nxsvc::Args().buf_c(buf, sizeof buf));
     CHECK_EQ(r.result, 0u);
@@ -182,7 +182,7 @@ NXTEST(set_get_device_nickname) {
     default_profile();
     nxsvc::Session s = nxsvc::connect("set");
     REQUIRE(s.valid());
-    uint8_t buf[0x80];
+    auto& buf = nxsvc::guest_array<0x80>();
     std::memset(buf, 0xEE, sizeof buf);
     nxsvc::Reply r = s.call(11, nxsvc::Args().buf_c(buf, sizeof buf));
     CHECK_EQ(r.result, 0u);
@@ -212,7 +212,7 @@ NXTEST(set_get_firmware_version_for_debug) {
     REQUIRE(s.valid());
     uint8_t want[0x100];
     expected_firmware(want);
-    uint8_t buf[0x80];
+    auto& buf = nxsvc::guest_array<0x80>();
     std::memset(buf, 0xEE, sizeof buf);
     nxsvc::Reply r = s.call(10, nxsvc::Args().buf_c(buf, sizeof buf));
     CHECK_EQ(r.result, 0u);
@@ -228,7 +228,7 @@ NXTEST(set_sys_firmware_version) {
     uint8_t want[0x100];
     expected_firmware(want);
     for (uint32_t cmd : {3u, 4u}) {
-        uint8_t buf[0x100];
+        auto& buf = nxsvc::guest_array<0x100>();
         std::memset(buf, 0xEE, sizeof buf);
         nxsvc::Reply r = s.call(cmd, nxsvc::Args().buf_c(buf, sizeof buf));
         CHECK_EQ(r.result, 0u);
@@ -305,7 +305,7 @@ NXTEST(set_sys_device_nickname) {
     default_profile();
     nxsvc::Session s = nxsvc::connect("set:sys");
     REQUIRE(s.valid());
-    uint8_t buf[0x80];
+    auto& buf = nxsvc::guest_array<0x80>();
     std::memset(buf, 0xEE, sizeof buf);
     nxsvc::Reply r = s.call(77, nxsvc::Args().buf_c(buf, sizeof buf));
     CHECK_EQ(r.result, 0u);
@@ -320,13 +320,14 @@ NXTEST(set_sys_settings_item_value) {
     nxsvc::Session s = nxsvc::connect("set:sys");
     REQUIRE(s.valid());
 
-    char name[0x48] = {}, key[0x48] = {};
+    auto& name = nxsvc::guest_array<0x48, char>();
+    auto& key = nxsvc::guest_array<0x48, char>();
     std::strcpy(name, "idle");
     std::strcpy(key, "dim_level_percent_lcd");
     nxsvc::Reply r = s.call(37, nxsvc::Args().buf_x(name, 0x48, 0).buf_x(key, 0x48, 1));
     CHECK_EQ(r.result, 0u);
     CHECK_EQ(r.get<uint64_t>(0), 4ull);
-    uint8_t out[16];
+    auto& out = nxsvc::guest_array<16>();
     std::memset(out, 0xAA, sizeof out);
     r = s.call(38, nxsvc::Args().buf_x(name, 0x48, 0).buf_x(key, 0x48, 1).buf_b(out, sizeof out));
     CHECK_EQ(r.result, 0u);

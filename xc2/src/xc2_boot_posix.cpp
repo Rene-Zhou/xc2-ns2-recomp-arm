@@ -7,12 +7,19 @@
 #include "xc2ns2_game.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/fiber.h"
 #include "nxrt/services.h"
 #ifdef XC2_NATIVE_INPUT
 #include "nxrt/controller.h"
 #endif
 #ifdef XC2_NATIVE_GRAPHICS
 #include "nxrt/gfx.h"
+#include "nxrt/extras.h"
+#include "nxrt/frame_limiter.h"
+#include "nxrt/nvn_backend.h"
+#ifdef XC2_NATIVE_MEDIA
+#include "nvn_core.h"
+#endif
 #include "nxrt/platform.h"
 #endif
 #include "nxrt/kernel.h"
@@ -20,10 +27,17 @@
 #include "nxrt/module.h"
 #include "nxrt/nxmodule.h"
 #include "nxrt/svc.h"
+#include "nxrt/switch2_graphics.h"
+#ifdef XC2_NATIVE_MEDIA
+#include "nxrt/movie_vdec.h"
+#include "nxrt/video_codec.h"
+#endif
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <span>
 #include <string_view>
 
@@ -35,28 +49,88 @@ extern "C" void xc2_audio301_install();
 namespace {
 std::span<const ModEntry> modules;
 #ifdef XC2_NATIVE_GRAPHICS
-class PlayerWindow {
+// SVCs also run on guest workers. Only the thread that created the SDL window pumps it.
+thread_local void (*window_events)() = nullptr;
+void pump_player_window() {
+    if (!window_events) return;
+    using Clock = std::chrono::steady_clock;
+    static thread_local auto next = Clock::time_point::min();
+    const auto now = Clock::now();
+    if (now < next) return;
+    next = now + std::chrono::milliseconds(5);
+    window_events();
+    if (nxrt::platform::quit_requested()) {
+        NXLOG_I("boot", "Window closed by player");
+        nxrt::nvn::backend_flush_caches();
+        nxrt::log_flush();
+        // Guest and shader workers can still be running. Avoid tearing down their shared state.
+        std::_Exit(0);
+    }
+}
+
+class PlayerGraphics {
 public:
-    bool open() {
+    PlayerGraphics() {
+        instance_ = this;
+        nxrt::nvn::set_device_initializer(initialize_guest_device);
+    }
+
+    bool open_window() {
         if (!nxrt::platform::init({.gamepads = true, .video = true})) return false;
         active_ = true;
         if (!nxrt::platform::create_window({.title = "Xenoblade Chronicles 2"})) return false;
-        nxrt::gfx::DeviceDesc desc;
-        desc.app_name = "XC2";
-        desc.headless = 0;
+        if (!create_device(false)) return false;
         std::string error;
-        device_ = nxrt::gfx::Device::create(desc, &error);
-        if (device_) renderer_ = nxrt::gfx::Renderer::create(*device_, {}, &error);
+        renderer_ = nxrt::gfx::Renderer::create(*device_, {}, &error);
         if (!renderer_) NXLOG_E("boot", "Cannot start Vulkan presentation: %s", error.c_str());
         return renderer_ != nullptr;
     }
-    ~PlayerWindow() {
+
+    ~PlayerGraphics() {
+        nxrt::nvn::set_device_initializer(nullptr);
+        if (backend_) nxrt::nvn::shutdown_backend();
         renderer_.reset();
         device_.reset();
         if (active_) nxrt::platform::shutdown();
+        instance_ = nullptr;
     }
+
 private:
+    bool create_device(bool headless) {
+        nxrt::gfx::DeviceDesc desc;
+        desc.app_name = "XC2";
+        desc.headless = headless;
+        std::string error;
+        device_ = nxrt::gfx::Device::create(desc, &error);
+        if (!device_) NXLOG_E("boot", "Cannot create a Vulkan device: %s", error.c_str());
+        return device_ != nullptr;
+    }
+
+    static bool initialize_guest_device() {
+        auto& player = *instance_;
+        std::lock_guard lock(player.mutex_);
+        if (player.backend_) return true;
+        if (!player.device_ && !player.create_device(true)) return false;
+        nxrt::nvn::BackendDesc desc;
+        desc.device = player.device_.get();
+        desc.renderer = player.renderer_.get();
+        desc.limiter = &player.limiter_;
+        desc.keep_aspect = nxrt::config_get_bool("gfx", "keep_aspect", true);
+        desc.register_entry_points = false;
+#ifdef XC2_NATIVE_MEDIA
+        desc.movie_tick = nxrt::media::movie_tick;
+        desc.movie_tick_guest = nxrt::media::movie_tick_guest;
+#endif
+        player.backend_ = nxrt::nvn::install_backend(desc);
+        if (!player.backend_) NXLOG_E("boot", "Cannot initialize the NVN replay backend");
+        return player.backend_;
+    }
+
+    static inline PlayerGraphics* instance_;
+    std::mutex mutex_;
     bool active_ = false;
+    bool backend_ = false;
+    nxrt::FrameLimiter limiter_;
     std::unique_ptr<nxrt::gfx::Device> device_;
     std::unique_ptr<nxrt::gfx::Renderer> renderer_;
 };
@@ -126,14 +200,31 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         if (!result.ok()) return 1;
         NXLOG_I("boot", "%s: registered %zu functions", mod.file, result.functions);
     }
+    nxrt::install_fiber_hle();
 #ifdef XC2_NATIVE_INPUT
     nxrt::services::register_npad_readers();
 #endif
 #ifdef XC2_NATIVE_AUDIO
     if (std::getenv("XC2_301_AUDIO")) xc2_audio301_install();
 #endif
+#ifdef XC2_NATIVE_MEDIA
+    nxrt::media::install_video_codec_hle();
+    nxrt::media::install_movie_decoder_hle();
+    nxrt::svc_set_media_hook(nxrt::media::media_drain_signals);
+#ifdef XC2_NATIVE_GRAPHICS
+    nxrt::media::set_movie_texture_callbacks(nxrt::nvn::be::textures_cpu_wrote, nxrt::nvn::be::film_texture_begin_film);
+#endif
+#endif
     if (std::getenv("XC2_301_OPUS")) xc2_opus301_install();
+#ifdef XC2_NATIVE_GRAPHICS
+    nxrt::install_switch2_graphics_hle(nxrt::extras::hdr_note_layer_luminance);
+#else
+    nxrt::install_switch2_graphics_hle();
+#endif
     nxrt::nvn::install();
+#ifdef XC2_NATIVE_GRAPHICS
+    nxrt::nvn::register_all_impls();
+#else
     nxrt::nvn::register_api_builders();
     nxrt::nvn::register_api_cmdbuf();
     nxrt::nvn::register_api_texture_builder();
@@ -146,6 +237,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     nxrt::nvn::register_api_vertex();
     nxrt::nvn::register_api_program();
     nxrt::nvn::be::shader_cache();
+#endif
     nxrt::module_override_symbol("nvnBootstrapLoader");
     if (const auto addr = nxrt::nxmodule_find_export("nvnBootstrapLoader"))
         nxrt::fn_register(addr, nxrt::hle_lookup("nvnBootstrapLoader"));
@@ -156,8 +248,8 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         return 1;
     }
 #ifdef XC2_NATIVE_GRAPHICS
-    PlayerWindow window;
-    if (windowed && !window.open()) return 1;
+    PlayerGraphics graphics;
+    if (windowed && !graphics.open_window()) return 1;
 #endif
     const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
     if (!main_handle) return 1;
@@ -166,19 +258,30 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     // Host relocation followed by entry at rtld+0, with the retail boot register state.
     ctx->x[0] = ctx->x[1] = ctx->x[2] = ctx->x[3] = ctx->x[30] = 0;
     NXLOG_I("boot", "Entering rtld at %#llx", static_cast<unsigned long long>(rtld->base()));
+    void (*pump)() = nullptr;
 #ifdef XC2_NATIVE_INPUT
     nxrt::controller::Session controllers;
-    if (controllers.open()) {
-        nxrt::svc_set_busy_hook(nxrt::controller::pump);
-        nxrt::kernel::set_blocked_hook(nxrt::kernel::current_thread()->host_tid, nxrt::controller::pump);
+    if (controllers.open()) pump = nxrt::controller::pump;
+#endif
+#ifdef XC2_NATIVE_GRAPHICS
+    if (windowed) {
+        window_events = pump ? pump : +[] { nxrt::platform::pump_events(false); };
+        pump = pump_player_window;
     }
 #endif
+    if (pump) {
+        nxrt::svc_set_busy_hook(pump);
+        nxrt::kernel::set_blocked_hook(nxrt::kernel::current_thread()->host_tid, pump);
+    }
     nxrt::dispatch_call(ctx, rtld->base());
     const auto status = static_cast<int>(ctx->x[0] & 0xff);
     NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());
-#ifdef XC2_NATIVE_INPUT
-    nxrt::kernel::set_blocked_hook(0, nullptr);
-    nxrt::svc_set_busy_hook(nullptr);
+    if (pump) {
+        nxrt::kernel::set_blocked_hook(0, nullptr);
+        nxrt::svc_set_busy_hook(nullptr);
+    }
+#ifdef XC2_NATIVE_GRAPHICS
+    window_events = nullptr;
 #endif
     nxrt::kernel::main_thread_release();
     return status;

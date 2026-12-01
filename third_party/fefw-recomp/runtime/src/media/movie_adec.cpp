@@ -8,13 +8,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <vector>
-
-#include <windows.h>
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"

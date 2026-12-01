@@ -11,9 +11,11 @@
 //   ... Args().u32(1).u64(2) packs inputs, Reply::get<uint32_t>(0) reads outputs ...
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,19 @@ namespace nxsvc {
 
 constexpr uint32_t kSfci = 0x49434653u;
 constexpr uint32_t kSfco = 0x4F434653u;
+
+// HIPC buffer descriptors encode guest addresses. Construct writable buffers inside
+// the guest mapping so a partial write, an unchanged byte, or an aliased descriptor
+// is observed directly by the test through the original buffer.
+template <size_t N, class T = uint8_t>
+auto& guest_array(const std::array<T, N>& initial = {}) {
+    using Array = T[N];
+    const auto addr = nxrt::mem::alloc_kernel(sizeof(Array), alignof(T));
+    if (!addr) throw std::bad_alloc();
+    auto& array = *reinterpret_cast<Array*>(addr);
+    std::memcpy(array, initial.data(), sizeof array);
+    return array;
+}
 
 // Request arguments: raw data in order, plus handles and buffers.
 struct Args {
@@ -62,6 +77,13 @@ struct Args {
     Args& with_pid() { pid = true; return *this; }
     // Buffers by Switchbrew type: A = send (service reads), B = receive (service writes), X = pointer (service reads), C = receive list.
     Args& buf_a(const void* p, uint64_t n, uint32_t attr = 0) { a.push_back({reinterpret_cast<uint64_t>(p), n, attr}); return *this; }
+    Args& send_bytes(const void* p, size_t n) {
+        const auto addr = nxrt::mem::alloc_kernel(n);
+        if (!addr) throw std::bad_alloc();
+        auto* data = reinterpret_cast<void*>(addr);
+        if (n) std::memcpy(data, p, n);
+        return buf_a(data, n);
+    }
     Args& buf_b(void* p, uint64_t n, uint32_t attr = 0) { b.push_back({reinterpret_cast<uint64_t>(p), n, attr}); return *this; }
     Args& buf_w(void* p, uint64_t n, uint32_t attr = 0) { w.push_back({reinterpret_cast<uint64_t>(p), n, attr}); return *this; }
     Args& buf_x(const void* p, uint32_t n, uint32_t index = 0) { x.push_back({reinterpret_cast<uint64_t>(p), n, index}); return *this; }
@@ -228,11 +250,16 @@ private:
 // Cheap to construct again; resets the service state and the ipc statistics.
 struct Env {
     Env() {
+#ifdef _WIN32
         nxrt::InitOptions io;
         io.crash_handler = false;
         io.watchdog = false;
         io.memguard = false;
         nxrt::init(io);
+#else
+        nxrt::mem::init();
+        nxrt::svc_init();
+#endif
         nxrt::ipc::registry_reset();
         nxrt::services::register_all();
         nxrt::services::reset_all();

@@ -186,13 +186,10 @@ void clear_imgui_input(ImGuiContext* ctx) {
 }  // namespace
 
 namespace {
-std::atomic<int> g_shader_backlog{0};
 inline ImU32 rgba_to_imu32(uint32_t rgba) {
     return IM_COL32((rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
 }
 }
-void set_shader_backlog(int pending) { g_shader_backlog.store(pending < 0 ? 0 : pending, std::memory_order_relaxed); }
-int shader_backlog() { return g_shader_backlog.load(std::memory_order_relaxed); }
 
 void HudCanvas::rect_filled(float x0, float y0, float x1, float y1, uint32_t rgba, float rounding) const {
     if (draw_list) static_cast<ImDrawList*>(draw_list)->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), rgba_to_imu32(rgba), rounding);

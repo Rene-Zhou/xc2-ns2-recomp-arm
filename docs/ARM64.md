@@ -9,10 +9,10 @@
 | 1 · 最小举升闭环 | 同一份自编 AArch64 程序在 Linux Arm64 和 Apple Silicon 上完成举升、编译和执行 | 已通过 |
 | 2 · 无窗口运行时 | 两端均从只读文件卷加载 ELF，在带独立 TLS 的 guest 线程中执行，完成别名读写、权限切换、释放和正常退出。17 项同步测试和 13 项文件卷测试通过 | 已通过合成模块验收 |
 | 3 · 零售版启动 | 七模块完成 ABI 校验和重定位，自编 rtld 经系统时钟调用跳转到 main。零售 SDK 的启动参数已接入主线程句柄，首次申请虚拟地址时会调用 SDK 初始化函数。已接入线程优先级与虚拟核心掩码、内存、进程信息、事件等待与地址仲裁，客体可经 sm: 和 fsp-srv 读取本地 RomFS | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
-| 4 · 画面、声音与输入 | 已接入 NVN 绘图、清屏、复制和计算命令记录。两端的 Vulkan 输出管线可读回裁切、缩放及黑边像素。游戏 SDK 的 OutputStream 已接入 SDL3，自编音频通过同一接口写入并唤醒等待缓冲区的线程。SDL 支持立体声与六声道，虚拟手柄可通过 SDK 读取 Plus 键和左摇杆 | 游戏命令的 Vulkan 回放、标题画面、真实设备的声音和输入、过场及存档 |
-| 5 · 本地安装与打包 | 已提供原生工具包：本地七模块构建、归档着色器翻译、运行时预填充入口及缓存复用。CI 从空目录解包，生成本地启动器。自编七模块程序第二次启动时重新读取同一份着色器，文件内容和修改时间均保持不变 | 可启动的零售版安装包、首帧时生成的着色器和第二次游戏启动 |
+| 4 · 画面、声音与输入 | 已接入 NVN 命令队列、纹理上传、Vulkan 回放和画面输出。云端 Linux 的 Vulkan 软件驱动已通过真实队列提交与图像读回，清屏测试的 3072 个像素全部匹配。两端的输出管线可读回裁切、缩放及黑边像素。游戏 SDK 的 OutputStream 已接入 SDL3，自编音频通过同一接口写入并唤醒等待缓冲区的线程。SDK 过场接口能从自编样片读回 AV1 图像及六声道 Vorbis PCM。SDL 支持立体声与六声道，虚拟手柄可通过 SDK 读取 Plus 键和左摇杆 | 零售版命令流、标题画面、真实设备的声音和输入、过场及存档 |
+| 5 · 本地安装与打包 | 已提供原生工具包：本地七模块构建、归档着色器翻译、运行时预填充入口及缓存复用。CI 从空目录解包，生成本地启动器。自编七模块程序第二次启动时创建 Vulkan 窗口并重新读取同一份着色器，文件内容和修改时间均保持不变 | 可启动的零售版安装包、首帧时生成的着色器和第二次游戏启动 |
 
-两套原生 runner 的安装与打包记录见 [GitHub Actions](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46646773782)。云端没有零售版 ExeFS 或 RomFS。
+两套原生 runner 的安装与打包记录见 [GitHub Actions](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46650299876)。云端没有零售版 ExeFS 或 RomFS。
 
 ## 从哪里开始
 
@@ -22,6 +22,8 @@
 | 内核与内存 | [运行时 CMake](../third_party/fefw-recomp/runtime/CMakeLists.txt)显式要求 Windows，内存读写助手直接把 guest 地址当作宿主指针 | 在两个平台分别验证 guest 固定映射、别名和宿主页大小，再拆出内存、线程、时钟与异常处理的宿主实现 |
 | 链接与启动 | [发布工程](../xc2/release/CMakeLists.txt)链接 Win32 库并通过 .def 导出接口，[模块表](../xc2/src/xc2_modules.h)由玩家本地生成的程序传给运行时 | 保持模块注册协议，分别验证 ELF 和 Mach-O 的符号可见性、动态库查找以及七模块链接 |
 | 图形与音频 | 现有图形路径通过 SDL3 和 Vulkan 重放 NVN/NVN2，声音输出依赖 Windows | Linux 先验证原生 Vulkan，macOS 先用 MoltenVK 枚举设备并核对回放所需特性；为声音输出接入跨平台后端 |
+
+原生播放器接入了显示、GPU 驱动、账户、电源、设置及 applet 服务。SDK 可创建显示层、取得原生窗口并等待垂直同步。游戏任务通过 SDK 的纤程接口挂起，可在另一个工作线程恢复。
 
 ## 代码清理与复用范围
 
@@ -70,6 +72,8 @@ ctest --test-dir "$out/build" --output-on-failure
 
 如需一起测试声音输出，在配置时增加 `-DNXRT_BUILD_AUDIO=ON`。这会编译与桌面版本相同的固定版本 SDL3。无显示服务的 Linux CI 另加 `-DSDL_UNIX_CONSOLE_BUILD=ON`。音频测试向独立的立体声和六声道流提交 PCM 数据，检查队列按设备时钟排空；CI 使用 SDL 虚拟音频设备，实际扬声器输出待验收。增加 `-DNXRT_BUILD_INPUT=ON` 可运行手柄测试，覆盖连接、按键、摇杆及断开后清除状态。
 
+过场解码使用 dav1d、Vorbis 和 Ogg。Ubuntu 安装 `pkg-config libdav1d-dev libvorbis-dev libogg-dev`，macOS 用 Homebrew 安装 `pkgconf dav1d libvorbis libogg`。播放器默认开启过场解码。单独运行测试时，增加 `-DNXRT_BUILD_MEDIA=ON`。
+
 增加 `-DNXRT_BUILD_GRAPHICS=ON` 会编译桌面版本使用的 Vulkan 设备层、NVN 局部清屏和最终画面输出管线。图形测试需要 Vulkan 1.3 驱动和 Khronos validation layer；清屏测试从图像读回像素并核对通道与边界。画面输出测试使用自编图案核对裁切、黑边和缩放效果。
 
 ### 在本地构建七模块启动程序
@@ -85,7 +89,7 @@ cmake --build "$out" --target xc2_boot --parallel 2
 cmake --install "$out" --prefix "$XC2_INSTALL"
 ```
 
-构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。将 `XC2_ROMFS` 设为 RomFS 的绝对路径，执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。默认无窗口启动。传入 `--gfx window` 会在 SDL 窗口中建立 Vulkan 表面及交换链。零售版需要的内核服务和 NVN 命令回放仍在移植。单独构建七个静态库可使用目标 `xc2_modules`。
+构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。将 `XC2_ROMFS` 设为 RomFS 的绝对路径，执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。默认无窗口启动。传入 `--gfx window` 会在 SDL 窗口中建立 Vulkan 表面及交换链。真实零售版首帧仍待验收。单独构建七个静态库可使用目标 `xc2_modules`。
 
 ### 安装 Arm64 开发工具包
 
@@ -110,7 +114,7 @@ python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL"
 
 `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。本地预填充等待玩家退出；终端会提示何时可按 Ctrl+C 结束采集。已经收集到的块会翻译并保留，未取得首帧时安装器保留未完成状态。原生启动程序会读取安装生成的着色器索引。自编客体调用同一套 NVN 入口注册着色器时，运行时能采集归档里没有的 SM86 代码和控制块。完整游戏的命令回放和首帧仍待接入。自动测试还覆盖从已有压缩包读回着色器、缩短预加载顺序时保留旧条目，以及未写完的新包保留旧缓存。游戏二次启动仍待验收。
 
-本地安装的启动入口是 `"$XC2_INSTALL/xc2-play"`。它从安装目录读取 3.0.1 配置、ExeFS、RomFS 和已有着色器缓存，日志写入 `logs/player.log`。需要检查本机的图形设备和窗口时，运行 `"$XC2_INSTALL/xc2-play" --gfx window`。
+本地安装的启动入口是 `"$XC2_INSTALL/xc2-play"`。它从安装目录读取 3.0.1 配置、ExeFS、RomFS 和已有着色器缓存，日志写入 `logs/player.log`。启动器默认打开 SDL 窗口，显式传入 `--gfx headless` 可无窗口运行。安装、预填充和游玩共用单实例锁。
 
 ### 单独检查宿主 ABI
 

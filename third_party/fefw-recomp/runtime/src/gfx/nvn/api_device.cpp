@@ -31,7 +31,7 @@
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
-#include "nxrt/movie_vdec.h"
+#include "nvn_movie.h"
 #include "nvn_abi.h"
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
@@ -43,6 +43,7 @@
 namespace nxrt::nvn {
 namespace be::gpu { bool mirror_capture_on(); }
 namespace {
+std::atomic<bool (*)()> g_initialize_device{nullptr};
 
 constexpr const char* kTag = "nvn";
 
@@ -78,6 +79,7 @@ int device_info_value(int info) {
 
 NVNboolean nvnDeviceInitialize(NVNdevice* device, const NVNdeviceBuilder* builder) {
     if (!device) return 0;
+    if (auto initialize = g_initialize_device.load(); initialize && !initialize()) return 0;
     const DeviceBuilderInfo info = builder ? decode(builder) : DeviceBuilderInfo{};
     auto* dev = new be::Device();
     dev->flags = info.flags;
@@ -273,6 +275,8 @@ thread_local GuestNvnProf t_gprof;
 
 }  // namespace
 
+void set_device_initializer(bool (*initialize)()) { g_initialize_device.store(initialize); }
+
 void gprof_note_recording(int64_t elapsed_ns, uint32_t cmds) {
     t_gprof.rec_ns += elapsed_ns;
     ++t_gprof.rec_lists;
@@ -372,7 +376,7 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     if (index < 4) w->present_serial[index].store(be::gpu::last_serial());
     // A movie's pictures are handed over here, on the presenting guest thread, so the player's events are signalled from guest code
     // as the console does (media::movie_tick_guest).
-    media::movie_tick_guest(abi::current_ctx());
+    if (const auto tick = be::guest_movie_tick.load()) tick(abi::current_ctx());
     be::gpu::present(w, index);
     const auto t1 = GuestNvnProf::clk::now();
     t_gprof.present_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();

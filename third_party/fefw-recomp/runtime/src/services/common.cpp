@@ -52,38 +52,46 @@ std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<v
 
 void register_all() {
     register_fs();
-#ifdef _WIN32
     register_settings();
+#ifdef _WIN32
     register_time();
+#endif
     register_power();
+#ifdef _WIN32
     register_logfault();
+#endif
     register_am();
     register_acc();
+#ifdef _WIN32
     register_hid();
     register_pl();
     register_network();
     register_misc();
     register_audio();
-    register_vi_nv();
 #endif
+    register_vi_nv();
 }
 
 void reset_all() {
     fs_reset();
-#ifdef _WIN32
     settings_reset();
+#ifdef _WIN32
     time_reset();
+#endif
     power_reset();
+#ifdef _WIN32
     logfault_reset();
+#endif
     am_reset();
     acc_reset();
+#ifdef _WIN32
     hid_reset();
     pl_reset();
     network_reset();
     misc_reset();
     audio_reset();
-    vi_nv_reset();
 #endif
+    vi_nv_reset();
     profile_reload();
 }
 

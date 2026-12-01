@@ -94,11 +94,13 @@ install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 set(vendor third_party/fefw-recomp)
 set(nxrt_root "${repo}/${vendor}/runtime")
 include("${nxrt_root}/platform/posix/sources.cmake")
+include("${nxrt_root}/platform/posix/media_sources.cmake")
+include("${nxrt_root}/platform/posix/replay.cmake")
 install(DIRECTORY "${nxrt_root}/../tools/textures/cmake" "${nxrt_root}/../tools/textures/include"
     "${nxrt_root}/../tools/textures/src" "${nxrt_root}/../tools/textures/licenses" DESTINATION "${vendor}/tools/textures")
 install(DIRECTORY "${nxrt_root}/../tools/tiling/include" "${nxrt_root}/../tools/tiling/licenses"
     DESTINATION "${vendor}/tools/tiling")
-foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources nxrt_graphics_sources nxrt_platform_sources nxrt_shader_cache_sources nxrt_nvn_sources)
+foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources nxrt_graphics_sources nxrt_replay_sources nxrt_media_sources nxrt_platform_sources nxrt_shader_cache_sources nxrt_nvn_sources)
     file(RELATIVE_PATH relative "${repo}" "${source}")
     cmake_path(GET relative PARENT_PATH directory)
     install(FILES "${source}" DESTINATION "${directory}")
@@ -106,9 +108,17 @@ endforeach()
 install(DIRECTORY "${nxrt_root}/include/" DESTINATION "${vendor}/runtime/include" FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY "${nxrt_root}/src/" DESTINATION "${vendor}/runtime/src" FILES_MATCHING
     PATTERN "*.h" PATTERN "*.inc" PATTERN "*.inl")
+install(DIRECTORY "${nxrt_root}/platform/posix/" DESTINATION "${vendor}/runtime/platform/posix"
+    FILES_MATCHING PATTERN "*.h")
+install(FILES "${nxrt_root}/third_party/nvidia_nis/NIS_Config.h" "${nxrt_root}/third_party/nvidia_nis/LICENSE.txt"
+    DESTINATION "${vendor}/runtime/third_party/nvidia_nis")
+install(FILES "${nxrt_root}/third_party/ffx_fsr1/LICENSE.txt" DESTINATION "${vendor}/runtime/third_party/ffx_fsr1")
+install(FILES "${nxrt_root}/third_party/dav1d/COPYING" DESTINATION "${vendor}/runtime/third_party/dav1d")
+install(FILES "${nxrt_root}/THIRD_PARTY_NOTICES.md" DESTINATION "${vendor}/runtime")
 install(FILES "${nxrt_root}/cmake/sdl.cmake" "${nxrt_root}/cmake/vulkan.cmake" "${nxrt_root}/cmake/zstd.cmake" DESTINATION "${vendor}/runtime/cmake")
 install(FILES "${nxrt_root}/platform/posix/CMakeLists.txt" "${nxrt_root}/platform/posix/sources.cmake"
-    "${nxrt_root}/platform/posix/memory_copy.h" DESTINATION "${vendor}/runtime/platform/posix")
+    "${nxrt_root}/platform/posix/replay.cmake" "${nxrt_root}/platform/posix/media.cmake" "${nxrt_root}/platform/posix/media_sources.cmake"
+    DESTINATION "${vendor}/runtime/platform/posix")
 install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2ns2/xc2ns2_core.cpp"
     "${nxrt_root}/games/xc2ns2/xc2ns2_data.cpp" DESTINATION "${vendor}/runtime/games/xc2ns2")
 install(FILES "${repo}/${vendor}/MODIFICATIONS.md" "${repo}/${vendor}/LICENSE" DESTINATION "${vendor}")

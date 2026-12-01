@@ -52,6 +52,8 @@ uint32_t struct_size(const char* name);            // 0 when unknown
 // Registers the HLE thunks: `nvnBootstrapLoader`, `nvnDeviceGetProcAddress` and a logging stub for every other entry point.
 // Idempotent. The module loader then resolves a guest import of any of these names to its thunk.
 void install();
+// Optional player hook to open the host GPU on the first guest device initialization.
+void set_device_initializer(bool (*initialize)());
 // Policy for a name that is not in the table (the real driver would return null for a name it does not know, but a game
 // built for a newer driver may ask for one): Stub (default; logged as UNKNOWN NVN PROC) or Null. [nvn] unknown / NXRT_NVN_UNKNOWN.
 enum class UnknownPolicy { Stub, Null };

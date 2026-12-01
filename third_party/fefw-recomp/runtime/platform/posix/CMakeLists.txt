@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set(nxrt_root "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+enable_language(ASM)
 include(sources.cmake)
 add_library(nxrt_memory STATIC ${nxrt_memory_sources})
 target_compile_features(nxrt_memory PUBLIC cxx_std_20)
@@ -11,6 +12,11 @@ target_link_libraries(nxrt_loader PUBLIC nxrt_memory ${CMAKE_DL_LIBS})
 
 find_package(Threads REQUIRED)
 target_link_libraries(nxrt_loader PUBLIC Threads::Threads)
+
+option(NXRT_BUILD_MEDIA "Decode Switch 2 movies with dav1d and Vorbis" OFF)
+if(NXRT_BUILD_MEDIA)
+    include(media.cmake)
+endif()
 
 option(NXRT_BUILD_AUDIO "Build native SDL audio output" OFF)
 option(NXRT_BUILD_INPUT "Build native SDL controller input" OFF)
@@ -42,7 +48,8 @@ if(NXRT_BUILD_GRAPHICS)
     FetchContent_MakeAvailable(astcenc)
     include("${nxrt_root}/../tools/textures/cmake/a2b_cpp.cmake")
     a2b_add_cpp_library(nxrt_astc2bc7 "${astcenc_SOURCE_DIR}")
-    add_library(nxrt_graphics STATIC ${nxrt_graphics_sources})
+    include(replay.cmake)
+    add_library(nxrt_graphics STATIC ${nxrt_graphics_sources} ${nxrt_replay_sources})
     target_include_directories(nxrt_graphics PRIVATE "${nxrt_root}/src/gfx")
     target_link_libraries(nxrt_graphics PUBLIC nxrt_platform nxrt_volk nxrt_nvn nxrt_astc2bc7 PRIVATE nxrt_vma SDL3::SDL3-static)
 endif()

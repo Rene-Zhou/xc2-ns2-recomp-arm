@@ -75,7 +75,7 @@ NXTEST(acc_list_users_writes_the_array) {
     REQUIRE(s.valid());
     // ListAllUsers (2) and ListOpenUsers (3): the array of 0xa Uids in the receive buffer; the first entry is the user, the rest zero.
     for (uint32_t cmd : {2u, 3u}) {
-        uint8_t buf[0xA0];
+        auto& buf = nxsvc::guest_array<0xA0>();
         std::memset(buf, 0xEE, sizeof buf);
         nxsvc::Reply r = s.call(cmd, Args().buf_c(buf, 0xA0));
         CHECK(r.ok());
@@ -112,7 +112,7 @@ NXTEST(acc_get_profile_and_base) {
     CHECK(r.ok());
     check_profile_base(r);
     // Get (0): ProfileBase in the reply, UserData (0x80 bytes) in the buffer: all zeros
-    uint8_t user_data[0x80];
+    auto& user_data = nxsvc::guest_array<0x80>();
     std::memset(user_data, 0xEE, sizeof user_data);
     r = prof.call(0, Args().buf_b(user_data, sizeof user_data));
     CHECK(r.ok());
@@ -135,7 +135,7 @@ NXTEST(acc_profile_image_is_empty) {
     CHECK(r.ok());
     CHECK_EQ(r.get<uint32_t>(0), 0u);
     // LoadImage (11): reports 0 and writes nothing into the buffer
-    uint8_t image[0x100];
+    auto& image = nxsvc::guest_array<0x100>();
     std::memset(image, 0xEE, sizeof image);
     r = prof.call(11, Args().buf_b(image, sizeof image));
     CHECK(r.ok());
@@ -196,7 +196,7 @@ NXTEST(acc_u1_list_qualified_users_is_140) {
     // acc:u1 command 140 is ListQualifiedUsers (Switchbrew's acc:u1 table): the array with the local user first
     nxsvc::Session sys = nxsvc::connect("acc:u1");
     REQUIRE(sys.valid());
-    uint8_t buf[0xA0];
+    auto& buf = nxsvc::guest_array<0xA0>();
     std::memset(buf, 0xEE, sizeof buf);
     nxsvc::Reply r = sys.call(140, Args().buf_c(buf, 0xA0));
     CHECK(r.ok());
@@ -214,14 +214,14 @@ NXTEST(acc_store_and_clear_thumbnail) {
     nxsvc::Session s = nxsvc::connect("acc:u0");
     REQUIRE(s.valid());
     std::vector<uint8_t> thumb(0x24000, 0x55);   // 256x144 RGBA, Switchbrew's size for StoreSaveDataThumbnail
-    nxsvc::Reply r = s.call(110, Args().bytes(kLocalUid, 16).buf_a(thumb.data(), thumb.size()));
+    nxsvc::Reply r = s.call(110, Args().bytes(kLocalUid, 16).send_bytes(thumb.data(), thumb.size()));
     CHECK(r.ok());
     // a picture of another size: ResultInvalidArrayLength 124-32 = 0x407C
     std::vector<uint8_t> small(0x1000, 0x55);
-    r = s.call(110, Args().bytes(kLocalUid, 16).buf_a(small.data(), small.size()));
+    r = s.call(110, Args().bytes(kLocalUid, 16).send_bytes(small.data(), small.size()));
     CHECK_EQ(r.result, 0x407Cu);
     // null uid: ResultInvalidUserId 0x287C
-    r = s.call(110, Args().bytes(kNullUid, 16).buf_a(thumb.data(), thumb.size()));
+    r = s.call(110, Args().bytes(kNullUid, 16).send_bytes(thumb.data(), thumb.size()));
     CHECK_EQ(r.result, 0x287Cu);
     // ClearSaveDataThumbnail (111): the local user yes, null no
     r = s.call(111, Args().bytes(kLocalUid, 16));

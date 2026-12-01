@@ -422,6 +422,7 @@ void stall_watch() {
         // tick past the budget on the calls that bailed out.
         g_stall_dumps.store(dump_no + 1, std::memory_order_relaxed);
         media_dump_state("stall");
+#ifdef _WIN32
         const std::string dump = nxrt::diag_thread_dump();
         const std::string path = "stall_" + std::to_string(dump_no + 1) + ".txt";
         {
@@ -429,6 +430,7 @@ void stall_watch() {
             if (f) f << "no new movie frame for " << (now - last) / 1e9 << " s\n" << dump;
         }
         NXLOG_W(kTag, "no new movie frame for %.1f s; guest thread dump -> %s (%zu bytes)", (now - last) / 1e9, path.c_str(), dump.size());
+#endif
     }
 }
 void install_player_trace() {

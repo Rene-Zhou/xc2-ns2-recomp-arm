@@ -52,6 +52,7 @@ class Runner:
         self.install = install
         self.state_dir = install / "setup"
         self.dry = dry
+        self.pass_fds = ()  # Native children retain the installation lock if the installer exits first.
         self.log_path = self.state_dir / LOG_FILE
         self.status_path = self.state_dir / STATE_FILE
         self.status = {"state": "idle", "step": "", "note": "", "started_at": now(), "steps": []}
@@ -146,7 +147,7 @@ class Runner:
             try:
                 p = subprocess.Popen([str(a) for a in argv], cwd=str(cwd) if cwd else None, env=full_env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True, errors="replace", bufsize=1)
+                                     text=True, errors="replace", bufsize=1, pass_fds=self.pass_fds)
             except OSError as exc:
                 msg = "  failed to start %s: %s" % (argv[0], exc)
                 self.log(msg)
@@ -2546,8 +2547,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     try:
         if native and log.exists():
             log.replace(log.with_suffix(".log.prev"))
-        p = subprocess.Popen(argv, cwd=str(install), env=full,
-                             stdout=subprocess.DEVNULL, stderr=errfile)
+        p = subprocess.Popen(argv, cwd=str(install), env=full, stdout=subprocess.DEVNULL,
+                             stderr=errfile, pass_fds=r.pass_fds if native else ())
     except OSError as e:
         if hasattr(errfile, "close"):
             errfile.close()
@@ -2918,7 +2919,7 @@ def native_build(r, kit, install, exefs, romfs, jobs):
     if not cmake:
         return r.end_step("build", started, False, "CMake 3.25 or newer is required")
     rc = r.run([cmake, "-S", kit / "xc2/recomp", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
-                "-DNXRT_BUILD_GRAPHICS=ON", "-DNX_PYTHON=" + str(py), "-DXC2_EXEFS=" + str(install / "exefs")])
+                "-DNXRT_BUILD_GRAPHICS=ON", "-DNXRT_BUILD_MEDIA=ON", "-DNX_PYTHON=" + str(py), "-DXC2_EXEFS=" + str(install / "exefs")])
     if rc:
         return r.end_step("build", started, False, "configuring the seven-module build failed")
     requirements = build / "lifter-requirements.txt"
@@ -2952,7 +2953,12 @@ def native_setup():
     runner.total_steps = 3 if args.install_arm64 else 1
     kit = args.repo.resolve()
     with (runner.state_dir / "prepare-cache.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("This installation is in use by another player or setup process.", file=sys.stderr)
+            return 1
+        runner.pass_fds = (lock.fileno(),)
         if args.install_arm64 and not native_build(runner, kit, runner.install, args.exefs, args.romfs, args.jobs):
             runner.write_status(state="failed")
             return 1

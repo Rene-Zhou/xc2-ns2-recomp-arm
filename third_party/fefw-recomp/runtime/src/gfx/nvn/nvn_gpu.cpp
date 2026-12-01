@@ -4,10 +4,13 @@
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
 #include "nxrt/nvn_backend.h"
+#include "nvn_movie.h"
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -221,7 +224,6 @@ void retire(int64_t budget_ns = 0) {
     }
 }
 
-thread_local bool t_render_thread = false;
 // [nvn] test_throw_every = N (tests only): every Nth recorded submission and every Nth present throws std::bad_alloc, to check that
 // a failed render job costs a frame and nothing else.
 void test_throw(std::atomic<uint64_t>& n) {
@@ -231,6 +233,8 @@ void test_throw(std::atomic<uint64_t>& n) {
 std::atomic<uint64_t> g_test_records{0}, g_test_presents{0};
 template <class Fn> struct OnExit { Fn fn; ~OnExit() { fn(); } };
 template <class Fn> OnExit<Fn> on_exit(Fn fn) { return OnExit<Fn>{std::move(fn)}; }
+#ifdef _WIN32
+thread_local bool t_render_thread = false;
 std::atomic<int> g_render_throw_reports{0};
 
 // A C++ exception thrown on the render thread is caught by render_loop, which aborts that job; the first few are logged with
@@ -246,13 +250,18 @@ LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#endif
+
 void render_loop() {
+#ifdef _WIN32
     t_render_thread = true;
     static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
     (void)veh;
+#endif
     g->tid = std::this_thread::get_id();
     log_set_thread_name("nvn-render");
     diag_register_thread("nvn-render", nullptr);   // so the freeze watchdog and the stall sampler can see its stack
+    auto unregister = on_exit([] { diag_unregister_thread(); });
     nxrt::hitch_set_render_thread();
     for (;;) {
         std::function<void()> job;
@@ -1442,8 +1451,12 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     {   // [nvn] submit_batch: auto = frame under Wine (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
+#ifdef _WIN32
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
         const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+#else
+        constexpr bool wine = false;
+#endif
         const std::string how = b == "auto" ? (wine ? "auto, Wine" : "auto, not Wine") : b;
         if (b == "auto") b = wine ? "frame" : "1";
         gp->frame_batch = b == "frame";
@@ -1614,6 +1627,13 @@ namespace nxrt::nvn {
 bool install_backend(const BackendDesc& desc) {
     if (!desc.device) return false;
     if (!be::gpu::bring_up(*desc.device, desc.renderer, desc.limiter, desc.keep_aspect)) return false;
+#ifdef _WIN32
+    be::present_movie_tick.store(desc.movie_tick ? desc.movie_tick : media::movie_tick);
+    be::guest_movie_tick.store(desc.movie_tick_guest ? desc.movie_tick_guest : media::movie_tick_guest);
+#else
+    be::present_movie_tick.store(desc.movie_tick);
+    be::guest_movie_tick.store(desc.movie_tick_guest);
+#endif
     if (desc.register_entry_points) {
         install();
         register_all_impls();

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "fiber_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -30,6 +32,7 @@ void enter_thread(std::shared_ptr<KThread> thread) {
     self = std::move(thread);
     self->host_tid = static_cast<uint32_t>(host_thread_id());
     log_set_thread_name(self->name.c_str());
+    diag_register_thread(self->name.c_str(), &self->ctx, self->id);
 }
 
 uint64_t read_cpu_ticks(pthread_t host) {
@@ -53,6 +56,8 @@ uint64_t read_cpu_ticks(pthread_t host) {
 
 void leave_thread(void*) {
     if (!self) return;
+    diag_unregister_thread();
+    posix::release_thread_fiber();
     {
         std::lock_guard guard(state_lock);
         self->final_cpu_ticks = read_cpu_ticks(pthread_self());
@@ -82,7 +87,10 @@ uint64_t thread_cpu_ticks(const KThread& thread) {
 
 KThread::~KThread() = default;
 KThread* current_thread() { return self.get(); }
-::Ctx* current_ctx() { return self ? &self->ctx : nullptr; }
+::Ctx* current_ctx() {
+    if (auto* fiber = posix::current_fiber_ctx()) return fiber;
+    return self ? &self->ctx : nullptr;
+}
 
 // The guest sees its preferred virtual core; the host scheduler can migrate the pthread.
 int sched_current_core() {
@@ -145,6 +153,7 @@ bool thread_join(uint32_t handle, uint32_t timeout_ms) {
 }
 
 void thread_exit() {
+    posix::exit_to_thread_root();
     leave_thread(nullptr);
     pthread_exit(nullptr);
 }

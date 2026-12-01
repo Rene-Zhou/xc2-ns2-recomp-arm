@@ -7,6 +7,8 @@
 
 namespace nxrt {
 
+void install_fiber_hle();
+
 // state: 0 = created but never started, 1 = suspended (saved context), 2 = finished.
 void fiber_dump(void (*cb)(void* user, uint64_t guest, uint64_t fn, uint64_t lr, uint64_t sp, int state), void* user);
 

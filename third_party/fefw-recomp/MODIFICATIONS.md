@@ -1,5 +1,9 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: POSIX players execute NVN command lists on Vulkan, including GPU memory pools, texture uploads, shaders, draw/compute replay, presentation, TAAU and spatial/HDR passes. Portable snapshot-based write tracking detects changes through guest aliases. Thread diagnostics, counters and the frame watchdog use native host APIs. The main thread services window events during blocking sleeps.
+- 2026-12-01: Native hosts decode Switch 2 AV1 video with dav1d and Vorbis audio with libvorbis. The player delivers decoder signals at guest SVC calls and marks written frame textures for GPU upload.
+- 2026-12-01: The POSIX runtime switches native stacks for guest SDK fibers, preserving suspended guest frames across a transfer between worker threads. The Switch 2 SDK display and graphics initialization hooks are shared between host platforms.
+- 2026-12-01: Native hosts register the display, GPU driver, applet, account, power and settings IPC services. Display shutdown joins its vsync worker.
 - 2026-12-01: Arm hosts now dispatch guest process exit, abort notifications, fatal breaks and debug strings. The POSIX diagnostic path reads guest memory under its mapping lock and flushes the log before terminating.
 - 2026-12-01: Both Arm hosts support Horizon thread priorities, virtual core masks and current-core queries. Wait queues consume guest priority and pthreads use the priority range available under their scheduling policy.
 - 2026-12-01: Native gamepad sessions borrow SDL when the player already owns its video subsystem. The Vulkan surface and swapchain remain valid through controller shutdown.

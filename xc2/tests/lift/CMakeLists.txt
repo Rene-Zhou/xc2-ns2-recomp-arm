@@ -24,6 +24,8 @@ set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
 add_executable(nxrt_service_tests fsp.cpp "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
+    "${runtime_tests}/test_svc_vi_nv.cpp" "${runtime_tests}/test_svc_am.cpp" "${runtime_tests}/test_svc_acc.cpp"
+    "${runtime_tests}/test_svc_settings.cpp" "${runtime_tests}/test_svc_power.cpp"
     "${runtime_tests}/test_kernel_sync.cpp" "${runtime_tests}/test_svc_info.cpp"
     "${runtime_tests}/test_ipc.cpp" "${runtime_tests}/test_svc_fs_romfs.cpp" "${runtime_tests}/test_svc_fs_volume.cpp" "${runtime_tests}/test_eh.cpp"
     "${runtime_tests}/test_eh_abi3.cpp" "${runtime_tests}/test_eh_typeinfo.cpp")
@@ -33,6 +35,15 @@ add_test(NAME guest_sync COMMAND nxrt_service_tests sync)
 set_tests_properties(guest_sync PROPERTIES TIMEOUT 90)
 add_test(NAME guest_volumes COMMAND nxrt_service_tests svc_fs_volume)
 set_tests_properties(guest_volumes PROPERTIES TIMEOUT 30)
+
+if(NXRT_BUILD_MEDIA)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(VORBISENC REQUIRED IMPORTED_TARGET vorbisenc vorbis ogg)
+    add_executable(xc2_retail_media_test retail_media.cpp)
+    target_link_libraries(xc2_retail_media_test PRIVATE nxrt_media PkgConfig::VORBISENC)
+    add_test(NAME retail_media COMMAND xc2_retail_media_test)
+    set_tests_properties(retail_media PROPERTIES TIMEOUT 30)
+endif()
 
 if(NXRT_BUILD_AUDIO)
     add_executable(xc2_retail_audio_test retail_audio.cpp ../../src/x2_audio301.cpp)
@@ -48,7 +59,7 @@ endif()
 add_test(NAME kernel_sync COMMAND nxrt_service_tests kernel_sync)
 set_tests_properties(kernel_sync PROPERTIES TIMEOUT 90)
 
-foreach(group ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
+foreach(group svc_vi_nv svc_am svc_acc svc_settings svc_power ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
     add_test(NAME ${group} COMMAND nxrt_service_tests ${group})
     set_tests_properties(${group} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -57,6 +68,16 @@ add_executable(xc2_retail_sdk_boot_test retail_sdk_boot.cpp)
 target_link_libraries(xc2_retail_sdk_boot_test PRIVATE nxrt_loader)
 add_test(NAME retail_sdk_boot COMMAND xc2_retail_sdk_boot_test)
 set_tests_properties(retail_sdk_boot PROPERTIES ENVIRONMENT "XC2_301_BOOTPARAM=1;XC2_301_VAMM=1" TIMEOUT 15)
+
+add_executable(xc2_retail_display_test retail_display.cpp)
+target_link_libraries(xc2_retail_display_test PRIVATE nxrt_loader)
+add_test(NAME retail_display COMMAND xc2_retail_display_test)
+set_tests_properties(retail_display PROPERTIES TIMEOUT 15)
+
+add_executable(xc2_fiber_test ../posix_fiber_test.cpp)
+target_link_libraries(xc2_fiber_test PRIVATE nxrt_loader)
+add_test(NAME guest_fibers COMMAND xc2_fiber_test)
+set_tests_properties(guest_fibers PROPERTIES TIMEOUT 15)
 
 add_executable(xc2_process_svc_test process_svc.cpp)
 target_link_libraries(xc2_process_svc_test PRIVATE nxrt_loader)
@@ -101,16 +122,18 @@ endif()
 
 if(NXRT_BUILD_GRAPHICS)
     add_executable(nxrt_texture_tests "${runtime_tests}/test_main.cpp" texture_codec.cpp
-        "${runtime_tests}/gfx/test_nvn_format.cpp")
+        "${runtime_tests}/gfx/test_nvn_format.cpp" "${runtime_tests}/gfx/test_nvn_texdata.cpp")
     target_include_directories(nxrt_texture_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
     target_link_libraries(nxrt_texture_tests PRIVATE nxrt_graphics)
     add_test(NAME texture_codec COMMAND nxrt_texture_tests texture_codec)
+    add_test(NAME texture_data COMMAND nxrt_texture_tests gfx_nvn_texdata)
     add_test(NAME texture_formats COMMAND nxrt_texture_tests gfx_nvn_format)
     add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
-        "${runtime_tests}/gfx/test_nvn_present_pass.cpp")
+        "${runtime_tests}/gfx/test_nvn_present_pass.cpp" "${runtime_tests}/gfx/test_nvn_scene_clear.cpp")
     target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
     target_link_libraries(nxrt_graphics_tests PRIVATE nxrt_graphics)
     add_test(NAME nvn_mask_clear COMMAND nxrt_graphics_tests gfx_nvn_mask_clear)
     add_test(NAME nvn_present_pass COMMAND nxrt_graphics_tests gfx_nvn_present_pass)
-    set_tests_properties(nvn_present_pass nvn_mask_clear PROPERTIES TIMEOUT 90)
+    add_test(NAME nvn_scene_clear COMMAND nxrt_graphics_tests gfx_nvn_scene_clear)
+    set_tests_properties(nvn_present_pass nvn_mask_clear nvn_scene_clear PROPERTIES TIMEOUT 90)
 endif()

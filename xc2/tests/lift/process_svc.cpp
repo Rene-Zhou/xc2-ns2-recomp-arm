@@ -4,6 +4,7 @@
 #include "nxrt/svc.h"
 #include <cerrno>
 #include <cstring>
+#include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -38,5 +39,20 @@ int main() {
     ctx = {};
     ctx.x[0] = 0x80000000;  // notification-only break returns
     nxrt::svc_dispatch(&ctx, 0x26);
+    if (!nxrt::kernel::main_thread_adopt(64 * 1024)) return 1;
+    static unsigned pumps = 0;
+    nxrt::kernel::set_blocked_hook(nxrt::kernel::current_thread()->host_tid, [] { ++pumps; });
+    auto sleep = [] {
+        Ctx guest{};
+        guest.x[0] = 30'000'000;
+        nxrt::svc_dispatch(&guest, 0x0b);
+    };
+    std::thread worker(sleep);
+    worker.join();
+    if (pumps) return 1;
+    sleep();
+    nxrt::kernel::set_blocked_hook(0, nullptr);
+    nxrt::kernel::main_thread_release();
+    if (!pumps) return 1;
     return exits_with(0x07, 0) && exits_with(0x26, 2) && exits_with(0x28, 2) ? 0 : 1;
 }

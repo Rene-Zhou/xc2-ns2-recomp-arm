@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
+#include "../../src/kernel/kernel_internal.h"
 
 #include <chrono>
 #include <thread>
@@ -22,8 +23,20 @@ uint64_t system_tick() {
 void yield_host() { std::this_thread::yield(); }
 
 void sleep_ns(int64_t ns) {
-    if (ns > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
-    else yield_host();
+    if (ns <= 0) return yield_host();
+    using namespace std::chrono;
+    const auto duration = nanoseconds(ns);
+    constexpr auto slice = milliseconds(10);
+    auto pump = duration > slice ? detail::blocked_hook_here() : nullptr;
+    if (!pump) return std::this_thread::sleep_for(duration);
+    const auto start = steady_clock::now();
+    auto remaining = duration;
+    while (remaining > slice) {
+        std::this_thread::sleep_for(slice);
+        pump();
+        remaining = duration - duration_cast<nanoseconds>(steady_clock::now() - start);
+    }
+    if (remaining > nanoseconds::zero()) std::this_thread::sleep_for(remaining);
 }
 
 }  // namespace nxrt::kernel

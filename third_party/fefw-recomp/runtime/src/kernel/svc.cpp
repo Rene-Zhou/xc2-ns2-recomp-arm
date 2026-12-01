@@ -171,6 +171,7 @@ static void report_unknown(::Ctx* c, uint32_t number, uint64_t pc) {
 }
 
 namespace {
+std::atomic<SvcHandler> g_media_hook{nullptr};
 std::atomic<void (*)()> g_busy_hook{nullptr};
 
 // The hitch line's split of the game's presenting thread: time in system calls, and of it IPC (services, file reads) and waits.
@@ -191,6 +192,7 @@ struct GameSvcTimer {
 };
 #endif
 }
+void svc_set_media_hook(SvcHandler fn) { g_media_hook.store(fn, std::memory_order_release); }
 void svc_set_busy_hook(void (*fn)()) { g_busy_hook.store(fn, std::memory_order_release); }
 
 // Bring-up aid: the SDK turns a non-zero kernel Result into an svcBreak far from the call that produced it, so every non-zero
@@ -218,6 +220,7 @@ void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
     if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
     if (tt::detail::svc_every.load(std::memory_order_relaxed)) tt::detail::on_svc(c);      // test tooling: frame_source = svc:N
 #endif
+    if (auto fn = g_media_hook.load(std::memory_order_acquire)) fn(c);
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     SvcHandler h = svc_handler(number);
     if (number < kSvcCount) g_calls.add(number);
