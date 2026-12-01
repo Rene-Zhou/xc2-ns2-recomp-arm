@@ -49,6 +49,7 @@ bool initialised();
 
 // ---- plain fixed mappings (images, stacks) --------------------------------------------------------------------------
 // Reserve address space at exactly `addr`. Returns false when the range is not free.
+uint64_t protection_page_size();   // minimum unit for host protection changes
 bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag);
 bool release_fixed(uint64_t addr);                           // release a reservation made by reserve_fixed (whole region)
 bool commit(uint64_t addr, uint64_t size, Prot p = Prot::RW);   // MEM_COMMIT (inside a reserve_fixed range or a heap view)

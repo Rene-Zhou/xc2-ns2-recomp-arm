@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/cheats.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "../../platform/posix/memory_copy.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -114,6 +118,7 @@ uint64_t width_mask(uint32_t w) {
     }
 }
 
+#ifdef _WIN32
 bool page_prot_allows_write(DWORD protect) {
     const DWORD base = protect & 0xFF;
     return base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
@@ -126,10 +131,13 @@ bool page_prot_allows_read(DWORD protect) {
            base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
 }
 
+#endif
+
 bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
     out = 0;
     if (!valid_width(width) || addr < 0x10000) return false;
     if (addr > UINT64_MAX - width) return false;
+#ifdef _WIN32
     if (!nxrt::mem::is_mapped(addr, width)) {
         // VirtualQuery fallback for standalone tests using regular heap/stack/VirtualAlloc buffers outside nxrt::mem sections.
         MEMORY_BASIC_INFORMATION mbi{};
@@ -142,11 +150,15 @@ bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
     uint64_t tmp = 0;
     std::memcpy(&tmp, reinterpret_cast<const void*>(addr), width);
     out = tmp & width_mask(width);
+#else
+    if (!mem::copy_from_guest(&out, addr, width)) return false;
+#endif
     return true;
 }
 
 bool safe_write(uint64_t addr, uint32_t width, uint64_t val, bool& warned) {
     if (!valid_width(width) || addr < 0x10000 || addr > UINT64_MAX - width) return false;
+#ifdef _WIN32
     // Commit lazy heap pages first if inside nxrt heap view, then verify VirtualQuery write protection.
     (void)nxrt::mem::is_mapped(addr, width);
     MEMORY_BASIC_INFORMATION mbi{};
@@ -160,6 +172,12 @@ bool safe_write(uint64_t addr, uint32_t width, uint64_t val, bool& warned) {
         return false;
     }
     std::memcpy(reinterpret_cast<void*>(addr), &val, width);
+#else
+    if (!mem::copy_to_guest(addr, &val, width)) {
+        if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped inaccessible address 0x%llx", (unsigned long long)addr); }
+        return false;
+    }
+#endif
     return true;
 }
 

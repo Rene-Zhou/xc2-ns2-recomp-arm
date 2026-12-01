@@ -3,7 +3,12 @@
 // SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, logging stub for unknown imports).
 #include "nxrt/dispatch.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#include <cstdlib>
 
 #include <algorithm>
 #include <bit>
@@ -72,11 +77,24 @@ std::atomic<uint32_t*> g_sdk_flat{nullptr};
 inline uint64_t flat_index(uint64_t a) { return std::rotr(a - mem::kMainBase, 2); }   // a misaligned address is out of range
 inline uint64_t sdk_flat_index(uint64_t a) { return std::rotr(a - kSdkBase, 2); }
 
+void* allocate_flat(size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+#else
+    return std::calloc(1, bytes);
+#endif
+}
+
 void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (!nx_fn_flat) {
-        void* p = VirtualAlloc(nullptr, kFlatSpan, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+        void* p = allocate_flat(kFlatSpan);
         if (!p) return;
+#ifdef _WIN32
         nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+#else
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void*>(fn), &info)) nx_fn_flat_host = reinterpret_cast<uintptr_t>(info.dli_fbase);
+#endif
         nx_fn_flat = static_cast<uint32_t*>(p);
         std::atomic_ref<uint64_t>(nx_fn_flat_n).store(kFlatSpan / 4, std::memory_order_release);
     }
@@ -91,7 +109,7 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (si < kSdkSpan / 4) {
         uint32_t* sf = g_sdk_flat.load(std::memory_order_relaxed);
         if (!sf) {
-            void* p = VirtualAlloc(nullptr, kSdkSpan, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+            void* p = allocate_flat(kSdkSpan);
             if (!p) return;
             sf = static_cast<uint32_t*>(p);
             g_sdk_flat.store(sf, std::memory_order_release);
@@ -348,9 +366,13 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 void trap(const char* what, uint64_t addr) {
     NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
     log_flush();
+#ifdef _WIN32
     RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr);
     TerminateProcess(GetCurrentProcess(), 2);
     for (;;) {}
+#else
+    std::abort();
+#endif
 }
 
 void dispatch_call(::Ctx* c, uint64_t addr) {

@@ -2,11 +2,14 @@
 #include <nxrecomp/ctx.h>
 #include <cstdio>
 #include "nxrt/memory.h"
+#include "nxrt/module.h"
+#include "nxrt/dispatch.h"
 
 extern "C" const NxModule nxmod_sample;
 extern "C" const uint32_t nxmod_sample_abi;
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
     if (nxmod_sample_abi != NXRECOMP_ABI_VERSION || nxmod_sample.nfns != 1) {
         std::fputs("Expected one lifted function with the runtime ABI\n", stderr);
         return 1;
@@ -31,7 +34,13 @@ int main() {
     const float right[] = {2.0f, 4.0f, 0.5f, -2.0f};
     memcpy(ctx.v[0].f, left, sizeof(left));
     memcpy(ctx.v[1].f, right, sizeof(right));
-    nxmod_sample.fns[0].fn(&ctx);
+    std::string error;
+    auto* image = nxrt::module_load_file(argv[1], {}, &error);
+    if (!image || !nxrt::module_link_all() || nxrt::module_register_nxmodule(image, &nxmod_sample) != 1) {
+        std::fprintf(stderr, "Loading lifted guest: %s\n", error.c_str());
+        return 1;
+    }
+    nxrt::dispatch_call(&ctx, image->entry());
     // Truncated lane products sum to -5. The guest stores (12, 7 ^ 12).
     if (pair[0] != 12 || pair[1] != 11 || ctx.x[0] != 23) {
         std::fprintf(stderr, "Got pair (%llu, %llu) and return %llu; expected (12, 11) and 23\n",
@@ -39,6 +48,7 @@ int main() {
         return 1;
     }
     if (!mem::heap_alias_unmap(alias) || !mem::protect(mem::kHeapBase + size, size, mem::Prot::R)) return 1;
+    nxrt::modules_unload_all();
     mem::shutdown();
     return 0;
 }

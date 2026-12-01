@@ -469,6 +469,8 @@ bool initialised() { return g_inited.load(); }
 // ---------------------------------------------------------------------------------------------------------------------
 // fixed mappings
 
+uint64_t protection_page_size() { return kPage; }
+
 bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag) {
     if (size == 0 || addr % kAllocGranularity != 0 || addr >= kAddrLimit || size > kAddrLimit - addr) {
         NXLOG_E(kTag, "reserve %llx (+%llx) %s: address must be 64 KiB aligned and inside the user address space",

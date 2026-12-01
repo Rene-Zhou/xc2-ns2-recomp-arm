@@ -4,9 +4,12 @@
 //   # zone <id> <name>        # thread <index> <os tid> <name>        <t_ns> <dur_ns> <thread index> <zone id> <arg>
 #include "nxrt/ftrace.h"
 
-#include <windows.h>
-
+#include "host_thread_id.h"
+#include <chrono>
+#include <cstdlib>
+#ifdef _WIN32
 #include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -54,16 +57,19 @@ size_t g_threads_written = 0;
 bool g_started = false;
 thread_local int t_index = -1;
 
+#ifdef _WIN32
 uint64_t qpc_freq() {
     static const uint64_t f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return static_cast<uint64_t>(x.QuadPart); }();
     return f;
 }
 
+#endif
+
 int thread_index() {
     if (t_index >= 0) return t_index;
     const uint16_t i = g_next_thread.fetch_add(1);
     if (i >= kMaxThreads) { t_index = static_cast<int>(kMaxThreads - 1); return t_index; }
-    g_thread_tids[i] = GetCurrentThreadId();
+    g_thread_tids[i] = static_cast<uint32_t>(host_thread_id());
     t_index = i;
     return t_index;
 }
@@ -87,7 +93,7 @@ void flush_locked() {
 
 void writer_main() {
     while (!g_stop.load()) {
-        for (int i = 0; i < 10 && !g_stop.load(); ++i) Sleep(100);
+        for (int i = 0; i < 10 && !g_stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::lock_guard<std::mutex> lk(g_mu);
         flush_locked();
     }
@@ -96,10 +102,14 @@ void writer_main() {
 }  // namespace
 
 uint64_t now_ns() {
+#ifdef _WIN32
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     const uint64_t q = static_cast<uint64_t>(c.QuadPart), f = qpc_freq();
     return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }
 
 uint16_t zone_id(const char* name) {
@@ -137,6 +147,7 @@ std::atomic<uint32_t> g_stall_ms{0};
 std::thread g_sampler;
 
 // [prof] stall_ms = N: when no frame was presented for N ms, dump every thread's stack to <trace>.stacks (up to 4 times per stall).
+#ifdef _WIN32
 struct CpuSnap {
     std::vector<ThreadRecord> th;
     std::vector<uint64_t> cyc;
@@ -211,6 +222,7 @@ void sampler_main(std::string path) {
     }
     std::fclose(f);
 }
+#endif
 }  // namespace
 
 void frame() {
@@ -227,16 +239,20 @@ void start_from_config() {
     const std::string path = config_get_str("prof", "trace", "");
     if (path.empty()) return;
     g_cap = static_cast<size_t>(config_get_int("prof", "trace_events", 6000000));
-    g_ev = static_cast<Ev*>(VirtualAlloc(nullptr, g_cap * sizeof(Ev), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    g_ev = static_cast<Ev*>(std::calloc(g_cap, sizeof(Ev)));
     if (!g_ev) return;
     g_file = std::fopen(path.c_str(), "wb");
-    if (!g_file) { VirtualFree(g_ev, 0, MEM_RELEASE); g_ev = nullptr; return; }
+    if (!g_file) { std::free(g_ev); g_ev = nullptr; return; }
     g_started = true;
     g_on.store(true);
     g_writer = std::thread(writer_main);
     if (const int64_t sm = config_get_int("prof", "stall_ms", 0); sm > 0) {
+#ifdef _WIN32
         g_stall_ms.store(static_cast<uint32_t>(sm));
         g_sampler = std::thread(sampler_main, path + ".stacks");
+#else
+        NXLOG_W("prof", "CPU stack sampling is unavailable on this host");
+#endif
     }
     NXLOG_I("prof", "frame trace on: %s (%zu events)", path.c_str(), g_cap);
 }

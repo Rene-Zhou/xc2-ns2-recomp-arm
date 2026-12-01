@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include "memory_copy.h"
 #include <map>
 #include <mutex>
 #include <vector>
@@ -184,6 +186,8 @@ uint64_t map_section(uint64_t addr, uint64_t offset, uint64_t size, int prot, Ki
 
 }  // namespace
 
+uint64_t protection_page_size() { return host_page; }
+
 bool reserve_fixed(uint64_t addr, uint64_t size, const char*) {
     std::lock_guard guard(lock);
     return reserve(addr, size);
@@ -210,16 +214,34 @@ bool decommit(uint64_t addr, uint64_t size) {
     return change(addr, size, Prot::None, Change::Decommit);
 }
 
-bool is_mapped(uint64_t addr, uint64_t size) {
+static bool accessible(uint64_t addr, uint64_t size, int required) {
     if (!size) return true;
-    std::lock_guard guard(lock);
     auto it = containing(addr, size);
     if (it == regions.end()) return false;
     uint64_t offset = addr - it->first;
     const auto& pages = it->second.pages;
     return std::all_of(pages.begin() + offset / host_page,
                        pages.begin() + (offset + size - 1) / host_page + 1,
-                       [](int8_t p) { return p > PROT_NONE; });
+                       [required](int8_t p) { return p >= 0 && (p & required) == required; });
+}
+
+bool is_mapped(uint64_t addr, uint64_t size) {
+    std::lock_guard guard(lock);
+    return accessible(addr, size, PROT_READ);
+}
+
+bool copy_from_guest(void* dst, uint64_t addr, size_t size) {
+    std::lock_guard guard(lock);
+    if (!accessible(addr, size, PROT_READ)) return false;
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
+    return true;
+}
+
+bool copy_to_guest(uint64_t addr, const void* src, size_t size) {
+    std::lock_guard guard(lock);
+    if (!accessible(addr, size, PROT_WRITE)) return false;
+    std::memcpy(reinterpret_cast<void*>(addr), src, size);
+    return true;
 }
 
 bool init(const Config& cfg) {

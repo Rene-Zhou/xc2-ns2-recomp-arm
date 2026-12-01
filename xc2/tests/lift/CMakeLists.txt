@@ -14,10 +14,10 @@ nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SH
 
 add_subdirectory("../../../third_party/fefw-recomp/runtime/platform/posix" nxrt-posix)
 add_executable(run_lifted_guest host.cpp ../../src/rt_stub.cpp)
-target_link_libraries(run_lifted_guest PRIVATE lifted_guest nxrt_memory)
+target_link_libraries(run_lifted_guest PRIVATE lifted_guest nxrt_loader)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(run_lifted_guest PRIVATE atomic)
 endif()
 enable_testing()
-add_test(NAME lifted_guest COMMAND run_lifted_guest)
+add_test(NAME lifted_guest COMMAND run_lifted_guest "${guest}")
 set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
