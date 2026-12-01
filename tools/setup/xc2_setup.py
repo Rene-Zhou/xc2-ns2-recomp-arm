@@ -2528,7 +2528,10 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     if absent:
         r.log("  prefill: the ExeFS at %s is missing %s" % (exefs_dir, ", ".join(absent)))
         return "the ExeFS the prefill loads from is incomplete (%s missing in %s)" % (", ".join(absent), exefs_dir)
-    r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
+    if native:
+        r.log("  prefill: starting the headless runtime; close the session with Ctrl+C when ready")
+    else:
+        r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
     full = os.environ.copy()
     full.update(launch_env(install))
     full.update(env)
@@ -2925,6 +2928,7 @@ def native_build(r, kit, install, exefs, romfs, jobs):
         return r.end_step("build", started, False, "building the seven-module executable failed")
     if r.run([cmake, "--install", build, "--config", "Release", "--prefix", install]):
         return r.end_step("build", started, False, "installing xc2_boot failed")
+    launch_env(install)
     return r.end_step("build", started, True)
 
 

@@ -89,7 +89,7 @@ cmake --install "$out" --prefix "$XC2_INSTALL"
 
 ### 安装 Arm64 开发工具包
 
-在分支的 [CI 运行列表](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64) 中选择对应平台的 `xc2-arm64-tools` 产物。下载并解开 Actions 的 ZIP，里面是工具包和 SHA-256 校验文件。Linux 对应 `linux-arm64`，Apple Silicon 对应 .NET 的 `osx-arm64`。在下载目录执行：
+在分支的 [CI 运行列表](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64) 中选择对应平台的 `xc2-arm64-tools` 产物。下载并解开 Actions 的 ZIP，里面是工具包和 SHA-256 校验文件。Linux 对应 `linux-arm64`，Apple Silicon 对应 `macos-arm64`。在下载目录执行：
 
 ```bash
 shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256
@@ -109,6 +109,8 @@ python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL"
 工具包内的翻译器自带 .NET 运行时。上节的七模块构建命令也适用于解包目录，将源码路径改为 `"$kit/xc2/recomp"`。本地构建工具包的步骤见[安装工具说明](../tools/setup/README.md)。
 
 `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。本地预填充等待玩家退出；终端会提示何时可按 Ctrl+C 结束采集。已经收集到的块会翻译并保留，未取得首帧时安装器保留未完成状态。原生启动程序会读取安装生成的着色器索引。自编客体调用同一套 NVN 入口注册着色器时，运行时能采集归档里没有的 SM86 代码和控制块。完整游戏的命令回放和首帧仍待接入。自动测试还覆盖从已有压缩包读回着色器、缩短预加载顺序时保留旧条目，以及未写完的新包保留旧缓存。游戏二次启动仍待验收。
+
+本地安装的启动入口是 `"$XC2_INSTALL/xc2-play"`。它从安装目录读取 3.0.1 配置、ExeFS、RomFS 和已有着色器缓存，日志写入 `logs/player.log`。当前播放器支持无窗口启动。
 
 ### 单独检查宿主 ABI
 

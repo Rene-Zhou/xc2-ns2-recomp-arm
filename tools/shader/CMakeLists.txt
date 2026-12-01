@@ -110,11 +110,13 @@ install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2n
 install(FILES "${repo}/${vendor}/MODIFICATIONS.md" "${repo}/${vendor}/LICENSE" DESTINATION "${vendor}")
 install(FILES "${repo}/xc2/src/xc2_stub.cpp" "${repo}/xc2/src/xc2_boot_posix.cpp"
     "${repo}/xc2/src/xc2_modules.h" "${repo}/xc2/src/x2_opus301.cpp" "${repo}/xc2/src/x2_audio301.cpp" DESTINATION xc2/src)
+install(FILES "${repo}/tools/run/play-arm64.py" DESTINATION tools/run)
 install(FILES "${repo}/tools/setup/README.md" DESTINATION tools/setup)
 
 set(CPACK_PACKAGE_NAME "xc2-arm64-tools")
 set(CPACK_PACKAGE_VERSION "0.1.0")
-set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${XC2_SHADER_RID}")
+string(REPLACE "osx-" "macos-" package_target "${XC2_SHADER_RID}")
+set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${package_target}")
 set(CPACK_PACKAGE_CHECKSUM SHA256)
 set(CPACK_GENERATOR TGZ)
 include(CPack)

@@ -85,3 +85,14 @@ if __name__ == "__main__":
         raise ValueError("the installed runtime did not open the translated shader index: " + boot_log[-1000:])
     if "rtld returned 23; svc: 1 calls, 1 distinct, 0 unknown" not in boot_log:
         raise ValueError("guest syscall or cross-module call failed: " + boot_log[-1000:])
+
+    # Run the installed player from outside its own directory. It must reopen
+    # the translated archive shader without changing it or rerunning setup.
+    shader = dest / "shader_cache/spirv" / (digest + ".spv")
+    before = (shader.stat().st_mtime_ns, shader.read_bytes())
+    result = subprocess.run([dest / "xc2-play"], cwd=root)
+    log = (dest / "logs/player.log").read_text()
+    if result.returncode != 23 or ": 1 records" not in log or "rtld returned 23;" not in log:
+        raise ValueError("second launch did not reuse the installed cache: " + log[-1000:])
+    if before != (shader.stat().st_mtime_ns, shader.read_bytes()):
+        raise ValueError("second launch modified the translated shader")

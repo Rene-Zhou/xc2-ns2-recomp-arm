@@ -76,7 +76,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, macos-15]
+        include:
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: macos-15
+            target: macos-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -116,7 +120,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: xc2-arm64-tools-${{ matrix.runner }}
+          name: xc2-arm64-tools-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/shader-build/xc2-arm64-tools-*.tar.gz
             ${{ runner.temp }}/shader-build/xc2-arm64-tools-*.tar.gz.sha256
