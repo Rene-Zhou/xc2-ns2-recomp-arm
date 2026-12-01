@@ -46,6 +46,7 @@ std::string svc_summary();                                 // "svc: N calls, M d
 // ---- groups registered by svc_init (one source file each) ------------------------------------------------------------------------
 void svc_register_memory_group();                          // svc_memory.cpp: heap, MapMemory, QueryMemory, shared/transfer memory
 void svc_register_info_group();                            // svc_info.cpp: GetInfo, GetSystemInfo, resource limits, process/thread ids
+void svc_register_basic_threads();
 void svc_register_thread_group();                          // svc_thread.cpp: threads, events, sync, time, handles, break
 void svc_register_ipc_group();                             // svc_ipc.cpp: ConnectToNamedPort, SendSyncRequest*
 

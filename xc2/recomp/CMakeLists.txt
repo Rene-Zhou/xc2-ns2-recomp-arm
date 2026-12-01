@@ -46,3 +46,17 @@ foreach(module IN LISTS modules)
     add_dependencies(xc2_modules xc2_mod_${name})
     math(EXPR index "${index} + 1")
 endforeach()
+
+set(runtime "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/fefw-recomp/runtime")
+set(game "${runtime}/games/xc2ns2")
+add_subdirectory("${runtime}/platform/posix" nxrt-posix)
+add_executable(xc2_boot ../src/xc2_stub.cpp ../src/xc2_boot_posix.cpp
+    "${game}/xc2ns2_data.cpp" "${game}/xc2ns2_core.cpp")
+target_compile_definitions(xc2_boot PRIVATE XC2_MODULES_7 XC2_BUILD_STAMP="static")
+target_include_directories(xc2_boot PRIVATE "${game}")
+target_link_libraries(xc2_boot PRIVATE xc2_mod_rtld xc2_mod_main xc2_mod_subsdk0
+    xc2_mod_subsdk1 xc2_mod_subsdk2 xc2_mod_subsdk3 xc2_mod_sdk nxrt_loader)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(xc2_boot PRIVATE atomic)
+endif()
+install(TARGETS xc2_boot RUNTIME DESTINATION .)

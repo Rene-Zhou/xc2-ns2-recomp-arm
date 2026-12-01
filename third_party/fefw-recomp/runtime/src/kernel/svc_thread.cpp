@@ -55,34 +55,6 @@ void svc_exit_process(::Ctx* c) {
     ExitProcess(0);
 }
 
-void svc_create_thread(::Ctx* c) {            // x1 entry, x2 arg, x3 stack top, w4 priority, w5 core -> x1 handle
-    int32_t prio = static_cast<int32_t>(X(c, 4)), core = static_cast<int32_t>(X(c, 5));
-    if (prio < 0 || prio > 63) return svc_ret(c, kInvalidPriority);
-    if (core != -2 && (core < 0 || core > std::max(7, app_core_count() - 1))) return svc_ret(c, kInvalidCoreId);
-    ThreadParams p;
-    p.entry = X(c, 1);
-    p.arg = X(c, 2);
-    p.stack_top = X(c, 3);
-    p.prio = prio;
-    p.core = core;
-    uint32_t h = thread_create(p);
-    if (!h) return svc_ret(c, kOutOfResource);
-    thread_diag_note_created(h);
-    NXLOG_D("svc", "CreateThread entry %s prio %d core %d -> handle 0x%x", module_describe(p.entry).c_str(), prio, core, h);
-    X(c, 1) = h;
-    svc_ret(c, kOk);
-}
-
-void svc_start_thread(::Ctx* c) { svc_ret(c, thread_start(static_cast<uint32_t>(X(c, 0)))); }
-
-void svc_exit_thread(::Ctx*) { thread_exit(); }
-
-void svc_sleep_thread(::Ctx* c) {              // x0 ns (0, -1, -2 = yield variants)
-    int64_t ns = static_cast<int64_t>(X(c, 0));
-    if (ns > 0) sleep_ns(ns);
-    else yield_host();
-}
-
 void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
     auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 1)));
     // The retail 3.0.1 sdk (HANDOVER 89) asks for the priority of a handle the process never handed out (12, from a global it
@@ -180,16 +152,6 @@ void svc_reset_signal(::Ctx* c) {              // w0 readable event handle: Inva
     svc_ret(c, kOk);
 }
 
-void svc_close_handle(::Ctx* c) {
-    uint32_t h = static_cast<uint32_t>(X(c, 0));
-    if (h == kPseudoCurrentThread || h == kPseudoCurrentProcess || !handle_get(h)) {
-        NXLOG_W("svc", "CloseHandle(0x%x): not a handle (lr=0x%llx)", h, static_cast<unsigned long long>(c->x[30]));
-        return svc_ret(c, kInvalidHandle);
-    }
-    handle_close(h);
-    svc_ret(c, kOk);
-}
-
 void svc_create_event(::Ctx* c) {              // -> w1 write handle, w2 read handle
     auto st = std::make_shared<EventState>();
     auto w = std::make_shared<KEvent>(), r = std::make_shared<KEvent>();
@@ -250,7 +212,6 @@ void svc_wait_pwk(::Ctx* c) {
     svc_ret(c, wait_process_wide_key(X(c, 0), X(c, 1), static_cast<uint32_t>(X(c, 2)), static_cast<int64_t>(X(c, 3))));
 }
 void svc_signal_pwk(::Ctx* c) { signal_process_wide_key(X(c, 0), static_cast<int32_t>(X(c, 1))); }   // returns void on Horizon: x0 untouched
-void svc_get_system_tick(::Ctx* c) { X(c, 0) = system_tick(); }
 void svc_wait_for_address(::Ctx* c) { svc_ret(c, wait_for_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int64_t>(X(c, 3)))); }
 void svc_signal_to_address(::Ctx* c) { svc_ret(c, signal_to_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int32_t>(X(c, 3)))); }
 void svc_nop_ok(::Ctx* c) { svc_ret(c, kOk); }
@@ -297,11 +258,8 @@ void svc_return_from_exception(::Ctx* c) {
 }  // namespace
 
 void svc_register_thread_group() {
+    svc_register_basic_threads();
     svc_register(0x07, svc_exit_process);
-    svc_register(0x08, svc_create_thread);
-    svc_register(0x09, svc_start_thread);
-    svc_register(0x0A, svc_exit_thread);
-    svc_register(0x0B, svc_sleep_thread);
     svc_register(0x0C, svc_get_thread_priority);
     svc_register(0x0D, svc_set_thread_priority);
     svc_register(0x0E, svc_get_thread_core_mask);
@@ -309,7 +267,6 @@ void svc_register_thread_group() {
     svc_register(0x10, svc_get_current_processor_number);
     svc_register(0x11, svc_signal_event);
     svc_register(0x12, svc_clear_event);
-    svc_register(0x16, svc_close_handle);
     svc_register(0x17, svc_reset_signal);
     svc_register(0x18, svc_wait_synchronization);
     svc_register(0x19, svc_cancel_synchronization);
@@ -317,7 +274,6 @@ void svc_register_thread_group() {
     svc_register(0x1B, svc_arbitrate_unlock);
     svc_register(0x1C, svc_wait_pwk);
     svc_register(0x1D, svc_signal_pwk);
-    svc_register(0x1E, svc_get_system_tick);
     svc_register(0x26, svc_break);
     svc_register(0x27, svc_output_debug_string);
     svc_register(0x28, svc_return_from_exception);

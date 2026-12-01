@@ -90,6 +90,28 @@ install(FILES "${lock_file}" "${repo}/tools/setup/xc2_setup.py" DESTINATION tool
 install(FILES "${repo}/tools/lifter/patches/0003-native-arm64-build.patch" DESTINATION tools/lifter/patches)
 install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 
+# Install only the inputs to the native player build.
+set(vendor third_party/fefw-recomp)
+set(nxrt_root "${repo}/${vendor}/runtime")
+include("${nxrt_root}/platform/posix/sources.cmake")
+foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources)
+    file(RELATIVE_PATH relative "${repo}" "${source}")
+    cmake_path(GET relative PARENT_PATH directory)
+    install(FILES "${source}" DESTINATION "${directory}")
+endforeach()
+install(DIRECTORY "${nxrt_root}/include/" DESTINATION "${vendor}/runtime/include" FILES_MATCHING PATTERN "*.h")
+install(DIRECTORY "${nxrt_root}/src/" DESTINATION "${vendor}/runtime/src" FILES_MATCHING
+    PATTERN "*.h" PATTERN "*.inc" PATTERN "*.inl")
+install(FILES "${nxrt_root}/cmake/sdl.cmake" DESTINATION "${vendor}/runtime/cmake")
+install(FILES "${nxrt_root}/platform/posix/CMakeLists.txt" "${nxrt_root}/platform/posix/sources.cmake"
+    DESTINATION "${vendor}/runtime/platform/posix")
+install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2ns2/xc2ns2_core.cpp"
+    "${nxrt_root}/games/xc2ns2/xc2ns2_data.cpp" DESTINATION "${vendor}/runtime/games/xc2ns2")
+install(FILES "${repo}/${vendor}/MODIFICATIONS.md" "${repo}/${vendor}/LICENSE" DESTINATION "${vendor}")
+install(FILES "${repo}/xc2/src/xc2_stub.cpp" "${repo}/xc2/src/xc2_boot_posix.cpp"
+    "${repo}/xc2/src/xc2_modules.h" DESTINATION xc2/src)
+install(FILES "${repo}/tools/setup/README.md" DESTINATION tools/setup)
+
 set(CPACK_PACKAGE_NAME "xc2-arm64-tools")
 set(CPACK_PACKAGE_VERSION "0.1.0")
 set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${XC2_SHADER_RID}")

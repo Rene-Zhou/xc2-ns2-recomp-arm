@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "xc2_modules.h"
+#include "xc2ns2_game.h"
+#include "nxrt/dispatch.h"
+#include "nxrt/kernel.h"
+#include "nxrt/log.h"
+#include "nxrt/module.h"
+#include "nxrt/nxmodule.h"
+#include "nxrt/svc.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <span>
+#include <string_view>
+
+namespace {
+std::span<const ModEntry> modules;
+}
+
+extern "C" const char* xc2_rt_build_stamp() { return "static"; }
+
+extern "C" void xc2_rt_set_modules(const ModEntry* entries, int count) {
+    modules = {entries, static_cast<size_t>(count)};
+}
+
+extern "C" int xc2_rt_main(int argc, char** argv) {
+    std::filesystem::path exefs;
+    nxrt::LogOptions logging;
+    logging.stderr_all = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view key = argv[i];
+        if (i + 1 < argc) {
+            const char* value = argv[++i];
+            if (key == "--exefs") { exefs = value; continue; }
+            if (key == "--log") { logging.path = value; continue; }
+            if (key == "--link" && std::string_view(value) == "host") continue;
+            if (key == "--gfx" && std::string_view(value) == "headless") continue;
+        }
+        std::fprintf(stderr, "Unsupported option or value for %.*s\n", static_cast<int>(key.size()), key.data());
+        return 2;
+    }
+    if (exefs.empty()) {
+        std::fputs("Usage: xc2_boot --exefs DIR [--link host] [--gfx headless] [--log FILE]\n", stderr);
+        return 2;
+    }
+    nxrt::log_init(logging);
+    nxrt_register_game_xc2ns2_core();
+    nxrt::svc_init();
+    for (const auto& mod : modules) {
+        nxrt::LoadOptions options;
+        options.base = mod.nx->base;
+        options.name = mod.file;
+        const auto path = exefs / mod.file;
+        std::string error;
+        auto* image = nxrt::module_load_nso_file(path.c_str(), options, &error);
+        if (!image || image->base() != options.base) {
+            NXLOG_E("boot", "Cannot load %s at its lifted base: %s", path.c_str(), error.c_str());
+            return 1;
+        }
+        const auto result = nxrt::nxmodule_register(image, mod.nx, *mod.abi);
+        if (!result.ok()) return 1;
+        NXLOG_I("boot", "%s: registered %zu functions", mod.file, result.functions);
+    }
+    if (!nxrt::module_link_all()) return 1;
+    const auto* rtld = nxrt::module_by_name("rtld");
+    if (!rtld || !nxrt::fn_lookup(rtld->base())) {
+        NXLOG_E("boot", "Missing lifted rtld entry");
+        return 1;
+    }
+    if (!nxrt::kernel::main_thread_adopt(1024 * 1024, "main")) return 1;
+    auto* ctx = nxrt::kernel::current_ctx();
+    // Host relocation followed by entry at rtld+0, with the retail boot register state.
+    ctx->x[0] = ctx->x[1] = ctx->x[2] = ctx->x[3] = ctx->x[30] = 0;
+    NXLOG_I("boot", "Entering rtld at %#llx", static_cast<unsigned long long>(rtld->base()));
+    nxrt::dispatch_call(ctx, rtld->base());
+    const auto status = static_cast<int>(ctx->x[0] & 0xff);
+    NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());
+    nxrt::kernel::main_thread_release();
+    return status;
+}

@@ -8,7 +8,7 @@
 |---|---|---|
 | 1 · 最小举升闭环 | 同一份自编 AArch64 程序在 Linux Arm64 和 Apple Silicon 上完成举升、编译和执行 | 已通过 |
 | 2 · 无窗口运行时 | 两端均从只读文件卷加载 ELF，在带独立 TLS 的 guest 线程中执行，完成别名读写、权限切换、释放和正常退出。17 项同步测试和 13 项文件卷测试通过 | 已通过合成模块验收 |
-| 3 · 零售版启动 | 已提供从本地 ExeFS 生成七个模块库的构建入口；自编输入的七库构建已通过 | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
+| 3 · 零售版启动 | 原生启动程序从本地 ExeFS 映射七个模块、校验 ABI、完成重定位并进入 rtld；接入线程、句柄和时钟系统调用 | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
 | 4 · 画面、声音与输入 | SDL3 后端已接入立体声和六声道输出；CI 使用虚拟设备验收排队和播放时钟 | 游戏画面、真实设备的声音和输入、过场及存档 |
 | 5 · 本地安装与打包 | 已提供原生工具包：本地七模块构建、归档着色器翻译、运行时预填充入口及缓存复用。CI 从空目录解包，用自编归档检查两次扫描 | 可启动的零售版安装包、首帧时生成的着色器和第二次游戏启动 |
 
@@ -70,19 +70,20 @@ ctest --test-dir "$out/build" --output-on-failure
 
 如需一起测试声音输出，在配置时增加 `-DNXRT_BUILD_AUDIO=ON`。这会编译与桌面版本相同的固定版本 SDL3。无显示服务的 Linux CI 另加 `-DSDL_UNIX_CONSOLE_BUILD=ON`。音频测试向独立的立体声和六声道流提交 PCM 数据，检查队列按设备时钟排空；CI 使用 SDL 虚拟音频设备，实际扬声器输出待验收。
 
-### 在本地构建零售版七个模块
+### 在本地构建七模块启动程序
 
-将 `XC2_EXEFS` 设为自己解包的 3.0.1 ExeFS 绝对路径。沿用上面的 Python 虚拟环境，从仓库目录执行：
+将 `XC2_EXEFS` 设为自己解包的 3.0.1 ExeFS 绝对路径，将 `XC2_INSTALL` 设为本地安装目录的绝对路径。沿用上面的 Python 虚拟环境，从仓库目录执行：
 
 ```bash
 repo=$(git rev-parse --show-toplevel)
 out=$(mktemp -d)
 cmake -S "$repo/xc2/recomp" -B "$out" -DXC2_EXEFS="$XC2_EXEFS"
 python -m pip install -r "$out/_deps/xc2_nxrecomp-src/recomp/requirements.txt"
-cmake --build "$out" --target xc2_modules --parallel 2
+cmake --build "$out" --target xc2_boot --parallel 2
+cmake --install "$out" --prefix "$XC2_INSTALL"
 ```
 
-构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。每个模块生成一个宿主静态库，全部保存在本地构建目录。此目标只构建模块库，零售版启动仍待验收。七份自编 NSO 已在 Linux x86-64 上通过此入口构建出七个静态库。
+构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。模块库保存在本地构建目录，安装步骤生成 `$XC2_INSTALL/xc2_boot`。执行 `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --log "$XC2_INSTALL/boot.log"` 可查看各模块注册、重定位和 rtld 入口。当前启动程序仅支持无窗口模式，零售版需要的内核服务与图形路径仍在移植。单独构建七个静态库可使用目标 `xc2_modules`。
 
 ### 安装 Arm64 开发工具包
 
@@ -96,7 +97,7 @@ tar -xzf xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$kit"
 
 工具包内的翻译器自带 .NET 运行时。上节的七模块构建命令也适用于解包目录，将源码路径改为 `"$kit/xc2/recomp"`。本地构建工具包的步骤见[安装工具说明](../tools/setup/README.md)。
 
-`python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。当前工具包没有可启动零售版的 Arm64 运行时；执行到这里会报告缺少的程序，保留已生成的归档缓存。已有的合成归档测试覆盖第二次扫描，游戏二次启动仍待验收。
+`python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。两种情况下都保留已生成的归档缓存。已有的合成归档测试覆盖第二次扫描，游戏二次启动仍待验收。
 
 ### 单独检查宿主 ABI
 

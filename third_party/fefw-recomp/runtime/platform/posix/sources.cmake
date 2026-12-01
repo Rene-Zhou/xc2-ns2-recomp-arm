@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Shared with the player tools packager. Paths are relative to the runtime root.
+set(nxrt_memory_sources
+    "${nxrt_root}/platform/posix/memory.cpp"
+    "${nxrt_root}/src/mem/vm_map.cpp")
+set(nxrt_loader_sources
+    "${nxrt_root}/src/loader/module.cpp"
+    "${nxrt_root}/src/loader/nso.cpp"
+    "${nxrt_root}/src/core/dispatch.cpp"
+    "${nxrt_root}/src/core/guest_calls.cpp"
+    "${nxrt_root}/src/core/hooks.cpp"
+    "${nxrt_root}/src/eh/catch_call.cpp"
+    "${nxrt_root}/src/eh/handlers.cpp"
+    "${nxrt_root}/src/eh/typeinfo.cpp"
+    "${nxrt_root}/src/eh/unwind.cpp"
+    "${nxrt_root}/platform/posix/time.cpp"
+    "${nxrt_root}/src/core/abi_glue.cpp"
+    "${nxrt_root}/src/kernel/svc.cpp"
+    "${nxrt_root}/src/kernel/svc_basic_threads.cpp"
+    "${nxrt_root}/platform/posix/thread.cpp"
+    "${nxrt_root}/platform/posix/fs_volume_host.cpp"
+    "${nxrt_root}/src/services/fs_volume.cpp"
+    "${nxrt_root}/src/kernel/handles.cpp"
+    "${nxrt_root}/src/kernel/thread_list.cpp"
+    "${nxrt_root}/src/os/sync.cpp"
+    "${nxrt_root}/src/media/film_state.cpp"
+    "${nxrt_root}/src/core/nxmodule.cpp"
+    "${nxrt_root}/src/core/cheats.cpp"
+    "${nxrt_root}/src/services/input_source.cpp"
+    "${nxrt_root}/src/diag/config.cpp"
+    "${nxrt_root}/src/diag/ini_merge.cpp"
+    "${nxrt_root}/src/diag/log.cpp"
+    "${nxrt_root}/src/diag/gauge_registry.cpp"
+    "${nxrt_root}/src/diag/ftrace.cpp")
+set(nxrt_audio_sources
+    "${nxrt_root}/platform/posix/audio.cpp"
+    "${nxrt_root}/src/services/audio_sink.cpp"
+    "${nxrt_root}/src/services/audio_paced.cpp"
+    "${nxrt_root}/src/services/audio_wav.cpp")

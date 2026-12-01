@@ -50,6 +50,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.403'
@@ -72,6 +75,24 @@ jobs:
           mkdir "$RUNNER_TEMP/installed-tools"
           tar -xzf "$build"/xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/installed-tools"
           python3 "$GITHUB_WORKSPACE/xc2/tests/shader_install.py" "$RUNNER_TEMP/installed-tools"
+
+      - name: Build and run the seven-module executable from the extracted package
+        shell: bash
+        run: |
+          set -eu
+          kit="$RUNNER_TEMP/installed-tools"
+          dest="$RUNNER_TEMP/player"
+          build="$RUNNER_TEMP/player-build"
+          python -m pip install lz4
+          python "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$dest/exefs" "$kit/xc2/sites"
+          cmake -S "$kit/xc2/recomp" -B "$build" -DXC2_EXEFS="$dest/exefs"
+          python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt"
+          cmake --build "$build" --parallel 2
+          cmake --install "$build" --prefix "$dest"
+          result=0
+          "$dest/xc2_boot" --exefs "$dest/exefs" --log "$dest/boot.log" || result=$?
+          test "$result" = 23
+          grep -q 'rtld returned 23; svc: 1 calls, 1 distinct, 0 unknown' "$dest/boot.log"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -21,7 +21,7 @@ cmake --build "$build"
 (cd "$build" && cpack -G TGZ)
 ```
 
-Extract the archive into an empty directory. The shader translator includes the .NET runtime. The package also contains the CMake project for lifting seven modules from the player's own 3.0.1 ExeFS. See the [Arm64 guide](../../docs/ARM64.md) for the commands.
+Extract the archive into an empty directory. The shader translator includes the .NET runtime. The package includes the headless runtime sources and CMake project for lifting, linking and installing a seven-module executable from the player's own 3.0.1 ExeFS. See the [Arm64 guide](../../docs/ARM64.md) for the commands.
 
 The native cache entry point is `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"`. The installation directory supplies `exefs/`, `romfs/bf2.ard` and the locally linked `xc2_boot`. The tools package currently provides the archive phase. Completing prefill requires a runtime capable of presenting the retail title. Setup records that result separately in `setup/status.json` and retains the archive shaders if prefill cannot finish.
 

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SVC table and dispatcher (see include/nxrt/svc.h). Dispatch pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp (MIT).
 #include "nxrt/svc.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -131,10 +133,14 @@ SvcHandler svc_handler(uint32_t number) { return number < kSvcCount ? g_handlers
 
 void svc_init() {
     std::call_once(g_init_once, [] {
+#ifdef _WIN32
         svc_register_memory_group();
         svc_register_info_group();
         svc_register_thread_group();
         svc_register_ipc_group();
+#else
+        svc_register_basic_threads();
+#endif
         size_t n = 0;
         for (auto* h : g_handlers) n += h != nullptr;
         NXLOG_I("svc", "%zu SVC handlers registered", n);
@@ -171,6 +177,7 @@ namespace {
 std::atomic<void (*)()> g_busy_hook{nullptr};
 
 // The hitch line's split of the game's presenting thread: time in system calls, and of it IPC (services, file reads) and waits.
+#ifdef _WIN32
 struct GameSvcTimer {
     uint64_t t0;
     uint32_t number;
@@ -185,6 +192,7 @@ struct GameSvcTimer {
     GameSvcTimer(const GameSvcTimer&) = delete;
     GameSvcTimer& operator=(const GameSvcTimer&) = delete;
 };
+#endif
 }
 void svc_set_busy_hook(void (*fn)()) { g_busy_hook.store(fn, std::memory_order_release); }
 
@@ -194,7 +202,7 @@ static void note_fail(::Ctx* c, uint32_t number, uint64_t pc) {
     const uint32_t r = static_cast<uint32_t>(c->x[0]);
     if (!r) return;
     // These SVCs return a count / the remaining time in x0, not a Result.
-    switch (number) { case 0x0B: case 0x18: case 0x1C: case 0x1D: return; default: break; }
+    switch (number) { case 0x0B: case 0x18: case 0x1C: case 0x1D: case 0x1E: return; default: break; }
     static std::atomic<uint64_t> seen[4];
     const uint64_t bit = 1ull << (number & 63);
     if (seen[(number >> 6) & 3].fetch_or(bit) & bit) return;
@@ -207,11 +215,13 @@ void media_drain_signals(::Ctx* c);
 }
 
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
+#ifdef _WIN32
     GameSvcTimer game_timer(number);
     nxrt::media::media_drain_signals(c);
     if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
-    if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     if (tt::detail::svc_every.load(std::memory_order_relaxed)) tt::detail::on_svc(c);      // test tooling: frame_source = svc:N
+#endif
+    if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     SvcHandler h = svc_handler(number);
     if (number < kSvcCount) g_calls.add(number);
     if (!h) {
