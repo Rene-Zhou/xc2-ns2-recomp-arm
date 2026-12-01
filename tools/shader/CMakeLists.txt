@@ -38,6 +38,7 @@ if(XC2_RYUBING_ARCHIVE)
     set(archive "${XC2_RYUBING_ARCHIVE}")
 endif()
 find_program(dotnet dotnet REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 FetchContent_Declare(ryubing URL "${archive}" URL_HASH "SHA256=${sha}" SOURCE_SUBDIR unused)
 FetchContent_MakeAvailable(ryubing)
 
@@ -50,7 +51,8 @@ file(GLOB_RECURSE inputs RELATIVE "${shaders}" CONFIGURE_DEPENDS
     "${shaders}/harness/*.patch" "${shaders}/ampere/frontend/*.cs"
     "${shaders}/ampere/decoder/*.cs" "${shaders}/ampere/decoder/*.csproj")
 list(FILTER inputs EXCLUDE REGEX "/(obj|bin|tool)/")
-set(deps)
+configure_file("${shaders}/scripts/apply_patch.py" "${stage}/scripts/apply_patch.py" COPYONLY)
+set(deps "${stage}/scripts/apply_patch.py")
 foreach(input IN LISTS inputs)
     configure_file("${shaders}/${input}" "${stage}/${input}" COPYONLY)
     list(APPEND deps "${stage}/${input}")
@@ -61,7 +63,7 @@ set(publish "${CMAKE_CURRENT_BINARY_DIR}/publish")
 add_custom_command(OUTPUT "${publish}/spirv_harness"
     COMMAND "${dotnet}" publish "${stage}/harness/SpirvHarness.csproj"
         -c Release -r "${XC2_SHADER_RID}" --self-contained true --output "${publish}"
-        "-p:RyuSrc=${ryubing_SOURCE_DIR}/src/" -p:DebugType=None -p:DebugSymbols=false
+        "-p:RyuSrc=${ryubing_SOURCE_DIR}/src/" "-p:PatchPython=${Python3_EXECUTABLE}" -p:DebugType=None -p:DebugSymbols=false
     WORKING_DIRECTORY "${stage}"
     DEPENDS ${deps} "${lock_file}" VERBATIM)
 add_custom_target(shader_tools ALL DEPENDS "${publish}/spirv_harness")

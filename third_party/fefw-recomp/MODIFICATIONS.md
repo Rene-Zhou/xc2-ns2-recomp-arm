@@ -19,6 +19,8 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 ## Changed files (date = last change)
 
+- 2026-12-01: The Arm64 shader-tool build can apply translator patches using the repository's exact-context Python patcher on either POSIX host.
+
 - 2026-12-01: Enabled the shared guest C++ unwinder, handlers and typeinfo matcher on POSIX. Readability queries now recognise runtime-provided host data using the process memory map.
 
 - 2026-12-01: POSIX audio uses the pinned SDL3 playback stream. Windows retains the XAudio2 device backend. Movie and game audio can open independent output streams on either platform.
