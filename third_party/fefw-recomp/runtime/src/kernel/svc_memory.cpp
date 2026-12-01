@@ -2,7 +2,9 @@
 // Semantics adapted from SuperMarioWonderRecomp runtime/src/kernel.cpp and svc_process.cpp (MIT, Copyright (c) 2026 BelmanteGu); see THIRD_PARTY_NOTICES.md.
 // Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared,
 // transfer and physical memory views in the alias region. The address space and the Horizon vm map are in include/nxrt/memory.h.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <bit>
 
@@ -32,6 +34,8 @@ namespace nxrt {
 namespace {
 
 constexpr const char* kTag = "svc";
+constexpr uint64_t kTotalMemorySwitch2 = 0x2A0000000ull;        // Switch 2 application: 10.5 GiB (nxrt choice; Pokopia alone pools ~8 GiB)
+constexpr uint64_t kTotalMemoryAvailable = 0xCD500000ull;       // chosen value: ~3.2 GiB, like an application ([memory] app_memory_mb overrides)
 constexpr uint64_t kHeapGranule = 0x200000;        // SetHeapSize: size must be a multiple of 2 MiB
 constexpr uint64_t kHeapOverhead = 0x4000000;       // same overhead GetInfo(UsedMemorySize) adds to the heap
 constexpr uint64_t kMaxHeapSvc = 0x100000000ull;   // SetHeapSize: larger than 4 GiB is refused
@@ -169,6 +173,7 @@ GaugeHook gauge_alias_reservations("mem.alias_reservations", [] {   // host rese
     return static_cast<int64_t>(g_reserve_base.size());
 });
 
+#ifdef _WIN32
 // ---- host reservations released off the guest thread -------------------------------------------------------------------
 // UnmapPhysicalMemory of a whole pool releases one host reservation per 64 KiB granule: XC2 NS2 unmaps its 640 MiB mesh pools in one
 // call, 10241 VirtualFree(MEM_RELEASE) of ~6.3 us each (each one flushes the address translations of every core), 64.6 of the call's
@@ -241,6 +246,27 @@ void alias_free(uint64_t addr) {
         NXLOG_E(kTag, "VirtualFree(%llx) failed, error %lu", U(base), static_cast<unsigned long>(GetLastError()));
     }
 }
+
+#else
+bool alias_alloc(uint64_t addr, uint64_t size) {
+    const auto granule = mem::kAllocGranularity;
+    const uint64_t base = addr & ~(granule - 1);
+    const uint64_t bytes = addr - base + size;
+    if (!mem::reserve_fixed(base, bytes, "svc mapping")) return false;
+    if (!mem::commit(addr, size, mem::Prot::RW)) {
+        mem::release_fixed(base);
+        return false;
+    }
+    g_reserve_base.emplace(addr, base);
+    return true;
+}
+
+void alias_free(uint64_t addr) {
+    auto it = g_reserve_base.find(addr);
+    if (it != g_reserve_base.end() && mem::release_fixed(it->second))
+        g_reserve_base.erase(it);
+}
+#endif
 
 // Logs the refused call with its argument values and sets the result code.
 void fail(::Ctx* c, const char* what, uint32_t rc, uint64_t a, uint64_t b, uint64_t d) {
@@ -713,6 +739,7 @@ uint64_t physical_limit() {
     // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask (HANDOVER 90).
     return svc_total_memory();
 }
+#ifdef _WIN32
 constexpr uint64_t kGranule = mem::kAllocGranularity;
 constexpr uint64_t kGranulePages = kGranule / mem::kPage;
 static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
@@ -893,6 +920,8 @@ void unmap_physical_memory(::Ctx* c) {
     svc_ret(c, kernel::kOk);
 }
 
+#endif
+
 // ---- cache maintenance (0x2A, 0x2B): nothing to do on the host -------------------------------------------------------------
 void flush_entire_data_cache(::Ctx* c) {
     NXLOG_D(kTag, "FlushEntireDataCache: no-op");
@@ -906,6 +935,12 @@ void flush_data_cache(::Ctx* c) {
 
 }  // namespace
 
+uint64_t svc_total_memory() {
+    const int64_t mb = config_get_int("memory", "app_memory_mb", 0);
+    if (mb > 0) return static_cast<uint64_t>(mb) << 20;
+    // Switch 2 applications get far more memory (12 GiB console): 10.5 GiB, inside nxrt's 12 GiB heap region.
+    return game::info().platform == game::Platform::Switch2 ? kTotalMemorySwitch2 : kTotalMemoryAvailable;
+}
 uint64_t svc_current_heap_size() {
     std::lock_guard lk(g_mu);
     return heap_now();
@@ -951,8 +986,10 @@ void svc_register_memory_group() {
     svc_register(0x15, create_transfer_memory);
     svc_register(0x2A, flush_entire_data_cache);
     svc_register(0x2B, flush_data_cache);
+#ifdef _WIN32
     svc_register(0x2C, map_physical_memory);
     svc_register(0x2D, unmap_physical_memory);
+#endif
     svc_register(0x50, create_shared_memory);
     svc_register(0x51, map_transfer_memory);
     svc_register(0x52, unmap_transfer_memory);
@@ -961,13 +998,17 @@ void svc_register_memory_group() {
 // Tests only: releases every alias-region window and forgets the MapMemory list and the heap size. The heap itself and
 // the vm map are reset by mem::shutdown().
 void svc_memory_reset_for_tests() {
+#ifdef _WIN32
     release_wait();
+#endif
     std::lock_guard lk(g_mu);
     for (auto& kv : g_windows) alias_free(kv.first);
     g_windows.clear();
+#ifdef _WIN32
     for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
     g_phys.clear();
     g_phys_pages = 0;
+#endif
     g_maps.clear();
     g_perm_locked.clear();
     g_heap_cur = 0;

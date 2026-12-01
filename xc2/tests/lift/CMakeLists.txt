@@ -43,3 +43,8 @@ foreach(group eh eh_abi3 eh_typeinfo)
     add_test(NAME ${group} COMMAND nxrt_service_tests ${group})
     set_tests_properties(${group} PROPERTIES TIMEOUT 30)
 endforeach()
+
+add_executable(nxrt_memory_svc_test svc_memory.cpp)
+target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_loader)
+add_test(NAME guest_memory_svc COMMAND nxrt_memory_svc_test)
+set_tests_properties(guest_memory_svc PROPERTIES TIMEOUT 15)

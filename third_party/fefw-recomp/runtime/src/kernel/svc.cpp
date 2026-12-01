@@ -133,8 +133,8 @@ SvcHandler svc_handler(uint32_t number) { return number < kSvcCount ? g_handlers
 
 void svc_init() {
     std::call_once(g_init_once, [] {
-#ifdef _WIN32
         svc_register_memory_group();
+#ifdef _WIN32
         svc_register_info_group();
         svc_register_thread_group();
         svc_register_ipc_group();

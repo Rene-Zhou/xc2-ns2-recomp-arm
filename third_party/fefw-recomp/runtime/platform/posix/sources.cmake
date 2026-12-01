@@ -16,6 +16,7 @@ set(nxrt_loader_sources
     "${nxrt_root}/platform/posix/time.cpp"
     "${nxrt_root}/src/core/abi_glue.cpp"
     "${nxrt_root}/src/kernel/svc.cpp"
+    "${nxrt_root}/src/kernel/svc_memory.cpp"
     "${nxrt_root}/src/kernel/svc_basic_threads.cpp"
     "${nxrt_root}/platform/posix/thread.cpp"
     "${nxrt_root}/platform/posix/fs_volume_host.cpp"
