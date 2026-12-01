@@ -8,6 +8,8 @@ add_library(nxrt_loader STATIC
     "${nxrt_src}/loader/module.cpp"
     "${nxrt_src}/loader/nso.cpp"
     "${nxrt_src}/core/dispatch.cpp"
+    "${nxrt_src}/core/guest_calls.cpp"
+    "${nxrt_src}/core/hooks.cpp"
     "${nxrt_src}/core/nxmodule.cpp"
     "${nxrt_src}/core/cheats.cpp"
     "${nxrt_src}/services/input_source.cpp"

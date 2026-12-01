@@ -19,6 +19,8 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 ## Changed files (date = last change)
 
+- 2026-12-01: Shared the generated indirect call, import, hook and exclusive-store diagnostics with the POSIX loader.
+
 - 2026-12-01: The Darwin guest allocator walks the Mach VM map for a free alias window and reports failures by region.
 
 | `file` | date | change |

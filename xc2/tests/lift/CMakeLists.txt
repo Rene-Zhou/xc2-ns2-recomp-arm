@@ -7,13 +7,13 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../recomp/cmake/Xc2Lifter.cmake")
 set(guest "${CMAKE_CURRENT_BINARY_DIR}/guest.elf")
 add_custom_command(OUTPUT "${guest}"
     COMMAND "${NX_PYTHON}" -m ziglang cc -target aarch64-freestanding-none -nostdlib
-            -Wl,--image-base=0x7100000000 -Wl,-e,update_pair
+            -Wl,--image-base=0x7100000000 -Wl,-e,route
             "${CMAKE_CURRENT_SOURCE_DIR}/guest.S" -o "${guest}"
     DEPENDS guest.S VERBATIM)
 nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SHARDS 1 JOBS 1)
 
 add_subdirectory("../../../third_party/fefw-recomp/runtime/platform/posix" nxrt-posix)
-add_executable(run_lifted_guest host.cpp ../../src/rt_stub.cpp)
+add_executable(run_lifted_guest host.cpp)
 target_link_libraries(run_lifted_guest PRIVATE lifted_guest nxrt_loader)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(run_lifted_guest PRIVATE atomic)

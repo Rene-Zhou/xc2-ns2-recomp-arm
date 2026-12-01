@@ -18,3 +18,10 @@ update_pair:
     add     x0, x1, x2
     ret
 .size update_pair, . - update_pair
+
+.global route
+.type route, %function
+route:
+    adr     x6, update_pair
+    br      x6
+.size route, . - route

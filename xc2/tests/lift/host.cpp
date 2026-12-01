@@ -10,8 +10,8 @@ extern "C" const uint32_t nxmod_sample_abi;
 
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
-    if (nxmod_sample_abi != NXRECOMP_ABI_VERSION || nxmod_sample.nfns != 1) {
-        std::fputs("Expected one lifted function with the runtime ABI\n", stderr);
+    if (nxmod_sample_abi != NXRECOMP_ABI_VERSION || nxmod_sample.nfns != 2) {
+        std::fputs("Expected two lifted functions with the runtime ABI\n", stderr);
         return 1;
     }
     namespace mem = nxrt::mem;
@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
     memcpy(ctx.v[1].f, right, sizeof(right));
     std::string error;
     auto* image = nxrt::module_load_file(argv[1], {}, &error);
-    if (!image || !nxrt::module_link_all() || nxrt::module_register_nxmodule(image, &nxmod_sample) != 1) {
+    if (!image || !nxrt::module_link_all() || nxrt::module_register_nxmodule(image, &nxmod_sample) != 2) {
         std::fprintf(stderr, "Loading lifted guest: %s\n", error.c_str());
         return 1;
     }

@@ -52,7 +52,21 @@ cmake --build "$out/build" --parallel 2
 ctest --test-dir "$out/build" --output-on-failure
 ```
 
-测试通过模块描述符调用举升后的函数。宿主在固定的主堆地址写入输入，通过同一后备文件的另一映射执行 guest 写入，再从主堆读取结果。它把四个浮点乘积截断并求和，用 128 位独占读写更新一对整数，再返回两数之和。输入向量确定时，宿主必须同时读到 `(12, 11)` 和返回值 `23`。[AArch64 输入](../xc2/tests/lift/guest.S) · [结果校验](../xc2/tests/lift/host.cpp)
+测试使用运行时加载 ELF、链接并注册两个举升函数。入口函数通过 guest 寄存器间接跳转到计算函数。宿主在固定的主堆地址写入输入，通过同一后备文件的另一映射执行 guest 写入，再从主堆读取结果。它把四个浮点乘积截断并求和，用 128 位独占读写更新一对整数，再返回两数之和。输入向量确定时，宿主必须同时读到 `(12, 11)` 和返回值 `23`。[AArch64 输入](../xc2/tests/lift/guest.S) · [结果校验](../xc2/tests/lift/host.cpp)
+
+### 在本地构建零售版七个模块
+
+将 `XC2_EXEFS` 设为自己解包的 3.0.1 ExeFS 绝对路径。沿用上面的 Python 虚拟环境，从仓库目录执行：
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+cmake -S "$repo/xc2/recomp" -B "$out" -DXC2_EXEFS="$XC2_EXEFS"
+python -m pip install -r "$out/_deps/xc2_nxrecomp-src/recomp/requirements.txt"
+cmake --build "$out" --target xc2_modules --parallel 2
+```
+
+构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。每个模块生成一个宿主静态库，全部保存在本地构建目录。此目标只构建模块库，游戏启动仍需要平台运行时。
 
 ### 单独检查宿主 ABI
 
