@@ -44,7 +44,6 @@ constexpr uint32_t kNpadIdOther = 0x10;       // NpadIdType (Switchbrew): player
 constexpr uint32_t kNpadIdHandheld = 0x20;
 constexpr uint32_t kDefaultStyles = kTagFullKey | kTagHandheld | kTagJoyDual | kTagJoyLeft | kTagJoyRight;
 constexpr uint32_t kDefaultIdMask = 0x1FF;    // shared-memory entries 0..8: players 1..8 and handheld (Ryujinx MaxControllers 9)
-constexpr int32_t kStickButtonThreshold = 32767 / 2;    // Ryujinx Hid.cs: short.MaxValue / 2
 constexpr uint64_t kSampleNs = 5000000;       // 5 ms between samples (200 Hz), in ns (ScarletNX hid_motion.h dt_ns)
 constexpr uint32_t kResultInvalidNpadId = res(202, 123);       // Ryujinx ResultCode.InvalidNpadIdType
 constexpr uint32_t kResultInvalidDeviceIndex = res(202, 124);  // Ryujinx ResultCode.InvalidDeviceIndex
@@ -304,20 +303,7 @@ uint32_t attributes_of_tag(uint32_t tag) {
     return a;
 }
 
-// Ryujinx Hid.cs UpdateStickButtons: a stick past half its range sets the direction bit (Dy > threshold is Up).
-uint64_t stick_buttons(const StickValue& l, const StickValue& r) {
-    using namespace nxrt::hid;
-    uint64_t b = 0;
-    if (l.x < -kStickButtonThreshold) b |= btn(kBtnStickLLeft);
-    if (l.x > kStickButtonThreshold) b |= btn(kBtnStickLRight);
-    if (l.y < -kStickButtonThreshold) b |= btn(kBtnStickLDown);
-    if (l.y > kStickButtonThreshold) b |= btn(kBtnStickLUp);
-    if (r.x < -kStickButtonThreshold) b |= btn(kBtnStickRLeft);
-    if (r.x > kStickButtonThreshold) b |= btn(kBtnStickRRight);
-    if (r.y < -kStickButtonThreshold) b |= btn(kBtnStickRDown);
-    if (r.y > kStickButtonThreshold) b |= btn(kBtnStickRUp);
-    return b;
-}
+
 
 // Ryujinx NpadDevices.SetupNpad: what a pad of this style looks like the moment it appears (or leaves). tag 0 clears the pad.
 void apply_style(uint8_t* e, uint32_t tag, const NpadInput& in) {
@@ -1232,56 +1218,6 @@ void hid_stop_sampler(HidState& s) {
 void register_hid() {
     add("hid", [] { return make_iface("nn::hid::IHidServer", setup_hid); });
 }
-
-// ---- nn::hid::detail::GetNpadStates answered on the host (NXRT_HID_NPAD_HLE=1) ---------------------------------------------
-// The SDK's own reader copies the state out of the applet shared memory through a per-style pointer table. Hookshot (the NS2
-// Ocarina of Time recomp, host/nn_hid.c) instead overrides these entry points and writes the state straight into the caller's
-// buffer for every style. Doing the same here makes the guest's input independent of that table (HANDOVER 86.18).
-static void npad_hle_states(Ctx* c) {
-    const int want = static_cast<int>(c->x[2]);
-    uint32_t id = 0;
-    if (c->x[3] && is_mapped(c->x[3], 4)) std::memcpy(&id, reinterpret_cast<const void*>(c->x[3]), 4);
-    const int idx = index_of_npad_id(id);
-    InputSnapshot snap;
-    if (auto src = nxrt::hid::input_source()) src->poll(snap);
-    NpadInput in{};
-    if (idx >= 0) in = snap.npad[slot_of_index(static_cast<uint32_t>(idx))];
-    static int64_t sampling = 0;
-    const int n = want > 0 ? want : 0;
-    for (int i = 0; i < n; ++i) {
-        const uint64_t e = c->x[1] + static_cast<uint64_t>(i) * sizeof(NpadCommonState);
-        if (!is_mapped(e, sizeof(NpadCommonState))) break;
-        NpadCommonState s{};
-        s.sampling = static_cast<uint64_t>(++sampling);
-        s.buttons = in.buttons | stick_buttons(in.left, in.right);
-        s.lx = std::clamp<int32_t>(in.left.x, -32767, 32767);
-        s.ly = std::clamp<int32_t>(in.left.y, -32767, 32767);
-        s.rx = std::clamp<int32_t>(in.right.x, -32767, 32767);
-        s.ry = std::clamp<int32_t>(in.right.y, -32767, 32767);
-        s.attributes = in.connected ? (kAttrConnected | kAttrWired) : 0u;
-        std::memcpy(reinterpret_cast<void*>(e), &s, sizeof s);
-    }
-    if (c->x[0] && is_mapped(c->x[0], 4)) *reinterpret_cast<int*>(c->x[0]) = n;
-    c->x[0] = 0;   // Result
-}
-
-void install_npad_hle() {
-    if (!std::getenv("NXRT_HID_NPAD_HLE")) return;
-    static const char* names[] = {
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadFullKeyStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_17NpadHandheldStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadJoyDualStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadJoyLeftStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_17NpadJoyRightStateEiRKj",
-    };
-    for (const char* n : names) {
-        nxrt::hle_register(n, npad_hle_states);
-        nxrt::module_override_symbol(n);
-    }
-    NXLOG_I("hid", "nn::hid::detail::GetNpadStates answered on the host (%zu styles, NXRT_HID_NPAD_HLE)",
-            sizeof names / sizeof names[0]);
-}
-
 
 void hid_reset() {
     HidState& s = st();

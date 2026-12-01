@@ -8,7 +8,6 @@
 // lifted code like the rest: the manager owns the decoders, Enqueue queues a packet, Execute decodes every waiting packet on the
 // caller's thread and signals the manager's system event, Dequeue hands the PCM back. A packet is Nintendo's 8-byte header
 // (big-endian size and final range) followed by the Opus packet, which is what DecodeOpusInterleaved takes.
-#include <windows.h>
 
 #include <atomic>
 #include <cstdint>

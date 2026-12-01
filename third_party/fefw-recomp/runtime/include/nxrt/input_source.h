@@ -43,6 +43,8 @@ struct SixAxisSample {
     bool at_rest = true;
 };
 
+uint64_t stick_buttons(const StickValue& left, const StickValue& right);
+
 struct NpadInput {
     bool connected = false;
     NpadStyle style = NpadStyle::FullKey;               // what the pad presents as (Handheld for the docked-less handheld pad)

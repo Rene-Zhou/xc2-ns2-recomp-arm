@@ -50,8 +50,12 @@ endforeach()
 
 set(runtime "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/fefw-recomp/runtime")
 set(game "${runtime}/games/xc2ns2")
+option(NXRT_BUILD_INPUT "Build SDL gamepad support in the native boot executable" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(SDL_UNIX_CONSOLE_BUILD "Allow building without X11 or Wayland development files" ON)
+endif()
 add_subdirectory("${runtime}/platform/posix" nxrt-posix)
-add_executable(xc2_boot ../src/xc2_stub.cpp ../src/xc2_boot_posix.cpp
+add_executable(xc2_boot ../src/xc2_stub.cpp ../src/xc2_boot_posix.cpp ../src/x2_opus301.cpp
     "${game}/xc2ns2_data.cpp" "${game}/xc2ns2_core.cpp")
 target_compile_definitions(xc2_boot PRIVATE XC2_MODULES_7 XC2_BUILD_STAMP="static")
 target_include_directories(xc2_boot PRIVATE "${game}")
@@ -59,5 +63,9 @@ target_link_libraries(xc2_boot PRIVATE xc2_mod_rtld xc2_mod_main xc2_mod_subsdk0
     xc2_mod_subsdk1 xc2_mod_subsdk2 xc2_mod_subsdk3 xc2_mod_sdk nxrt_loader)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(xc2_boot PRIVATE atomic)
+endif()
+if(NXRT_BUILD_INPUT)
+    target_link_libraries(xc2_boot PRIVATE nxrt_input)
+    target_compile_definitions(xc2_boot PRIVATE XC2_NATIVE_INPUT=1)
 endif()
 install(TARGETS xc2_boot RUNTIME DESTINATION .)

@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           build="$RUNNER_TEMP/xc2-lift"
-          cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++ -DNXRT_BUILD_AUDIO=ON -DSDL_UNIX_CONSOLE_BUILD=ON
+          cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++ -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_INPUT=ON -DSDL_UNIX_CONSOLE_BUILD=ON
           python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
           cmake --build "$build" --parallel 2
           ctest --test-dir "$build" --output-on-failure

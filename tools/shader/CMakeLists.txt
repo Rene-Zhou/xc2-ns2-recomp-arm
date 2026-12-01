@@ -78,7 +78,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cache/ard_index.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cache/build_cache.py" "${CMAKE_CURRENT_SOURCE_DIR}/cache/extract_embedded.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cache/pack.py" DESTINATION tools/shader/cache)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/patch_ds_samplers.py" DESTINATION tools/shader)
-install(FILES "${repo}/LICENSE" "${repo}/THIRD_PARTY_NOTICES.md" DESTINATION .)
+install(FILES "${repo}/LICENSE" "${repo}/LICENSE.nxnative.MIT" "${repo}/THIRD_PARTY_NOTICES.md" DESTINATION .)
 install(DIRECTORY "${shaders}/licenses/" DESTINATION licenses/shaders)
 
 # The player builds the game-derived static libraries outside this payload.
@@ -94,7 +94,7 @@ install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 set(vendor third_party/fefw-recomp)
 set(nxrt_root "${repo}/${vendor}/runtime")
 include("${nxrt_root}/platform/posix/sources.cmake")
-foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources)
+foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources)
     file(RELATIVE_PATH relative "${repo}" "${source}")
     cmake_path(GET relative PARENT_PATH directory)
     install(FILES "${source}" DESTINATION "${directory}")
@@ -109,7 +109,7 @@ install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2n
     "${nxrt_root}/games/xc2ns2/xc2ns2_data.cpp" DESTINATION "${vendor}/runtime/games/xc2ns2")
 install(FILES "${repo}/${vendor}/MODIFICATIONS.md" "${repo}/${vendor}/LICENSE" DESTINATION "${vendor}")
 install(FILES "${repo}/xc2/src/xc2_stub.cpp" "${repo}/xc2/src/xc2_boot_posix.cpp"
-    "${repo}/xc2/src/xc2_modules.h" DESTINATION xc2/src)
+    "${repo}/xc2/src/xc2_modules.h" "${repo}/xc2/src/x2_opus301.cpp" DESTINATION xc2/src)
 install(FILES "${repo}/tools/setup/README.md" DESTINATION tools/setup)
 
 set(CPACK_PACKAGE_NAME "xc2-arm64-tools")

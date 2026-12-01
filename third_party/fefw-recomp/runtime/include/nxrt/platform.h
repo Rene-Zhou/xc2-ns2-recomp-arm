@@ -10,9 +10,10 @@ namespace nxrt::platform {
 
 struct InitOptions {
     bool gamepads = true;       // init the joystick/gamepad subsystems and open pads as they are plugged in
+    bool video = true;          // headless input can pump gamepads without a display server
 };
 bool init(const InitOptions& opt = {});   // idempotent; sets the SDL hints (raw mouse), SDL_Init(VIDEO|EVENTS|JOYSTICK|GAMEPAD)
-void shutdown();                           // closes the window and every opened gamepad, SDL_Quit
+void shutdown();                           // closes the window and every opened gamepad, releases the SDL subsystems acquired by init
 bool initialised();
 
 struct WindowDesc {

@@ -2,6 +2,9 @@
 #include "xc2_modules.h"
 #include "xc2ns2_game.h"
 #include "nxrt/dispatch.h"
+#ifdef XC2_NATIVE_INPUT
+#include "nxrt/controller.h"
+#endif
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
@@ -9,9 +12,12 @@
 #include "nxrt/svc.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <span>
 #include <string_view>
+
+extern "C" void xc2_opus301_install();
 
 namespace {
 std::span<const ModEntry> modules;
@@ -61,6 +67,10 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         if (!result.ok()) return 1;
         NXLOG_I("boot", "%s: registered %zu functions", mod.file, result.functions);
     }
+#ifdef XC2_NATIVE_INPUT
+    nxrt::services::register_npad_readers();
+#endif
+    if (std::getenv("XC2_301_OPUS")) xc2_opus301_install();
     if (!nxrt::module_link_all()) return 1;
     const auto* rtld = nxrt::module_by_name("rtld");
     if (!rtld || !nxrt::fn_lookup(rtld->base())) {
@@ -72,9 +82,16 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     // Host relocation followed by entry at rtld+0, with the retail boot register state.
     ctx->x[0] = ctx->x[1] = ctx->x[2] = ctx->x[3] = ctx->x[30] = 0;
     NXLOG_I("boot", "Entering rtld at %#llx", static_cast<unsigned long long>(rtld->base()));
+#ifdef XC2_NATIVE_INPUT
+    nxrt::controller::Session controllers;
+    if (controllers.open()) nxrt::svc_set_busy_hook(nxrt::controller::pump);
+#endif
     nxrt::dispatch_call(ctx, rtld->base());
     const auto status = static_cast<int>(ctx->x[0] & 0xff);
     NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());
+#ifdef XC2_NATIVE_INPUT
+    nxrt::svc_set_busy_hook(nullptr);
+#endif
     nxrt::kernel::main_thread_release();
     return status;
 }

@@ -38,3 +38,9 @@ set(nxrt_audio_sources
     "${nxrt_root}/src/services/audio_sink.cpp"
     "${nxrt_root}/src/services/audio_paced.cpp"
     "${nxrt_root}/src/services/audio_wav.cpp")
+set(nxrt_input_sources
+    "${nxrt_root}/platform/posix/controller.cpp"
+    "${nxrt_root}/src/services/npad_readers.cpp"
+    "${nxrt_root}/src/gfx/platform.cpp"
+    "${nxrt_root}/src/gfx/input.cpp"
+    "${nxrt_root}/src/gfx/play/pad_map.cpp")

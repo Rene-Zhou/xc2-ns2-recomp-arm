@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- The native SDL controller path feeds the existing SDK Npad readers and shares button and stick mapping with play mode. Headless input and audio manage their SDL subsystem lifetimes separately.
 - The host-independent heap, protection, query, stack and shared/transfer memory SVC handlers now use the POSIX guest memory backend on Linux and macOS. Windows physical-pool allocation remains platform-specific.
 - The POSIX runtime shares the SVC dispatcher, thread, handle and tick handlers with Windows. It supplies a monotonic host clock and pthread scheduling for guest calls.
 - The Arm64 tools packager uses the shader harness publish manifest to install its declared .NET outputs.
