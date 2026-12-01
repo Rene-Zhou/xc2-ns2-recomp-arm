@@ -57,7 +57,6 @@ With `NXRT_NVN_SPV_HOT` set (see `run\hot.cmd`) the replacement takes effect in 
 | `up.cmd` | switch the upscaler at run time (1 TAAU / 2 spatial / 3 bilinear / 4 FSR) |
 | `ab-mode.cmd`, `ab-am.cmd` | A/B the operation mode and the `[am]` resolution/scale |
 | `capture_win2.ps1` | PrintWindow capture of the game window, DPI aware, no focus needed |
-| `play-ns1.cmd` | the older 3.0.0 route (a Switch 1 program as the guest), kept for comparison |
 
 ## analysis/
 

@@ -1,0 +1,36 @@
+# Arm64 移植计划
+
+两个目标均为原生宿主，使用同一份 XC2 Switch 2 Edition 零售版 3.0.1 配置，将七个 NSO 模块举升为 C++。Linux 产物为 AArch64 ELF，macOS 产物为 Apple Silicon Mach-O。当前可运行的参照版本是上游 Windows x86-64，分支起点为 `b8d3c1e`。
+
+## 从哪里开始
+
+| 部件 | 已有实现 | 移植时先解决的问题 |
+|---|---|---|
+| 举升器及 ABI | [构建文档](BUILD.md)记录了固定版本的 nxrecomp 源码包和校验值，[本地补丁](../tools/lifter/README.md)记录了零售版指令和游戏配置 | 先核对实际举升器的头文件与运行时 ABI，再用相同版本生成、编译测试模块。仓内 fefw 的头文件可供早期测试 |
+| 内核与内存 | [运行时 CMake](../third_party/fefw-recomp/runtime/CMakeLists.txt)显式要求 Windows，内存读写助手直接把 guest 地址当作宿主指针 | 在两个平台分别验证 guest 固定映射、别名和宿主页大小，再拆出内存、线程、时钟与异常处理的宿主实现 |
+| 链接与启动 | [发布工程](../xc2/release/CMakeLists.txt)链接 Win32 库并通过 .def 导出接口，[模块表](../xc2/src/xc2_modules.h)由玩家本地生成的程序传给运行时 | 保持模块注册协议，分别验证 ELF 和 Mach-O 的符号可见性、动态库查找以及七模块链接 |
+| 图形与音频 | 现有图形路径通过 SDL3 和 Vulkan 重放 NVN/NVN2，声音输出依赖 Windows | Linux 先验证原生 Vulkan，macOS 先用 MoltenVK 枚举设备并核对回放所需特性；为声音输出接入跨平台后端 |
+
+## 里程碑与验收
+
+1. **最小举升闭环。** 从固定的 nxrecomp 源码包和补丁建立可复现的构建，用自编 AArch64 小程序覆盖整数、浮点、向量和独占访存。两个宿主各自编译、链接并运行生成代码，逐项核对预期结果。
+2. **无窗口运行时。** 在两台宿主机上预留 guest 地址区间，验证同一物理页经两个别名读写、保护切换和释放。覆盖 4 KiB guest 页与实际宿主页粒度，记录冲突地址或无法表示的权限组合。通过后接入线程、TLS、同步和文件服务，用合成模块完成一次无窗口启动并正常退出。
+3. **零售版启动。** 将 `main`、`sdk`、`subsdk0..3`、`rtld` 从开发者自己的 3.0.1 转储举升并链接。对照 Windows 启动日志，验收模块注册、跨模块调用、RomFS 挂载和首帧提交。记录两个目标各自的首个分歧点。
+4. **画面、声音与输入。** Linux 在原生 Vulkan 驱动上验证，macOS 在 MoltenVK 上记录设备特性及所需替代路径。每个平台分别验收可见标题画面、手柄输入、连续音频、过场播放和读写存档。
+5. **本地安装与打包。** 分别从干净目录安装，在本机完成游戏派生产物的构建。着色器准备沿用归档扫描、运行时预填充和追加缓存流程。验收第二次启动能复用缓存，发行包只含可分发组件。
+
+## 当前可运行的检查
+
+CI 在 `linux-arm64` 和 `macos-arm64` 原生 runner 上编译并执行一个小程序，检查 vendored ABI 中的向量布局及 128 位独占读写。输入是进程内的一个对齐变量；完整举升器、游戏转储、图形驱动和 Windows 运行时都不参与。可从 checkout 中用 Bash 复现：
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+libs=()
+if [[ $(uname -s) == Linux ]]; then libs+=(-latomic); fi
+c++ -std=c++20 -I"$repo/third_party/fefw-recomp/recomp/include" \
+  "$repo/xc2/tests/host_abi.cpp" "$repo/xc2/src/rt_stub.cpp" \
+  "${libs[@]}" -o "$out/xc2-host-abi" && "$out/xc2-host-abi"
+```
+
+程序退出码为 0 表示该宿主通过检查。两个 Arm 目标的游戏启动和性能数据待实机验证。

@@ -5,6 +5,31 @@ on:
   pull_request:
 
 jobs:
+  arm64-abi:
+    name: Host ABI on ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run the host ABI check
+        shell: bash
+        run: |
+          set -e
+          test "$RUNNER_ARCH" = ARM64
+          libs=()
+          if [[ "$RUNNER_OS" == Linux ]]; then libs+=(-latomic); fi
+          clang++ -std=c++20 -I"$GITHUB_WORKSPACE/third_party/fefw-recomp/recomp/include" \
+            "$GITHUB_WORKSPACE/xc2/tests/host_abi.cpp" "$GITHUB_WORKSPACE/xc2/src/rt_stub.cpp" \
+            "${libs[@]}" -o "$RUNNER_TEMP/xc2-host-abi"
+          "$RUNNER_TEMP/xc2-host-abi"
+
   tree-hygiene:
     runs-on: ubuntu-latest
     steps:
