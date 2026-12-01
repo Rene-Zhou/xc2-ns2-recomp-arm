@@ -1220,7 +1220,7 @@ bool ShaderCache::pack_read(const std::string& hash, std::string& out) {
     auto it = pack_.find(hash);
     if (it == pack_.end()) return false;
     const PackEntry& e = it->second;
-    return read_frame(pack_file_, e.offset, e.csize, e.usize, out);
+    return read_frame(pack_file_, e.offset, e.csize, e.usize, out) && spirv_module(out);
 }
 
 bool ShaderCache::read_spv(const std::string& hash, std::string& out) {

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -297,6 +298,53 @@ class InstallManifestTests(unittest.TestCase):
             self.assertTrue((spirv / "0001.spv").is_file(), "cache must remain append-only (never wiped)")
         finally:
             self.setup.prefill_package = orig_prefill
+
+    def test_native_refresh_keeps_existing_pack_and_plans_by_changed_input(self):
+        spirv = self.install / "shader_cache" / "spirv"
+        spirv.mkdir(parents=True)
+        (spirv / "results.tsv").write_text("hash\tresources\n")
+        pack = spirv.with_suffix(".preload.pack")
+        pending = spirv.with_suffix(".preload.pack.new")
+        pack.write_bytes(b"published")
+        pending.write_bytes(b"pending")
+        harness = self.repo / "tools" / "spirv_harness" / "spirv_harness"
+        harness.write_bytes(b"native-translator")
+        archive = self.install / "romfs" / "bf2.ard"
+        archive.write_bytes(b"a" * 300000)
+        self.setup.save_install_manifest(self.install, {
+            "shaders": self.setup.shader_inputs_hash(self.repo, self.install)
+        })
+        coverage = mock.Mock(rendered=True, archive=range(12154), archive_count=12132)
+        coverage.incomplete.return_value = ""
+
+        def prefill(*args, **kwargs):
+            (self.install / "build" / "prefilled").write_text("done")
+            return ""
+
+        def run():
+            runner = FakeRunner()
+            with mock.patch.object(self.setup, "NativeShaderCoverage", return_value=coverage), \
+                 mock.patch.object(self.setup, "prefill_package", side_effect=prefill):
+                ok = self.setup.step_shaders_package(runner, self.repo, self.install, pathlib.Path("python"), 2, native=True)
+            self.assertTrue(ok, runner.ended)
+            self.assertEqual(pack.read_bytes(), b"published")
+            self.assertEqual(pending.read_bytes(), b"pending")
+            return runner.cmds
+
+        self.assertNotIn("--refresh", run()[0])   # matching legacy combined stamp
+        self.assertEqual(run(), [])              # same inputs and pack-only cache
+        with archive.open("r+b") as changed:
+            changed.seek(150000)
+            changed.write(b"b")
+        cmd, = run()
+        self.assertIn("--preserve-pack", cmd)
+        self.assertNotIn("--refresh", cmd)        # middle-only archive update
+        (self.repo / "tools" / "shader-cache" / "build_cache.py").write_text("# new planner")
+        self.assertNotIn("--refresh", run()[0])
+        harness.write_bytes(b"updated-translator")
+        cmd, = run()
+        self.assertIn("--preserve-pack", cmd)
+        self.assertIn("--refresh", cmd)
 
     def test_build_cache_refresh_preserves_prefill_entries_and_drops_pack(self):
         blocks = self.base / "blocks"

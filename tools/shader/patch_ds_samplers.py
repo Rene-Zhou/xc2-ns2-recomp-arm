@@ -31,6 +31,7 @@ Downstream code is untouched: it still sees a v4float whose bits are the stencil
 import argparse
 import os
 import re
+import tempfile
 import struct
 import sys
 
@@ -110,6 +111,7 @@ def main(argv):
     ap.add_argument("--log", default="", help="a play-301 log with [nvn] ds_debug = 1")
     ap.add_argument("--list", default="", help="hash:s<set>b<binding>,... instead of --log")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--preserve-pack", action="store_true", help="update native preload cache content fingerprints")
     a = ap.parse_args(argv)
 
     wanted = {}
@@ -361,11 +363,27 @@ def main(argv):
                     orig = f.read()
                 with open(bak, "wb") as f:
                     f.write(orig)
-            with open(out, "wb") as f:
-                f.write(data)
+            if a.preserve_pack:
+                with tempfile.NamedTemporaryFile(dir=a.cache, delete=False) as f:
+                    tmp = f.name
+                try:
+                    with open(tmp, "wb") as f:
+                        f.write(data)
+                    os.replace(tmp, out)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+            else:
+                with open(out, "wb") as f:
+                    f.write(data)
         print("  %s: %d sample instruction(s) retyped" % (h, retyped))
         done += 1
 
+    if a.preserve_pack and not a.dry_run:
+        from cache.build_cache import update_loose_digests
+        # Also finish publication after an interrupted run that patched the SPIR-V
+        # before recording its new digest.
+        update_loose_digests(a.cache, [h for h in wanted if os.path.isfile(os.path.join(a.cache, h + ".spv"))])
     print("patched %d, skipped %d" % (done, failed))
     return 0 if failed == 0 else 5
 
