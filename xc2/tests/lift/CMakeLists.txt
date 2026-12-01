@@ -12,8 +12,9 @@ add_custom_command(OUTPUT "${guest}"
     DEPENDS guest.S VERBATIM)
 nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SHARDS 1 JOBS 1)
 
+add_subdirectory("../../../third_party/fefw-recomp/runtime/platform/posix" nxrt-posix)
 add_executable(run_lifted_guest host.cpp ../../src/rt_stub.cpp)
-target_link_libraries(run_lifted_guest PRIVATE lifted_guest)
+target_link_libraries(run_lifted_guest PRIVATE lifted_guest nxrt_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(run_lifted_guest PRIVATE atomic)
 endif()

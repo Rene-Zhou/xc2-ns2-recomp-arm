@@ -6,6 +6,7 @@
 //  - a Horizon-style vm map kept beside the real mappings for svcQueryMemory.
 #include "nxrt/game.h"
 #include "nxrt/memory.h"
+#include "vm_map.h"
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
@@ -28,7 +29,6 @@ namespace {
 
 constexpr const char* kTag = "mem";
 constexpr uint64_t kAddrLimit = 0x800000000000ull;  // user-mode address limit of x64 Windows (47 bits)
-constexpr uint64_t kVmEnd = 0x8000000000ull;         // end of the address space reported by vm_query
 constexpr int kAliasTries = 16;
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
@@ -121,9 +121,6 @@ uint64_t select_alias_base() {
 std::mutex g_kernel_mu;
 uint64_t g_kernel_next = kKernelBase;     // guarded by g_kernel_mu
 
-std::mutex g_vm_mu;
-std::map<uint64_t, VmInfo> g_vm;          // start -> block, guarded by g_vm_mu
-
 // ---- heap (guarded by g_heap_mu) ----
 std::mutex g_heap_mu;
 HANDLE g_section = nullptr;
@@ -172,8 +169,7 @@ GaugeHook gauge_fixed_bytes("mem.fixed_bytes", [] {
     return static_cast<int64_t>(n);
 });
 GaugeHook gauge_vm_blocks("mem.vm_blocks", [] {   // blocks of the Horizon-style vm map kept for QueryMemory
-    std::lock_guard<std::mutex> lk(g_vm_mu);
-    return static_cast<int64_t>(g_vm.size());
+    return static_cast<int64_t>(vm_block_count());
 });
 
 // [memory] fast_query = false: ask the host (VirtualQuery) instead of the page table above; for before/after measurements.
@@ -433,10 +429,7 @@ void shutdown() {
         }
         g_fixed.clear();
     }
-    {
-        std::lock_guard vl(g_vm_mu);
-        g_vm.clear();
-    }
+    vm_clear();
     {
         std::lock_guard kl(g_kernel_mu);
         g_kernel_next = kKernelBase;
@@ -992,42 +985,6 @@ bool heap_offset_of(uint64_t addr, uint64_t* offset) {
         return true;
     }
     return false;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// vm map (svcQueryMemory)
-
-void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
-    if (size == 0 || addr + size < addr) return;
-    const uint64_t end = addr + size;
-    std::lock_guard lk(g_vm_mu);
-    // Cut every block that overlaps [addr, end); the parts outside the new range stay.
-    auto it = g_vm.lower_bound(addr);
-    if (it != g_vm.begin()) {
-        auto p = std::prev(it);
-        if (p->second.addr + p->second.size > addr) it = p;
-    }
-    while (it != g_vm.end() && it->second.addr < end) {
-        VmInfo b = it->second;
-        it = g_vm.erase(it);
-        if (b.addr < addr) g_vm.emplace(b.addr, VmInfo{b.addr, addr - b.addr, b.state, b.perm});
-        if (b.addr + b.size > end) g_vm.emplace(end, VmInfo{end, b.addr + b.size - end, b.state, b.perm});
-    }
-    if (state != kMemFree) g_vm.emplace(addr, VmInfo{addr, size, state, perm});
-}
-
-VmInfo vm_query(uint64_t addr) {
-    std::lock_guard lk(g_vm_mu);
-    auto it = g_vm.upper_bound(addr);  // first block that starts after addr
-    if (it != g_vm.begin()) {
-        auto p = std::prev(it);
-        if (addr < p->second.addr + p->second.size) return p->second;
-        const uint64_t gap_start = p->second.addr + p->second.size;
-        const uint64_t gap_end = it == g_vm.end() ? kVmEnd : it->first;
-        return VmInfo{gap_start, gap_end - gap_start, kMemFree, 0};
-    }
-    const uint64_t gap_end = it == g_vm.end() ? kVmEnd : it->first;
-    return VmInfo{0, gap_end, kMemFree, 0};
 }
 
 }  // namespace nxrt::mem

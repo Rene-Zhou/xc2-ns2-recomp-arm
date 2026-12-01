@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <nxrecomp/ctx.h>
 #include <cstdio>
+#include "nxrt/memory.h"
 
 extern "C" const NxModule nxmod_sample;
 extern "C" const uint32_t nxmod_sample_abi;
@@ -10,9 +11,22 @@ int main() {
         std::fputs("Expected one lifted function with the runtime ABI\n", stderr);
         return 1;
     }
-    alignas(16) uint64_t pair[] = {17, 7};
+    namespace mem = nxrt::mem;
+    constexpr uint64_t size = mem::kAllocGranularity;
+    if (!mem::heap_create(2 * size) || !mem::heap_commit(size, size)) {
+        std::perror("create guest heap");
+        return 1;
+    }
+    const uint64_t alias = mem::heap_alias(size, size);
+    if (!alias) {
+        std::perror("map guest heap alias");
+        return 1;
+    }
+    auto* pair = reinterpret_cast<uint64_t*>(mem::kHeapBase + size);
+    pair[0] = 17;
+    pair[1] = 7;
     Ctx ctx{};
-    ctx.x[0] = reinterpret_cast<uintptr_t>(pair);
+    ctx.x[0] = alias;
     const float left[] = {1.75f, -2.25f, 4.0f, 0.5f};
     const float right[] = {2.0f, 4.0f, 0.5f, -2.0f};
     memcpy(ctx.v[0].f, left, sizeof(left));
@@ -24,5 +38,7 @@ int main() {
                      (unsigned long long)pair[0], (unsigned long long)pair[1], (unsigned long long)ctx.x[0]);
         return 1;
     }
+    if (!mem::heap_alias_unmap(alias) || !mem::protect(mem::kHeapBase + size, size, mem::Prot::R)) return 1;
+    mem::shutdown();
     return 0;
 }

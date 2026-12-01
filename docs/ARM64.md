@@ -33,7 +33,7 @@
 | M1b | 从自编 AArch64 ELF 到宿主可执行文件的构建入口 | 构建时举升，运行时经生成的模块描述符调用函数，核对整数、浮点、向量及独占访存的计算结果 |
 | M1c | 两个目标的原生执行记录 | 同一份输入在 Linux arm64 和 Apple Silicon runner 上均通过 M1b 后，再验收第二阶段的内存映射 |
 
-当前验证结果：M1a 已交叉编译并链接出 Linux AArch64 ELF 和 macOS arm64 Mach-O。M1b 的 11 条 guest 指令全部完成举升，在 Linux x86-64 对照机执行通过。M1c 待两个原生 CI 作业运行。
+当前验证结果：M1a 已交叉编译并链接出 Linux AArch64 ELF 和 macOS arm64 Mach-O。M1b 的 11 条 guest 指令全部完成举升，在 Linux x86-64 对照机执行通过。M1c 已通过 Linux Arm64 和 Apple Silicon 的原生执行。[CI 记录](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46619650153)
 
 ## 当前可运行的检查
 
@@ -52,7 +52,7 @@ cmake --build "$out/build" --parallel 2
 ctest --test-dir "$out/build" --output-on-failure
 ```
 
-测试通过模块描述符调用举升后的函数。它把四个浮点乘积截断并求和，用 128 位独占读写更新一对整数，再返回两数之和。输入向量确定时，宿主必须同时读到 `(12, 11)` 和返回值 `23`。[AArch64 输入](../xc2/tests/lift/guest.S) · [结果校验](../xc2/tests/lift/host.cpp)
+测试通过模块描述符调用举升后的函数。宿主在固定的主堆地址写入输入，通过同一后备文件的另一映射执行 guest 写入，再从主堆读取结果。它把四个浮点乘积截断并求和，用 128 位独占读写更新一对整数，再返回两数之和。输入向量确定时，宿主必须同时读到 `(12, 11)` 和返回值 `23`。[AArch64 输入](../xc2/tests/lift/guest.S) · [结果校验](../xc2/tests/lift/host.cpp)
 
 ### 单独检查宿主 ABI
 
