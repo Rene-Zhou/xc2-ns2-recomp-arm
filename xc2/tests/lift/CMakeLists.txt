@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.25)
+project(xc2_lift_check LANGUAGES CXX)
+include("${CMAKE_CURRENT_LIST_DIR}/../../recomp/cmake/Xc2Lifter.cmake")
+
+# Produce an ELF guest on both hosts, including hosts whose native format is Mach-O.
+set(guest "${CMAKE_CURRENT_BINARY_DIR}/guest.elf")
+add_custom_command(OUTPUT "${guest}"
+    COMMAND "${NX_PYTHON}" -m ziglang cc -target aarch64-freestanding-none -nostdlib
+            -Wl,--image-base=0x7100000000 -Wl,-e,update_pair
+            "${CMAKE_CURRENT_SOURCE_DIR}/guest.S" -o "${guest}"
+    DEPENDS guest.S VERBATIM)
+nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SHARDS 1 JOBS 1)
+
+add_executable(run_lifted_guest host.cpp ../../src/rt_stub.cpp)
+target_link_libraries(run_lifted_guest PRIVATE lifted_guest)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(run_lifted_guest PRIVATE atomic)
+endif()
+enable_testing()
+add_test(NAME lifted_guest COMMAND run_lifted_guest)
+set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)

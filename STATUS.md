@@ -1,6 +1,6 @@
 # STATUS — dated milestones
 
-The fork targets `linux-arm64` and `macos-arm64`. Both have a native CI job for the host ABI check. Retail 3.0.1 boot on Arm is still a planned milestone. See the [Arm64 port plan](docs/ARM64.md).
+The fork targets `linux-arm64` and `macos-arm64`. A synthetic AArch64 function has been lifted, executed on the Linux x86-64 reference host, and cross-linked for both Arm targets. Native CI jobs cover the lift and host ABI checks. Retail 3.0.1 boot on Arm is still a planned milestone. See the [Arm64 port plan](docs/ARM64.md).
 
 The dated milestones below describe the upstream Windows x86-64 build. Detailed public records live in
 [CHANGELOG.md](CHANGELOG.md), [docs/RELEASE-0.2.1.md](docs/RELEASE-0.2.1.md), [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md),

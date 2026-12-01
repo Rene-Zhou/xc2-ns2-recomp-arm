@@ -6,7 +6,7 @@ on:
 
 jobs:
   arm64-abi:
-    name: Host ABI on ${{ matrix.target }}
+    name: Lift and host ABI on ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +29,17 @@ jobs:
             "$GITHUB_WORKSPACE/xc2/tests/host_abi.cpp" "$GITHUB_WORKSPACE/xc2/src/rt_stub.cpp" \
             "${libs[@]}" -o "$RUNNER_TEMP/xc2-host-abi"
           "$RUNNER_TEMP/xc2-host-abi"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and run a lifted AArch64 program
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/xc2-lift"
+          cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++
+          python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
+          cmake --build "$build" --parallel 2
+          ctest --test-dir "$build" --output-on-failure
 
   tree-hygiene:
     runs-on: ubuntu-latest

@@ -33,7 +33,28 @@
 | M1b | 从自编 AArch64 ELF 到宿主可执行文件的构建入口 | 构建时举升，运行时经生成的模块描述符调用函数，核对整数、浮点、向量及独占访存的计算结果 |
 | M1c | 两个目标的原生执行记录 | 同一份输入在 Linux arm64 和 Apple Silicon runner 上均通过 M1b 后，再验收第二阶段的内存映射 |
 
+当前验证结果：M1a 已交叉编译并链接出 Linux AArch64 ELF 和 macOS arm64 Mach-O。M1b 的 11 条 guest 指令全部完成举升，在 Linux x86-64 对照机执行通过。M1c 待两个原生 CI 作业运行。
+
 ## 当前可运行的检查
+
+### 举升并运行一个 AArch64 程序
+
+从仓库目录在 Bash 中执行以下命令。需要 CMake 3.25 或更新版本、C++20 编译器、Python 3.12、`patch` 和构建工具（Make 或 Ninja）。首次配置会按锁文件下载举升器并校验 SHA-256，源码和生成物均在临时目录内。Zig 只负责生成测试输入，在 macOS 上也生成相同格式的 AArch64 ELF。
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+python3 -m venv "$out/venv"
+source "$out/venv/bin/activate"
+cmake -S "$repo/xc2/tests/lift" -B "$out/build"
+python -m pip install -r "$out/build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
+cmake --build "$out/build" --parallel 2
+ctest --test-dir "$out/build" --output-on-failure
+```
+
+测试通过模块描述符调用举升后的函数。它把四个浮点乘积截断并求和，用 128 位独占读写更新一对整数，再返回两数之和。输入向量确定时，宿主必须同时读到 `(12, 11)` 和返回值 `23`。[AArch64 输入](../xc2/tests/lift/guest.S) · [结果校验](../xc2/tests/lift/host.cpp)
+
+### 单独检查宿主 ABI
 
 CI 在 `linux-arm64` 和 `macos-arm64` 原生 runner 上编译并执行一个小程序，检查 vendored ABI 中的向量布局及 128 位独占读写。输入是进程内的一个对齐变量；完整举升器、游戏转储、图形驱动和 Windows 运行时都不参与。可从 checkout 中用 Bash 复现：
 

@@ -1,7 +1,7 @@
 # Quickstart
 
 These steps launch retail 3.0.1 on Windows x86-64. If a step fails, see [Common failures](#common-failures).
-For `linux-arm64` and `macos-arm64`, the first runnable target is the [host ABI check](ARM64.md).
+On `linux-arm64` and `macos-arm64`, start by building and running the [sample AArch64 lift](ARM64.md).
 
 ## If you downloaded the release package
 
