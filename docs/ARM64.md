@@ -10,7 +10,7 @@
 | 2 · 无窗口运行时 | 两端均从只读文件卷加载 ELF，在带独立 TLS 的 guest 线程中执行，完成别名读写、权限切换、释放和正常退出。17 项同步测试和 13 项文件卷测试通过 | 已通过合成模块验收 |
 | 3 · 零售版启动 | 已提供从本地 ExeFS 生成七个模块库的构建入口；自编输入的七库构建已通过 | 真实 3.0.1 的跨模块调用、RomFS 和首帧 |
 | 4 · 画面、声音与输入 | SDL3 后端已接入立体声和六声道输出；CI 使用虚拟设备验收排队和播放时钟 | 游戏画面、真实设备的声音和输入、过场及存档 |
-| 5 · 本地安装与打包 | 上游 Windows 安装与着色器缓存流程可供移植 | 两个平台的可用安装包、从干净目录安装及第二次启动复用缓存 |
+| 5 · 本地安装与打包 | 已提供原生工具包：本地七模块构建、归档着色器翻译、运行时预填充入口及缓存复用。CI 从空目录解包，用自编归档检查两次扫描 | 可启动的零售版安装包、首帧时生成的着色器和第二次游戏启动 |
 
 两套原生 runner 的运行记录见 [GitHub Actions](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46626076267)。云端没有零售版 ExeFS 或 RomFS。
 
@@ -83,6 +83,20 @@ cmake --build "$out" --target xc2_modules --parallel 2
 ```
 
 构建按固定游戏配置的索引和基址举升七个 NSO。已有 hook 位点表的模块使用仓库里的位点表。每个模块生成一个宿主静态库，全部保存在本地构建目录。此目标只构建模块库，零售版启动仍待验收。七份自编 NSO 已在 Linux x86-64 上通过此入口构建出七个静态库。
+
+### 安装 Arm64 开发工具包
+
+在分支的 [CI 运行列表](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64) 中选择对应平台的 `xc2-arm64-tools` 产物。下载并解开 Actions 的 ZIP，里面是工具包和 SHA-256 校验文件。Linux 对应 `linux-arm64`，Apple Silicon 对应 .NET 的 `osx-arm64`。在下载目录执行：
+
+```bash
+shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256
+kit=$(mktemp -d)
+tar -xzf xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$kit"
+```
+
+工具包内的翻译器自带 .NET 运行时。上节的七模块构建命令也适用于解包目录，将源码路径改为 `"$kit/xc2/recomp"`。本地构建工具包的步骤见[安装工具说明](../tools/setup/README.md)。
+
+`python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。当前工具包没有可启动零售版的 Arm64 运行时；执行到这里会报告缺少的程序，保留已生成的归档缓存。已有的合成归档测试覆盖第二次扫描，游戏二次启动仍待验收。
 
 ### 单独检查宿主 ABI
 

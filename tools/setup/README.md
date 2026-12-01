@@ -1,6 +1,6 @@
 # tools/setup — the first-run engine
 
-One script that takes a checkout and an empty folder to a playable install. The launcher
+The Windows setup script takes a checkout and an empty folder to a playable install. The launcher
 (`third_party/fefw-recomp/runtime/apps/launcher`) is only the view: it runs this and reads
 `<install>/setup/status.json` back to draw its checklist.
 
@@ -9,7 +9,23 @@ python tools\setup\xc2_setup.py --repo . --install D:\XC2 --nup D:\dumps\xc2.nup
 python tools\setup\xc2_setup.py --repo . --install D:\XC2 --exefs D:\dump\xc2ns301 --romfs D:\dump\romfs
 ```
 
-## The seven steps
+## Arm64 tools package
+
+On native Linux Arm64 or Apple Silicon, use CMake 3.25+, Python 3 and .NET SDK 10.0.403. From the checkout, build an archive and its checksum with:
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+build=$(mktemp -d)
+cmake -S "$repo/tools/shader" -B "$build"
+cmake --build "$build"
+(cd "$build" && cpack -G TGZ)
+```
+
+Extract the archive into an empty directory. The shader translator includes the .NET runtime. The package also contains the CMake project for lifting seven modules from the player's own 3.0.1 ExeFS. See the [Arm64 guide](../../docs/ARM64.md) for the commands.
+
+The native cache entry point is `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"`. The installation directory supplies `exefs/`, `romfs/bf2.ard` and the locally linked `xc2_boot`. The tools package currently provides the archive phase. Completing prefill requires a runtime capable of presenting the retail title. Setup records that result separately in `setup/status.json` and retains the archive shaders if prefill cannot finish.
+
+## The seven Windows steps
 
 Each one is skipped when its artifact is already there, so a second run is nearly free.
 

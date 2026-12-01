@@ -60,15 +60,20 @@ endforeach()
 string(JSON sdk GET "${lock}" toolchain dotnet version)
 file(WRITE "${stage}/global.json" "{\"sdk\":{\"version\":\"${sdk}\",\"rollForward\":\"disable\"}}\n")
 set(publish "${CMAKE_CURRENT_BINARY_DIR}/publish")
-add_custom_command(OUTPUT "${publish}/spirv_harness"
+set(manifest "${CMAKE_CURRENT_BINARY_DIR}/published-files.txt")
+add_custom_command(OUTPUT "${publish}/spirv_harness" "${manifest}"
     COMMAND "${dotnet}" publish "${stage}/harness/SpirvHarness.csproj"
         -c Release -r "${XC2_SHADER_RID}" --self-contained true --output "${publish}"
-        "-p:RyuSrc=${ryubing_SOURCE_DIR}/src/" "-p:PatchPython=${Python3_EXECUTABLE}" -p:DebugType=None -p:DebugSymbols=false
+        "-p:ArmPackageManifest=${manifest}" "-p:RyuSrc=${ryubing_SOURCE_DIR}/src/" "-p:PatchPython=${Python3_EXECUTABLE}" -p:DebugType=None -p:DebugSymbols=false
     WORKING_DIRECTORY "${stage}"
     DEPENDS ${deps} "${lock_file}" VERBATIM)
-add_custom_target(shader_tools ALL DEPENDS "${publish}/spirv_harness")
+add_custom_target(shader_tools ALL DEPENDS "${publish}/spirv_harness" "${manifest}")
 
-install(DIRECTORY "${publish}/" DESTINATION tools/spirv_harness USE_SOURCE_PERMISSIONS)
+configure_file(install_harness.cmake.in install_harness.cmake @ONLY)
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/install_harness.cmake")
+file(REAL_PATH "${dotnet}" dotnet_path)
+get_filename_component(dotnet_root "${dotnet_path}" DIRECTORY)
+install(FILES "${dotnet_root}/LICENSE.txt" "${dotnet_root}/ThirdPartyNotices.txt" DESTINATION licenses/dotnet)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cache/ard_index.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cache/build_cache.py" "${CMAKE_CURRENT_SOURCE_DIR}/cache/extract_embedded.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cache/pack.py" DESTINATION tools/shader/cache)
@@ -88,5 +93,6 @@ install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 set(CPACK_PACKAGE_NAME "xc2-arm64-tools")
 set(CPACK_PACKAGE_VERSION "0.1.0")
 set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${XC2_SHADER_RID}")
+set(CPACK_PACKAGE_CHECKSUM SHA256)
 set(CPACK_GENERATOR TGZ)
 include(CPack)

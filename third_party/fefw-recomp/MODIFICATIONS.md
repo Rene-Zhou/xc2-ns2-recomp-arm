@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- The Arm64 tools packager uses the shader harness publish manifest to install its declared .NET outputs.
+
 This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original GitHub repository now returns **404 / removed**; this vendored copy is preserved and maintained self-contained inside the Xenoblade Chronicles 2 NS2E recomp project). Upstream base and provenance: [UPSTREAM.md](UPSTREAM.md).
 
 | | |

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+file(STRINGS "@manifest@" published_files ENCODING UTF-8)
+list(FIND published_files "spirv_harness" apphost_index)
+if(apphost_index EQUAL -1)
+    message(FATAL_ERROR "The .NET publish manifest is missing the native shader translator")
+endif()
+foreach(entry IN LISTS published_files)
+    cmake_path(NORMAL_PATH entry)
+    if(IS_ABSOLUTE "${entry}" OR entry MATCHES "^\\.\\.(/|$)")
+        message(FATAL_ERROR "Invalid relative publish path: ${entry}")
+    endif()
+    cmake_path(GET entry PARENT_PATH subdir)
+    file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/tools/spirv_harness/${subdir}"
+        TYPE FILE FILES "@publish@/${entry}" USE_SOURCE_PERMISSIONS)
+endforeach()

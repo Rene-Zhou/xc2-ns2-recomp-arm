@@ -27,4 +27,8 @@
     <ProjectReference Include="translator/Ryujinx.Graphics.Shader.csproj" />
   </ItemGroup>
 
+  <Target Name="WriteArmPackageManifest" AfterTargets="Publish" Condition="'$(ArmPackageManifest)' != ''">
+    <WriteLinesToFile File="$(ArmPackageManifest)" Lines="@(ResolvedFileToPublish->'%(RelativePath)')" Overwrite="true" />
+  </Target>
+
 </Project>
