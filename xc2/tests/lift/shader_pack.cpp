@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nvn_shaders.h"
+#include "nvn_impl.h"
+#include "nxrt/nvn.h"
+#include <array>
+#include <cstring>
 #include "nxrt/config.h"
 #include <chrono>
 #include <cstdlib>
@@ -24,6 +28,48 @@ bool build(const fs::path& dir, const fs::path& order, const std::string& hash) 
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return true;
+}
+
+// Use the same bootstrap thunk as a lifted SDK client. This block exists only in guest memory.
+bool capture_program(const fs::path& root) {
+    using namespace nxrt::nvn;
+    const auto out = root / "missing";
+    nxrt::config_set("nvn", "dump_missing", out.c_str());
+    nxrt::config_set("nvn", "shader_cache", (root / "spirv").c_str());
+    install();
+    register_api_program();
+    abi::Caller<uint64_t(const char*)> lookup(nxrt::hle_address("nvnBootstrapLoader"));
+    abi::Caller<NVNboolean(NVNprogram*, NVNdevice*)> init(lookup("nvnProgramInitialize"));
+    abi::Caller<NVNboolean(NVNprogram*, int, const NVNshaderData*)> set(lookup("nvnProgramSetShaders"));
+    abi::Caller<void(NVNprogram*)> finish(lookup("nvnProgramFinalize"));
+    NVNprogram program{};
+    if (!init || !set || !finish || !init(&program, nullptr)) return false;
+    // SM86 EXIT, 16 bytes. NVN2 control layout, compute stage, one invocation.
+    const std::array<uint32_t, 4> code{0x794d, 0, 7u << 23, 0};
+    std::array<uint32_t, 0xd8 / 4> control{};
+    control[0] = kShaderControlMagic;
+    control[1] = 201;
+    control[0x30 / 4] = sizeof control;
+    control[0x38 / 4] = control[0x44 / 4] = sizeof code;
+    control[0x54 / 4] = 5u << 16;
+    control[0x58 / 4] = control[0x5c / 4] = control[0x60 / 4] = 1;
+    NVNshaderData data{};
+    data.data = reinterpret_cast<uint64_t>(code.data());
+    data.control = control.data();
+    set(&program, 1, &data);
+    set(&program, 1, &data);
+    finish(&program);
+    const auto hash = shader_hash(reinterpret_cast<const uint8_t*>(code.data()), sizeof code);
+    std::array<uint32_t, 4> got_code{};
+    decltype(control) got_control{};
+    std::ifstream manifest(out / "manifest.tsv");
+    std::string header, row, extra;
+    return std::ifstream(out / ("code_" + hash + ".bin"), std::ios::binary)
+               .read(reinterpret_cast<char*>(got_code.data()), sizeof got_code) && got_code == code &&
+           std::ifstream(out / ("ctrl_" + hash + ".bin"), std::ios::binary)
+               .read(reinterpret_cast<char*>(got_control.data()), sizeof got_control) && got_control == control &&
+           std::getline(manifest, header) && std::getline(manifest, row) && row.find(hash) != std::string::npos &&
+           !std::getline(manifest, extra);
 }
 
 bool run(const fs::path& root) {
@@ -59,7 +105,7 @@ bool run(const fs::path& root) {
 int main() {
     auto pattern = (fs::temp_directory_path() / "xc2-shader-pack-XXXXXX").string();
     if (!mkdtemp(pattern.data())) return 1;
-    const bool ok = run(pattern);
+    const bool ok = run(pattern) && capture_program(pattern);
     fs::remove_all(pattern);
     return ok ? 0 : 1;
 }

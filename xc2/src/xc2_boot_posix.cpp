@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_modules.h"
 #include "nvn_shaders.h"
+#include "nvn_impl.h"
+#include "nxrt/nvn.h"
 #include "xc2ns2_game.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -85,8 +87,18 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     if (std::getenv("XC2_301_AUDIO")) xc2_audio301_install();
 #endif
     if (std::getenv("XC2_301_OPUS")) xc2_opus301_install();
-    if (!nxrt::module_link_all()) return 1;
+    nxrt::nvn::install();
+    nxrt::nvn::register_api_builders();
+    nxrt::nvn::register_api_cmdbuf();
+    nxrt::nvn::register_api_blend_color();
+    nxrt::nvn::register_api_depth_poly_ms();
+    nxrt::nvn::register_api_vertex();
+    nxrt::nvn::register_api_program();
     nxrt::nvn::be::shader_cache();
+    nxrt::module_override_symbol("nvnBootstrapLoader");
+    if (const auto addr = nxrt::nxmodule_find_export("nvnBootstrapLoader"))
+        nxrt::fn_register(addr, nxrt::hle_lookup("nvnBootstrapLoader"));
+    if (!nxrt::module_link_all()) return 1;
     const auto* rtld = nxrt::module_by_name("rtld");
     if (!rtld || !nxrt::fn_lookup(rtld->base())) {
         NXLOG_E("boot", "Missing lifted rtld entry");

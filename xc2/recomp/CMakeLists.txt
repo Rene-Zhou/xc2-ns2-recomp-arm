@@ -62,7 +62,7 @@ add_executable(xc2_boot ../src/xc2_stub.cpp ../src/xc2_boot_posix.cpp ../src/x2_
 target_compile_definitions(xc2_boot PRIVATE XC2_MODULES_7 XC2_BUILD_STAMP="static")
 target_include_directories(xc2_boot PRIVATE "${game}")
 target_link_libraries(xc2_boot PRIVATE xc2_mod_rtld xc2_mod_main xc2_mod_subsdk0
-    xc2_mod_subsdk1 xc2_mod_subsdk2 xc2_mod_subsdk3 xc2_mod_sdk nxrt_loader nxrt_shader_cache)
+    xc2_mod_subsdk1 xc2_mod_subsdk2 xc2_mod_subsdk3 xc2_mod_sdk nxrt_loader nxrt_nvn)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(xc2_boot PRIVATE atomic)
 endif()

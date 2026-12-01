@@ -64,3 +64,15 @@ set(nxrt_graphics_sources
     "${nxrt_root}/src/gfx/nvn/nvn_mask_clear.cpp"
     "${nxrt_root}/src/gfx/vk_device.cpp"
     "${nxrt_root}/src/gfx/vma_impl.cpp")
+set(nxrt_nvn_sources
+    "${nxrt_root}/src/gfx/nvn/api_cmdbuf.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_cmd_handles.cpp"
+    "${nxrt_root}/src/gfx/nvn/api_program.cpp"
+    "${nxrt_root}/src/gfx/nvn/api_blend_color.cpp"
+    "${nxrt_root}/src/gfx/nvn/api_builders.cpp"
+    "${nxrt_root}/src/gfx/nvn/api_depth_poly_ms.cpp"
+    "${nxrt_root}/src/gfx/nvn/api_vertex.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_abi.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_loader.cpp"
+    "${nxrt_root}/src/gfx/nvn/nvn_objects.cpp"
+)

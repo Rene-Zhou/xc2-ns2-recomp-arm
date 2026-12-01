@@ -32,9 +32,10 @@
 #include "nxrt/log.h"
 
 namespace nxrt::nvn {
-void gprof_note_recording(int64_t elapsed_ns, uint32_t cmds);
+
 using namespace be;
 namespace {
+RecordProfile g_record_profile = nullptr;
 
 constexpr uint64_t kCtlJumpReserve = 16;               // control bytes AddControlMemory keeps for its jump entry
 constexpr uint64_t kMinCommandSize = 512, kMinControlSize = 256;
@@ -489,9 +490,9 @@ NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
         cb->handles.push_back(h);
         if (cb->handles.size() > 4096) cb->handles.erase(cb->handles.begin(), cb->handles.begin() + 2048);   // old ones are dropped by region anyway
     }
-    if (rec_start_ns) {
+    if (g_record_profile && rec_start_ns) {
         const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-        if (now_ns > rec_start_ns) gprof_note_recording(now_ns - rec_start_ns, list->record_count);
+        if (now_ns > rec_start_ns) g_record_profile(now_ns - rec_start_ns, list->record_count);
     }
     return h;
 }
@@ -529,7 +530,8 @@ ptrdiff_t nvnCommandBufferGetCopyImageStride(const NVNcommandBuffer* c) { const 
 
 }  // namespace
 
-void register_api_cmdbuf() {
+void register_api_cmdbuf(RecordProfile profile) {
+    g_record_profile = profile;
     NVN_REG(nvnCommandBufferInitialize);
     NVN_REG(nvnCommandBufferFinalize);
     NVN_REG(nvnCommandBufferSetDebugLabel);

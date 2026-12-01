@@ -17,7 +17,8 @@ void register_api_depth_poly_ms();  // DepthStencilState, PolygonState, Multisam
 
 // Command buffer: lifecycle and memory bookkeeping (api_cmdbuf.cpp), recorders of the state and bind commands (api_cmd_state.cpp)
 // and of draws, clears, copies, compute, counters, sync (api_cmd_work.cpp). All of them only record; no GPU involved.
-void register_api_cmdbuf();
+using RecordProfile = void (*)(int64_t elapsed_ns, uint32_t cmds);
+void register_api_cmdbuf(RecordProfile profile = nullptr);
 void register_api_cmd_state();
 void register_api_cmd_work();
 
@@ -25,7 +26,9 @@ void register_api_cmd_work();
 void register_api_device();         // Device, Queue, Sync, Event, Window (api_device.cpp)
 void register_api_memory();         // MemoryPool, Buffer, TexturePool, SamplerPool (api_memory.cpp)
 void register_api_texture();        // Texture and the builder functions that need the layout (api_texture.cpp)
-void register_api_program();        // Program (api_program.cpp)
+namespace be { struct ShaderInfo; }
+using PrewarmProgram = void (*)(const be::ShaderInfo* const stages[6]);
+void register_api_program(PrewarmProgram prewarm = nullptr);        // Program (api_program.cpp)
 void register_api_dlss();           // NVN2 DLSS network, builder, parameters and nvnCommandBufferEvaluateDlss (api_dlss.cpp)
 
 // Registers every implementation above; called by install_backend(). Idempotent.
