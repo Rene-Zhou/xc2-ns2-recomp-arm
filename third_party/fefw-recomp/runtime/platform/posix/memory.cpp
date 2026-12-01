@@ -4,6 +4,9 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -50,6 +53,28 @@ void* map_exact(uint64_t addr, uint64_t size, int prot, int flags, int fd, uint6
     // An ordinary address hint cannot overwrite an unrelated mapping, including a
     // mapping another thread installs concurrently. Only accept an exact placement.
     auto* wanted = reinterpret_cast<void*>(addr);
+#ifdef __APPLE__
+    if (addr) {
+        // Darwin can ignore a free address hint. Claim the range without the
+        // overwrite flag before asking mmap to install a file view there.
+        vm_address_t claimed = addr;
+        kern_return_t rc = vm_allocate(mach_task_self(), &claimed, size, VM_FLAGS_FIXED);
+        if (rc != KERN_SUCCESS) {
+            std::fprintf(stderr, "nxrt: vm_allocate(0x%llx, 0x%llx): %s\n",
+                         (unsigned long long)addr, (unsigned long long)size, mach_error_string(rc));
+            errno = rc == KERN_NO_SPACE ? EADDRINUSE : ENOMEM;
+            return MAP_FAILED;
+        }
+        if (fd == -1 && prot == PROT_NONE) {
+            if (mprotect(wanted, size, PROT_NONE) == 0) return wanted;
+            vm_deallocate(mach_task_self(), claimed, size);
+            return MAP_FAILED;
+        }
+        void* view = mmap(wanted, size, prot, flags | MAP_FIXED, fd, static_cast<off_t>(offset));
+        if (view == MAP_FAILED) vm_deallocate(mach_task_self(), claimed, size);
+        return view;
+    }
+#endif
     void* got = mmap(wanted, size, prot, flags, fd, static_cast<off_t>(offset));
     if (got == MAP_FAILED || !addr || got == wanted) return got;
     munmap(got, size);
