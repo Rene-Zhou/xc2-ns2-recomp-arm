@@ -19,6 +19,8 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 ## Changed files (date = last change)
 
+- 2026-12-01: Guest synchronisation uses standard C++ mutexes, condition variables and the monotonic clock. Moved the film activity flag to a shared source and enabled the upstream synchronisation suite on POSIX.
+
 - 2026-12-01: Shared the generated indirect call, import, hook and exclusive-store diagnostics with the POSIX loader.
 
 - 2026-12-01: The Darwin guest allocator walks the Mach VM map for a free alias window and reports failures by region.

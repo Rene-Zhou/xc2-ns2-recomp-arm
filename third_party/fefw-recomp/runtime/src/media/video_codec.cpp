@@ -56,6 +56,7 @@
 #include "nxrt/log.h"
 #include "nxrt/module.h"
 #include "nxrt/video_codec.h"
+#include "film_state.h"
 #include "nv12_convert.h"
 #include "video_nvdec.h"
 #include "video_ffmpeg.h"
@@ -226,7 +227,7 @@ bool film_trace_on() {
 std::atomic<int> g_signals_owed{0};   // signals the decoder workers owe; svc.cpp drains them on any guest call
 // True between CreateDecoder and Finalize: lets the NVN side log the textures that appear while a film is running, with their
 // storage addresses, so the frame buffer the client reads into can be matched against them (2026-11-21).
-std::atomic<bool> g_film_active{false};
+
 
 // The guest buffers the client has read a picture into. The movie library puts them into a texture with a GPU copy, not a CPU
 // upload (no 4K texture is ever uploaded during a film), so the copy is where the frame either reaches the screen or does not.
@@ -634,7 +635,7 @@ void after_change(::Ctx* c, Decoder& d, bool fences) {
 
 // See the note above g_film_ranges: true when [addr, addr+size) overlaps a buffer a film frame was read into. Outside the
 // anonymous namespace so the NVN copy path can ask (api_cmd_work.cpp).
-bool media_film_active() { return g_film_active.load(std::memory_order_relaxed); }
+
 int64_t media_film_video_pts() { return g_film_video_pts.load(std::memory_order_relaxed); }
 
 bool media_decoder_has_backlog() {
@@ -1104,7 +1105,7 @@ void calc_work(::Ctx* c) {   // Calculate*DecoderWorkBuffer(size*, align*, ...)
 }
 void create_decoder(::Ctx* c, int codec, uint32_t w, uint32_t h) {
     const uint64_t g = A(0);
-    g_film_active.store(true, std::memory_order_relaxed);
+    set_film_active(true);
     player_trace_new_film();   // each film gets its own budget of stall dumps (movie_trace.cpp)
     nxrt::nvn::be::film_texture_begin_film();   // and its own set of 4K textures to watch (nvn_texture_registry.cpp)
     auto d = std::make_shared<Decoder>();
@@ -1185,7 +1186,7 @@ void finalize_decoder(::Ctx* c) {
         }
         if (no_live_decoders) {
             g_film_video_pts.store(0, std::memory_order_relaxed);
-            g_film_active.store(false, std::memory_order_relaxed);
+            set_film_active(false);
         }
         NXLOG_I("vcodec", "decoder %u finalized after %llu pictures", d->id, (unsigned long long)d->pictures);
         s_destroyed++;

@@ -5,7 +5,11 @@
 
 #include "nxrt/sync.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <future>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -26,7 +30,7 @@ using Threads = std::vector<std::thread>;
 using Clock = std::chrono::steady_clock;
 
 constexpr int64_t kMs = 1000000;
-constexpr DWORD kWatchdogMs = 20000;
+constexpr unsigned kWatchdogMs = 20000;
 
 // Guest addresses are never dereferenced; each test takes its own slots.
 uint64_t A(uint64_t slot) { return 0x71000000A0ull + slot * 0x100; }
@@ -40,6 +44,7 @@ void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms
 // Joins every thread, but no longer than 20 s overall. On timeout the whole test process is ended with exit code 3, so a
 // deadlock fails the run instead of hanging CTest.
 void join_watched(const char* test, Threads& ts) {
+#ifdef _WIN32
     std::vector<HANDLE> handles;
     for (auto& t : ts) handles.push_back(static_cast<HANDLE>(t.native_handle()));
     if (!handles.empty() &&
@@ -48,7 +53,21 @@ void join_watched(const char* test, Threads& ts) {
         std::fflush(stdout);
         std::_Exit(3);
     }
+#else
+    std::promise<void> done;
+    auto finished = done.get_future();
+    std::thread watchdog([&] {
+        if (finished.wait_for(std::chrono::milliseconds(kWatchdogMs)) == std::future_status::timeout) {
+            std::fprintf(stderr, "WATCHDOG: %s timed out\n", test);
+            std::_Exit(3);
+        }
+    });
+#endif
     for (auto& t : ts) t.join();
+#ifndef _WIN32
+    done.set_value();
+    watchdog.join();
+#endif
 }
 
 // Waits (on the test thread, bounded to 5 s) until pred() holds. Returns the final pred() value.

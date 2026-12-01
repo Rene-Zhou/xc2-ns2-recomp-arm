@@ -10,6 +10,8 @@ add_library(nxrt_loader STATIC
     "${nxrt_src}/core/dispatch.cpp"
     "${nxrt_src}/core/guest_calls.cpp"
     "${nxrt_src}/core/hooks.cpp"
+    "${nxrt_src}/os/sync.cpp"
+    "${nxrt_src}/media/film_state.cpp"
     "${nxrt_src}/core/nxmodule.cpp"
     "${nxrt_src}/core/cheats.cpp"
     "${nxrt_src}/services/input_source.cpp"
@@ -20,3 +22,6 @@ add_library(nxrt_loader STATIC
     "${nxrt_src}/diag/ftrace.cpp")
 target_include_directories(nxrt_loader PUBLIC "${NXRECOMP_ROOT}/include")
 target_link_libraries(nxrt_loader PUBLIC nxrt_memory ${CMAKE_DL_LIBS})
+
+find_package(Threads REQUIRED)
+target_link_libraries(nxrt_loader PUBLIC Threads::Threads)
