@@ -94,7 +94,7 @@ install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 set(vendor third_party/fefw-recomp)
 set(nxrt_root "${repo}/${vendor}/runtime")
 include("${nxrt_root}/platform/posix/sources.cmake")
-foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources)
+foreach(source IN LISTS nxrt_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources nxrt_graphics_sources nxrt_platform_sources)
     file(RELATIVE_PATH relative "${repo}" "${source}")
     cmake_path(GET relative PARENT_PATH directory)
     install(FILES "${source}" DESTINATION "${directory}")
@@ -102,7 +102,7 @@ endforeach()
 install(DIRECTORY "${nxrt_root}/include/" DESTINATION "${vendor}/runtime/include" FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY "${nxrt_root}/src/" DESTINATION "${vendor}/runtime/src" FILES_MATCHING
     PATTERN "*.h" PATTERN "*.inc" PATTERN "*.inl")
-install(FILES "${nxrt_root}/cmake/sdl.cmake" DESTINATION "${vendor}/runtime/cmake")
+install(FILES "${nxrt_root}/cmake/sdl.cmake" "${nxrt_root}/cmake/vulkan.cmake" DESTINATION "${vendor}/runtime/cmake")
 install(FILES "${nxrt_root}/platform/posix/CMakeLists.txt" "${nxrt_root}/platform/posix/sources.cmake"
     "${nxrt_root}/platform/posix/memory_copy.h" DESTINATION "${vendor}/runtime/platform/posix")
 install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2ns2/xc2ns2_core.cpp"

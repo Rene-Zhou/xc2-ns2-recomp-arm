@@ -70,6 +70,8 @@ ctest --test-dir "$out/build" --output-on-failure
 
 如需一起测试声音输出，在配置时增加 `-DNXRT_BUILD_AUDIO=ON`。这会编译与桌面版本相同的固定版本 SDL3。无显示服务的 Linux CI 另加 `-DSDL_UNIX_CONSOLE_BUILD=ON`。音频测试向独立的立体声和六声道流提交 PCM 数据，检查队列按设备时钟排空；CI 使用 SDL 虚拟音频设备，实际扬声器输出待验收。增加 `-DNXRT_BUILD_INPUT=ON` 可运行手柄测试，覆盖连接、按键、摇杆及断开后清除状态。
 
+增加 `-DNXRT_BUILD_GRAPHICS=ON` 会编译桌面版本使用的 Vulkan 设备层和 NVN 局部清屏。图形测试需要 Vulkan 1.3 驱动和 Khronos validation layer；它调用实际清屏管线，从图像读回像素并核对通道与边界。
+
 ### 在本地构建七模块启动程序
 
 将 `XC2_EXEFS` 设为自己解包的 3.0.1 ExeFS 绝对路径，将 `XC2_INSTALL` 设为本地安装目录的绝对路径。沿用上面的 Python 虚拟环境，从仓库目录执行：

@@ -32,11 +32,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Linux Vulkan driver and validation
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers
+      - name: Install Apple Vulkan runtime and validation
+        if: runner.os == 'macOS'
+        run: |
+          brew install molten-vk vulkan-loader vulkan-validationlayers
+          echo "VK_DRIVER_FILES=$(brew --prefix molten-vk)/share/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "VK_LAYER_PATH=$(brew --prefix vulkan-validationlayers)/share/vulkan/explicit_layer.d" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix vulkan-loader)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
       - name: Build and run a lifted AArch64 program
         shell: bash
         run: |
           build="$RUNNER_TEMP/xc2-lift"
-          cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++ -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_INPUT=ON -DSDL_UNIX_CONSOLE_BUILD=ON
+          cmake -S "$GITHUB_WORKSPACE/xc2/tests/lift" -B "$build" -DCMAKE_CXX_COMPILER=clang++ -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON -DSDL_UNIX_CONSOLE_BUILD=ON
           python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
           cmake --build "$build" --parallel 2
           ctest --test-dir "$build" --output-on-failure

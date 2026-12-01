@@ -25,9 +25,11 @@
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
+#ifdef _WIN32
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#endif
 
 #include <vk_mem_alloc.h>
 
@@ -165,11 +167,17 @@ const char* vk_result_text(VkResult r) {
 // What the driver would have said. Called from the vkCreateInstance failure path, where a 1.0 instance - the least any
 // Vulkan driver has to accept - is still possible: it names the device and the API version the driver actually reports,
 // which is the difference between "old driver" and "no driver at all".
-std::string vk_driver_report() {
+std::string vk_driver_report(bool portability) {
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_0;
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+    const char* extension = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    if (portability) {
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = &extension;
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
     VkInstance inst = VK_NULL_HANDLE;
     const VkResult r = vkCreateInstance(&ici, nullptr, &inst);
     if (r != VK_SUCCESS)
@@ -353,7 +361,9 @@ void register_vma_gauges(VmaAllocator a, VkPhysicalDeviceType type) {
         g_guard_heap = mp ? vk_guard_discount_heap(*mp, type) : -1;
         g_guard_vma = a;
     }
+#ifdef _WIN32
     nxrt::memguard_set_discount(&gpu_bytes_for_guard);
+#endif
     auto cache = std::make_shared<VmaStatsCache>();
     nxrt::gauge_register("vma.device_usage_mb", [a, heap] {
         VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
@@ -372,7 +382,9 @@ void register_vma_gauges(VmaAllocator a, VkPhysicalDeviceType type) {
 }
 
 void unregister_vma_gauges() {
+#ifdef _WIN32
     nxrt::memguard_set_discount(nullptr);
+#endif
     {
         std::lock_guard<std::mutex> lk(g_guard_mu);   // waits for a guard read in flight; later reads see a null allocator
         g_guard_vma = nullptr;
@@ -434,17 +446,19 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
     // DLSS / DLAA: Streamline must see the instance, device and swapchain calls, so the loader functions come from sl.interposer.dll
+#ifdef _WIN32
     const PFN_vkGetInstanceProcAddr sl_gipa = extras::streamline_preinit();
     if (sl_gipa) volkInitializeCustom(sl_gipa);
-    else if (volkInitialize() != VK_SUCCESS)
-        return fail("no Vulkan loader found (vulkan-1.dll): install the GPU driver - it ships the loader, and there is no "
-                    "Vulkan without one");
+    else
+#endif
+    if (volkInitialize() != VK_SUCCESS)
+        return fail("no Vulkan loader found: install the Vulkan runtime for this platform");
     uint32_t inst_version = 0;
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&inst_version);
     else inst_version = VK_API_VERSION_1_0;   // the query arrived with loader 1.1; an older one cannot be this build's runtime
     if (inst_version < VK_API_VERSION_1_3)
         return fail("Vulkan 1.3 is required and this machine's Vulkan runtime offers " + vk_version_text(inst_version) +
-                    ": update the GPU driver (it installs a newer vulkan-1.dll too)");
+                    ": update the Vulkan runtime and GPU driver");
 
     if (!headless && !platform::has_window()) return fail("no platform window: create one (platform::create_window) or run headless");
 
@@ -479,6 +493,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         const char* const* pe = platform::vulkan_instance_extensions(&cnt);
         for (uint32_t i = 0; pe && i < cnt; ++i) inst_exts.push_back(pe[i]);
     }
+    const bool portability = has_iext(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    if (portability && std::none_of(inst_exts.begin(), inst_exts.end(), [](const char* name) {
+            return !std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        })) inst_exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     const bool x_colorspace = !headless && has_iext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);   // HDR10 / scRGB entries in the surface format list
     if (x_colorspace) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 #ifdef _WIN32
@@ -516,6 +534,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+    if (portability) ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     ici.enabledLayerCount = static_cast<uint32_t>(inst_layers.size());
     ici.ppEnabledLayerNames = inst_layers.data();
     ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
@@ -528,7 +547,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         // INCOMPATIBLE_DRIVER is the answer an installed-but-older driver gives when the instance asks for 1.3, and it
         // is the one result whose cause is on the player's side: name the device, the version it reports, and the fix.
         if (r == VK_ERROR_INCOMPATIBLE_DRIVER)
-            why += ", and " + vk_driver_report() + ": this build needs Vulkan 1.3, so install the newest GPU driver for that device";
+            why += ", and " + vk_driver_report(portability) + ": this build needs Vulkan 1.3, so install the newest GPU driver for that device";
         return fail(why);
     }
     volkLoadInstance(instance_);
@@ -658,10 +677,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     queue_family_ = cands[pick].qfam;
     NXLOG_I(kTag, "using GPU %zu: %s%s", pick, gpus_[pick].name.c_str(), gpu_want.empty() ? " (default rule)" : " (override)");
     vkGetPhysicalDeviceProperties(physical_, &props_);
+#ifdef _WIN32
     note_render_gpu_info(static_cast<int>(pick), gpus_[pick].vendor_id, gpus_[pick].name.c_str());
 
     extras::streamline_check_framegen(physical_);   // before device/swapchain hooks can allocate FG resources
-
+#endif
     // features: the NVN back end wants everything the GPU offers (translated Maxwell shaders use Float64, subgroup operations,
     // DrawParameters, image gather, non-uniform indexing, geometry stages ...), so the device is created with every core 1.0
     // to 1.3 feature that is available (except robustBufferAccess) plus the extension features below.
@@ -691,6 +711,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceAntiLagFeaturesAMD aal = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
     VkPhysicalDevicePipelineRobustnessFeaturesEXT aprb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
     std::vector<const char*> dev_exts;
+    // A portability device requires this extension whenever it advertises it.
+    if (has_dext("VK_KHR_portability_subset")) dev_exts.push_back("VK_KHR_portability_subset");
     void* chain = nullptr;
     auto add_ext = [&](const char* name, void* feat_struct) {
         if (!has_dext(name)) return false;
@@ -876,6 +898,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     // [dlss] frame_gen = fsr3: the FSR 3 swapchain presents and acquires on queues of its own (extras/framegen_ffx.h)
     uint32_t fg_queues = 0;
+#ifdef _WIN32
     if (!headless) {
         uint32_t nfam = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, nullptr);
@@ -883,6 +906,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, fams.data());
         if (queue_family_ < nfam) fg_queues = extras::ffx_fg_extra_queues(fams[queue_family_].queueCount);
     }
+#endif
     const float prio[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queue_family_;
@@ -895,6 +919,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     dci.ppEnabledExtensionNames = dev_exts.data();
     r = vkCreateDevice(physical_, &dci, nullptr, &device_);
     if (r != VK_SUCCESS) return fail("vkCreateDevice failed (" + std::to_string(r) + ")");
+#ifdef _WIN32
     if (sl_gipa) {
         // Resolve the device loader from the interposer itself. Do not let device loading
         // replace the swapchain hooks with driver pointers (including on recreation).
@@ -902,9 +927,12 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         if (!sl_gdpa) return fail("Streamline has no vkGetDeviceProcAddr");
         vkGetDeviceProcAddr = sl_gdpa;
     }
+#endif
     volkLoadDevice(device_);
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+#ifdef _WIN32
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
+#endif
 
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, nullptr);
@@ -954,9 +982,13 @@ Device::~Device() {
         if (impl_->once_pool) { vkDestroyCommandPool(device_, impl_->once_pool, nullptr); vk_gauge_command_pools().sub(1); }
     }
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
+#ifdef _WIN32
     extras::framegen_shutdown(this);
+#endif
     if (vma_) vmaDestroyAllocator(vma_);
+#ifdef _WIN32
     extras::streamline_shutdown();
+#endif
     if (device_) vkDestroyDevice(device_, nullptr);
     if (surface_) {
         if (owns_platform_surface_) platform::destroy_vulkan_surface(instance_, reinterpret_cast<uint64_t>(surface_));
@@ -1284,7 +1316,9 @@ bool Device::note_device_lost(VkResult r, const char* where) {
         std::string snap = std::string("DEVICE LOST at ") + (where ? where : "(unknown)") + "\n";
         if (!why.empty()) snap += "device fault: " + why + "\n";
         if (!cps.empty()) snap += "checkpoints: " + cps + "\n";
+#ifdef _WIN32
         snap += diag_extra_reports();
+#endif
         snap += "last files opened (oldest first):\n";
         const std::vector<std::string> files = diag_recent_files();
         if (files.empty()) snap += "  (none)\n";
@@ -1298,6 +1332,7 @@ bool Device::note_device_lost(VkResult r, const char* where) {
         }
         log_flush();
 
+#ifdef _WIN32
         std::string path = crash_report_path();
         const std::string suf = "_crash.txt";
         if (path.size() >= suf.size() && path.compare(path.size() - suf.size(), suf.size(), suf) == 0) {
@@ -1307,6 +1342,7 @@ bool Device::note_device_lost(VkResult r, const char* where) {
                 std::fclose(fp);
             }
         }
+#endif
     }
     return true;
 }

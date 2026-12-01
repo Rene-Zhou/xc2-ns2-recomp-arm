@@ -8,24 +8,7 @@ set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
 include("${CMAKE_CURRENT_LIST_DIR}/sdl.cmake")
-# Vulkan-Headers vulkan-sdk-1.4.363.0 (Apache-2.0 OR MIT)
-FetchContent_Declare(vulkan_headers
-    URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
-    DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
-    URL_HASH SHA256=f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81
-    SOURCE_SUBDIR none)
-# volk vulkan-sdk-1.4.363.0 (MIT)
-FetchContent_Declare(volk
-    URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
-    DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
-    URL_HASH SHA256=889b90fdcbe9cee7b118339d640c6895b7be5c920d309c44b744692063275b3d
-    SOURCE_SUBDIR none)
-# VulkanMemoryAllocator v3.4.0 (MIT)
-FetchContent_Declare(vma
-    URL https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.4.0.zip
-    DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
-    URL_HASH SHA256=ce9a61ea5e72284ac9ccc152c214eef381ab57bfd7383f20232e5a652e3afda6
-    SOURCE_SUBDIR none)
+include("${CMAKE_CURRENT_LIST_DIR}/vulkan.cmake")
 # Dear ImGui v1.92.9b (MIT)
 FetchContent_Declare(imgui
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.zip
@@ -40,23 +23,13 @@ FetchContent_Declare(zstd
     URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
     SOURCE_SUBDIR none)
 
-FetchContent_MakeAvailable(vulkan_headers volk vma imgui zstd)
+FetchContent_MakeAvailable(imgui zstd)
 
 file(GLOB NXRT_ZSTD_SOURCES "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_DIR}/lib/compress/*.c" "${zstd_SOURCE_DIR}/lib/decompress/*.c")
 add_library(nxrt_zstd STATIC ${NXRT_ZSTD_SOURCES})
 target_include_directories(nxrt_zstd SYSTEM PUBLIC "${zstd_SOURCE_DIR}/lib")
 target_compile_definitions(nxrt_zstd PRIVATE ZSTD_DISABLE_ASM)
 set_target_properties(nxrt_zstd PROPERTIES C_STANDARD 11)
-
-# volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
-add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
-target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
-set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
-
-# VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.
-add_library(nxrt_vma INTERFACE)
-target_include_directories(nxrt_vma SYSTEM INTERFACE "${vma_SOURCE_DIR}/include")
 
 # Dear ImGui core + its Vulkan backend (the platform side is fed from the nxrt input queue, so no SDL backend).
 add_library(nxrt_imgui STATIC

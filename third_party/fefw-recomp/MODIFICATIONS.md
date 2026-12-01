@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: The native Vulkan device and NVN masked-clear pass build on POSIX with the desktop runtime's Vulkan, volk and VMA pins. Portability implementations are enumerated and their required device extension enabled.
 - 2026-12-01: Ported Horizon wait queues, address arbitration, events and their SVC handlers to POSIX condition variables. Thread exit and SDL event pumping also wake or service blocked guest threads.
 - 2026-12-01: Linux and macOS share the process, memory and resource information SVCs. Thread tick queries use each guest thread's host CPU time and retain the last value after exit.
 - 2026-12-01: Open IPC sessions retain their lock and domain counter through handle-table teardown on macOS and Linux.

@@ -55,6 +55,11 @@ set(nxrt_audio_sources
 set(nxrt_input_sources
     "${nxrt_root}/platform/posix/controller.cpp"
     "${nxrt_root}/src/services/npad_readers.cpp"
-    "${nxrt_root}/src/gfx/platform.cpp"
-    "${nxrt_root}/src/gfx/input.cpp"
     "${nxrt_root}/src/gfx/play/pad_map.cpp")
+set(nxrt_platform_sources
+    "${nxrt_root}/src/gfx/platform.cpp"
+    "${nxrt_root}/src/gfx/input.cpp")
+set(nxrt_graphics_sources
+    "${nxrt_root}/src/gfx/nvn/nvn_mask_clear.cpp"
+    "${nxrt_root}/src/gfx/vk_device.cpp"
+    "${nxrt_root}/src/gfx/vma_impl.cpp")
