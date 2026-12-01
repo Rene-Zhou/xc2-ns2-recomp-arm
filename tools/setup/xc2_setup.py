@@ -1221,7 +1221,7 @@ def shader_inputs_hash(repo, install):
             n = f.name.lower()
             if n.endswith(".pdb"):
                 continue
-            if n.endswith((".dll", ".exe", ".json")):
+            if n == "spirv_harness" or n.endswith((".dll", ".exe", ".json", ".so", ".dylib")):
                 pairs.append(("harness/" + f.name, f))
     for sdir in (repo / "tools" / "shader-cache", repo / "tools" / "shader" / "cache"):
         if sdir.is_dir():
@@ -1235,6 +1235,8 @@ def shader_inputs_hash(repo, install):
         "ard": file_fingerprint_fast(install / "romfs" / "bf2.ard"),
         "tools": _hash_named_files(pairs),
     }
+    if sys.platform == "darwin":
+        payload["profile"] = "moltenvk"
     return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
 
 

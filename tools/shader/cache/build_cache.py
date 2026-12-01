@@ -129,6 +129,9 @@ def main(argv):
     ap.add_argument("--harness", required=True, help="spirv_harness executable")
     ap.add_argument("--spirv-val", default="", help="spirv-val executable the harness validates with; unset: next to the "
                                                    "harness in tools/spirv-val, else the harness's own lookup (VULKAN_SDK, PATH)")
+    ap.add_argument("--host", choices=("desktop", "moltenvk"),
+                    default="moltenvk" if sys.platform == "darwin" else "desktop",
+                    help="translator feature profile for the target Vulkan implementation")
     ap.add_argument("--no-val", action="store_true", help="skip spirv-val per-shader subprocess validation")
     ap.add_argument("--refresh", action="store_true",
                     help="re-translate archive blocks and refresh their .spv/results.tsv entries in-place without deleting other cached shaders (append-only)")
@@ -233,7 +236,7 @@ def main(argv):
         batch_in = stage_in
 
     rep.step("translate", count=len(missing), jobs=a.jobs)
-    cmd = [a.harness, "--batch", batch_in, "--out", stage_out, "--jobs", str(a.jobs)]
+    cmd = [a.harness, "--batch", batch_in, "--out", stage_out, "--jobs", str(a.jobs), "--host", a.host]
     if a.no_val:
         cmd.append("--no-val")
     else:
@@ -242,7 +245,7 @@ def main(argv):
         # ships it in tools/spirv-val, next to the harness's own folder.
         spirv_val = a.spirv_val
         if not spirv_val:
-            guess = os.path.join(os.path.dirname(os.path.abspath(a.harness)), "..", "spirv-val", "spirv-val.exe")
+            guess = os.path.join(os.path.dirname(os.path.abspath(a.harness)), "..", "spirv-val", "spirv-val.exe" if os.name == "nt" else "spirv-val")
             guess = os.path.normpath(guess)
             if os.path.exists(guess):
                 spirv_val = guess

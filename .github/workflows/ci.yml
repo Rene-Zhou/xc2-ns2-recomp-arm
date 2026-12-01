@@ -41,6 +41,33 @@ jobs:
           cmake --build "$build" --parallel 2
           ctest --test-dir "$build" --output-on-failure
 
+  arm64-shader-tools:
+    name: Install shader tools on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.403'
+      - name: Build and install the shader translator into a clean directory
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_ARCH" = ARM64
+          build="$RUNNER_TEMP/shader-build"
+          prefix="$RUNNER_TEMP/shader-install"
+          cmake -S "$GITHUB_WORKSPACE/tools/shader" -B "$build"
+          cmake --build "$build"
+          cmake --install "$build" --prefix "$prefix"
+          host=desktop
+          if [[ "$RUNNER_OS" == macOS ]]; then host=moltenvk; fi
+          "$prefix/tools/spirv_harness/spirv_harness" --warp-tests "$RUNNER_TEMP/warp-tests" --host "$host"
+          python3 "$prefix/tools/shader/cache/build_cache.py" --help >/dev/null
+
   tree-hygiene:
     runs-on: ubuntu-latest
     steps:
