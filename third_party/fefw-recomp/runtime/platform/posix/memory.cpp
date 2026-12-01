@@ -60,8 +60,6 @@ void* map_exact(uint64_t addr, uint64_t size, int prot, int flags, int fd, uint6
         vm_address_t claimed = addr;
         kern_return_t rc = vm_allocate(mach_task_self(), &claimed, size, VM_FLAGS_FIXED);
         if (rc != KERN_SUCCESS) {
-            std::fprintf(stderr, "nxrt: vm_allocate(0x%llx, 0x%llx): %s\n",
-                         (unsigned long long)addr, (unsigned long long)size, mach_error_string(rc));
             errno = rc == KERN_NO_SPACE ? EADDRINUSE : ENOMEM;
             return MAP_FAILED;
         }
@@ -154,6 +152,16 @@ bool choose_alias_window() {
         if (map_exact(addr, kAliasSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
             alias_window = addr;
             alias_guard = true;
+            return true;
+        }
+    }
+    // On macOS libmalloc may already own addresses inside every preferred
+    // 128 GiB span. Keep a logical guest window, and claim each requested
+    // mapping separately; occupied addresses are still never overwritten.
+    for (uint64_t addr : {kAliasBase, kAliasBase + kAliasSize, kAliasBase / 2}) {
+        if (map_exact(addr, kAllocGranularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
+            munmap(reinterpret_cast<void*>(addr), kAllocGranularity);
+            alias_window = addr;
             return true;
         }
     }
