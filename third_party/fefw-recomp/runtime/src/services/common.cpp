@@ -53,17 +53,15 @@ std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<v
 void register_all() {
     register_fs();
     register_settings();
-#ifdef _WIN32
     register_time();
-#endif
     register_power();
 #ifdef _WIN32
     register_logfault();
 #endif
     register_am();
     register_acc();
-#ifdef _WIN32
     register_hid();
+#ifdef _WIN32
     register_pl();
     register_network();
     register_misc();
@@ -75,17 +73,15 @@ void register_all() {
 void reset_all() {
     fs_reset();
     settings_reset();
-#ifdef _WIN32
     time_reset();
-#endif
     power_reset();
 #ifdef _WIN32
     logfault_reset();
 #endif
     am_reset();
     acc_reset();
-#ifdef _WIN32
     hid_reset();
+#ifdef _WIN32
     pl_reset();
     network_reset();
     misc_reset();

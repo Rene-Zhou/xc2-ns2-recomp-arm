@@ -559,6 +559,7 @@ void map_shared_memory(::Ctx* c) {
         return;
     }
     std::lock_guard lk(g_mu);
+    std::lock_guard view_guard(s->view_mutex);
     if (!in_map_region(addr, size) || !alias_alloc(addr, size)) {
         fail(c, "MapSharedMemory (address)", kernel::kInvalidMemoryState, addr, size, h);
         return;
@@ -588,6 +589,7 @@ void unmap_shared_memory(::Ctx* c) {
         return;
     }
     std::lock_guard lk(g_mu);
+    std::lock_guard view_guard(s->view_mutex);
     auto it = g_windows.find(addr);
     if (it == g_windows.end() || it->second.kind != WinKind::Shared || it->second.size != size || s->host != addr) {
         fail(c, "UnmapSharedMemory (not mapped here)", kernel::kInvalidMemoryState, addr, size, h);

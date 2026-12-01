@@ -25,7 +25,9 @@ set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
 add_executable(nxrt_service_tests fsp.cpp "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
     "${runtime_tests}/test_svc_vi_nv.cpp" "${runtime_tests}/test_svc_am.cpp" "${runtime_tests}/test_svc_acc.cpp"
+    "${runtime_tests}/test_svc_hid.cpp"
     "${runtime_tests}/test_svc_settings.cpp" "${runtime_tests}/test_svc_power.cpp"
+    "${runtime_tests}/test_svc_time.cpp" "${runtime_tests}/test_svc_timezone.cpp"
     "${runtime_tests}/test_kernel_sync.cpp" "${runtime_tests}/test_svc_info.cpp"
     "${runtime_tests}/test_ipc.cpp" "${runtime_tests}/test_svc_fs_romfs.cpp" "${runtime_tests}/test_svc_fs_volume.cpp" "${runtime_tests}/test_eh.cpp"
     "${runtime_tests}/test_eh_abi3.cpp" "${runtime_tests}/test_eh_typeinfo.cpp")
@@ -59,10 +61,12 @@ endif()
 add_test(NAME kernel_sync COMMAND nxrt_service_tests kernel_sync)
 set_tests_properties(kernel_sync PROPERTIES TIMEOUT 90)
 
-foreach(group svc_vi_nv svc_am svc_acc svc_settings svc_power ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
+foreach(group svc_hid svc_vi_nv svc_am svc_acc svc_settings svc_power svc_time svc_timezone ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
     add_test(NAME ${group} COMMAND nxrt_service_tests ${group})
     set_tests_properties(${group} PROPERTIES TIMEOUT 30)
 endforeach()
+
+set_tests_properties(svc_time svc_timezone PROPERTIES ENVIRONMENT "TZ=America/New_York")
 
 add_executable(xc2_retail_sdk_boot_test retail_sdk_boot.cpp)
 target_link_libraries(xc2_retail_sdk_boot_test PRIVATE nxrt_loader)

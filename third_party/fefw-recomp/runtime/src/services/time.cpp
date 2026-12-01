@@ -225,8 +225,6 @@ const std::vector<uint8_t>* rule_for_name(State& s, const std::string& name) {
 }
 
 // ---- shared memory ------------------------------------------------------------------------------------------------------------
-uint8_t* shm_base(State& s) { return (s.shm && s.shm->ok()) ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(s.shm->host())) : nullptr; }
-
 // Ryujinx TimeSharedMemory.WriteObjectToSharedMemory: write the free slot, then publish the new index.
 void lifo_write(uint8_t* base, uint32_t off, uint32_t pad, const void* obj, uint32_t size) {
     uint32_t idx = 0;
@@ -237,9 +235,11 @@ void lifo_write(uint8_t* base, uint32_t off, uint32_t pad, const void* obj, uint
     std::memcpy(base + off, &n, 4);
 }
 
-void write_shm(State& s) {
-    uint8_t* b = shm_base(s);
+void write_shm(State& s, bool clear = false) {
+    const auto view = s.shm->view();
+    auto* b = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(view.host));
     if (!b) return;
+    if (clear) std::memset(b, 0, kShmSize);
     const Now n = now_of(s);
 
     SteadyCtx sc{};
@@ -279,10 +279,7 @@ void init_locked(State& s) {
     s.utc_rule.clear();
     if (!s.shm) s.shm = std::make_unique<ServiceSharedMemory>(kShmSize, "time");
     s.location_updated = steady_secs(s);
-    if (uint8_t* b = shm_base(s)) {
-        std::memset(b, 0, kShmSize);
-        write_shm(s);
-    }
+    write_shm(s, true);
 }
 
 // Lazily brings the state up (the shared memory needs the kernel region, so nothing is allocated before the first service use).

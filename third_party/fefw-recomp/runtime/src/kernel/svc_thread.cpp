@@ -25,6 +25,9 @@
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/svc.h"
+#ifndef _WIN32
+#include "nxrt/services.h"
+#endif
 #include "kernel_internal.h"
 
 
@@ -78,6 +81,7 @@ void svc_exit_process(::Ctx* c) {
 #ifdef _WIN32
     ExitProcess(0);
 #else
+    services::stop_hid_sampling();
     std::_Exit(0);
 #endif
 }

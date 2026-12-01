@@ -71,6 +71,7 @@ struct KEvent : KObject {                                  // readable and writa
 };
 
 struct KSharedMemory : KObject {
+    std::mutex view_mutex;       // pins host while the service accesses it or an SVC changes the mapping
     uint64_t size = 0;
     uint64_t host = 0;           // backing memory (kernel region) the service writes to
     std::string name;

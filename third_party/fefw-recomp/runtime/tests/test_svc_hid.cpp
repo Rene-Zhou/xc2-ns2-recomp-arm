@@ -3,7 +3,10 @@
 // Every request byte and every shared-memory offset in this file is written out by hand from the Ryujinx struct layouts
 // (refs ryubing Types/SharedMemory: SharedMemory.cs, Common/RingLifo.cs, Npad/NpadInternalState.cs, Npad/NpadCommonState.cs,
 // TouchScreen/*.cs) and from the Switchbrew "HID services" argument tables. None of them is read from the service's own code.
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <memory>
 
 #include "../src/services/hid_shm.h"
@@ -89,6 +92,11 @@ struct Hid {
     nxsvc::Session resource;  // nn::hid::IAppletResource
     uint32_t shm_handle = 0;
     uint8_t* shm = nullptr;   // host view of the shared memory
+
+    ~Hid() {
+        services::stop_hid_sampling();
+        if (shm_handle) kernel::handle_close(shm_handle);
+    }
 };
 
 // CreateAppletResource (cmd 0, PID + u64 aruid), then GetSharedMemoryHandle (IAppletResource cmd 0).
@@ -123,6 +131,47 @@ NXTEST(hid_shared_memory_handle) {
     auto obj = kernel::handle_as<kernel::KSharedMemory>(h.shm_handle);
     REQUIRE(obj != nullptr);
     CHECK_EQ(obj->size, kShmSize);
+}
+
+NXTEST(hid_background_samples_reach_mapped_guest_buffer) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    SourceGuard guard;
+    auto src = std::make_shared<hid::ManualInputSource>();
+    src->connect(0, hid::NpadStyle::FullKey);
+    src->press(0, hid::btn(hid::kBtnA));
+    hid::set_input_source(src);
+    Hid h;
+    REQUIRE(open_hid(h));
+    REQUIRE(activate_npad(h, kTagFullKey));
+
+    const uint64_t guest = mem::alias_base() + mem::kAllocGranularity;
+    Ctx ctx{};
+    ctx.x[0] = h.shm_handle;
+    ctx.x[1] = guest;
+    ctx.x[2] = kShmSize;
+    ctx.x[3] = 1;  // the SDK maps the handle read-only
+    svc_dispatch(&ctx, 0x13);
+    REQUIRE(ctx.x[0] == 0);
+    const auto index_addr = guest + kNpads + kFullKeyLifo + kRingIndex;
+    std::atomic_ref<uint64_t> index(*reinterpret_cast<uint64_t*>(index_addr));
+    services::hid_set_background_sampling(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!index.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(index.load(std::memory_order_acquire) != 0);
+
+    // Unmap while the worker is still running. The final sample is readable from
+    // the kernel's original backing after the SVC and after the sampler joins.
+    ctx.x[0] = h.shm_handle;
+    ctx.x[1] = guest;
+    ctx.x[2] = kShmSize;
+    svc_dispatch(&ctx, 0x14);
+    REQUIRE(ctx.x[0] == 0);
+    services::stop_hid_sampling();
+    const auto* ring = h.shm + kNpads + kFullKeyLifo;
+    CHECK(rd64(ring, kRingCount) > 0);
+    CHECK(rd64(latest_entry(ring, kCommonStorage), kEntryButtons) & hid::btn(hid::kBtnA));
 }
 
 NXTEST(hid_fullkey_pad_sample) {

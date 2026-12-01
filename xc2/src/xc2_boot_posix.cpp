@@ -283,6 +283,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
 #ifdef XC2_NATIVE_GRAPHICS
     window_events = nullptr;
 #endif
+    nxrt::services::stop_hid_sampling();
     nxrt::kernel::main_thread_release();
     return status;
 }

@@ -155,6 +155,7 @@ struct HidState {
     std::atomic<int> resources{0};          // live IAppletResource objects
     std::atomic<bool> background{true};     // the thread samples only when this is set
     std::atomic<bool> stop{false};
+    std::mutex sampler_mutex;
     std::thread sampler;
 };
 
@@ -227,21 +228,15 @@ void init_shm(uint8_t* host) {
 
 // Creates the shared memory on first use, and again when the kernel region it lived in is gone (tests re-initialise the runtime).
 // Caller holds st().mu.
-bool shm_ready(HidState& s) {
-    if (s.shm && s.shm->ok() && mem::is_mapped(s.shm->host(), kSize)) return true;
-    s.shm.emplace(kSize, "hid");
-    if (!s.shm->ok()) {
-        s.shm.reset();
-        return false;
+ServiceSharedMemory::View shm_view(HidState& s) {
+    if (s.shm) {
+        auto view = s.shm->view();
+        if (view.host && mem::is_mapped(view.host, kSize)) return view;
     }
-    init_shm(reinterpret_cast<uint8_t*>(s.shm->host()));
-    return true;
-}
-
-// Always through host(): it moves to the guest's view once the guest maps the object. Caller holds st().mu.
-uint8_t* host_of(HidState& s) {
-    if (!shm_ready(s)) return nullptr;
-    return reinterpret_cast<uint8_t*>(s.shm->host());
+    s.shm.emplace(kSize, "hid");
+    auto view = s.shm->view();
+    if (view.host) init_shm(reinterpret_cast<uint8_t*>(view.host));
+    return view;
 }
 
 void w32(uint8_t* p, uint64_t off, uint32_t v) { std::memcpy(p + off, &v, 4); }
@@ -653,15 +648,16 @@ void sampler_main(HidState* s) {
     }
 }
 
-// Caller holds st().mu.
 void ensure_sampler(HidState& s) {
-    if (!s.sampler.joinable()) s.sampler = std::thread(sampler_main, &s);
+    std::lock_guard guard(s.sampler_mutex);
+    if (!s.stop && !s.sampler.joinable()) s.sampler = std::thread(sampler_main, &s);
 }
 
 // Joy assignment of one entry, written straight into the shared memory (the sampler keeps it until the next style change).
 void set_joy_assignment(HidState& s, int idx, uint32_t mode) {
     if (idx < 0) return;
-    uint8_t* host = host_of(s);
+    auto view = shm_view(s);
+    auto* host = reinterpret_cast<uint8_t*>(view.host);
     if (host) w32(host + kNpads + static_cast<uint64_t>(idx) * kNpadEntrySize, kJoyAssignmentMode, mode);
 }
 
@@ -725,7 +721,7 @@ public:
         add_cmd(0, "GetSharedMemoryHandle", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             HidState& s = st();
             std::lock_guard<std::mutex> lk(s.mu);
-            if (!shm_ready(s)) return kernel::kOutOfMemory;
+            if (!shm_view(s).host) return kernel::kOutOfMemory;
             const uint32_t h = s.shm->new_handle();
             if (!h) return kResultNoHandle;
             rsp.out_copy.push_back(h);
@@ -747,10 +743,7 @@ std::shared_ptr<ipc::Service> make_vibration_list() {
 void setup_hid(ipc::Service& svc) {
     // ---- resource and the device activations
     svc.add_cmd(0, "CreateAppletResource", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            ensure_sampler(st());
-        }
+        ensure_sampler(st());
         rsp.push_object(std::make_shared<AppletResource>());
         NXLOG_I("hid", "CreateAppletResource");
         return 0;
@@ -1207,21 +1200,33 @@ void setup_hid(ipc::Service& svc) {
     ignore_cmd(svc, 3143, "Cmd3143");
 }
 
-void hid_stop_sampler(HidState& s) {
+// Caller holds sampler_mutex, never mu: an in-flight sample may still need mu.
+void stop_sampler(HidState& s) {
     s.stop.store(true);
     if (s.sampler.joinable()) s.sampler.join();
-    s.stop.store(false);
 }
 
 }  // namespace
 
+void stop_hid_sampling() {
+    auto& s = st();
+    std::lock_guard guard(s.sampler_mutex);
+    stop_sampler(s);
+}
+
 void register_hid() {
+    {
+        auto& s = st();
+        std::lock_guard guard(s.sampler_mutex);
+        s.stop.store(false);
+    }
     add("hid", [] { return make_iface("nn::hid::IHidServer", setup_hid); });
 }
 
 void hid_reset() {
     HidState& s = st();
-    hid_stop_sampler(s);
+    std::lock_guard sampler_guard(s.sampler_mutex);
+    stop_sampler(s);
     std::lock_guard<std::mutex> lk(s.mu);
     s.supported_styles = kDefaultStyles;
     s.supported_index_mask = kDefaultIdMask;
@@ -1249,11 +1254,12 @@ void hid_reset() {
     g_jc2_active.store(false);
     s.background.store(true);
     for (auto& e : s.style_event) e = ServiceEvent();
-    if (s.shm && s.shm->ok() && mem::is_mapped(s.shm->host(), kSize)) {
-        init_shm(reinterpret_cast<uint8_t*>(s.shm->host()));
-    } else {
-        s.shm.reset();   // created again on first use
+    if (s.shm) {
+        auto view = s.shm->view();
+        if (view.host && mem::is_mapped(view.host, kSize)) init_shm(reinterpret_cast<uint8_t*>(view.host));
+        else s.shm.reset();
     }
+    s.stop.store(false);
 }
 
 void hid_sample_once() {
@@ -1261,7 +1267,8 @@ void hid_sample_once() {
     const InputSnapshot snap = read_input();
     const bool docked = profile().docked;
     std::lock_guard<std::mutex> lk(s.mu);
-    uint8_t* host = host_of(s);
+    auto view = shm_view(s);
+    auto* host = reinterpret_cast<uint8_t*>(view.host);
     if (!host) return;
     if (s.npad_active) {
         for (uint32_t i = 0; i < kNpadCount; ++i) sample_npad(s, host, i, snap, docked);
