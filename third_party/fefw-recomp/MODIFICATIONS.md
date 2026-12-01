@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-01: NVN masked clears use a Vulkan attachment clear for red-only integer targets when red is selected. Other channels on these formats are absent.
 - 2026-12-01: The POSIX guest NVN bootstrap now exposes the common program, command-buffer, builder, blend, depth and vertex entry points. Program prewarming and command profiling are supplied by the active replay backend.
 - 2026-12-01: The runtime reads and publishes compressed shader packs through positioned host file I/O. Promotion validates the index, and rebuilding a shorter preload order retains previous packed shader records.
 - 2026-12-01: The native Vulkan device and NVN masked-clear pass build on POSIX with the desktop runtime's Vulkan, volk and VMA pins. Portability implementations are enumerated and their required device extension enabled.

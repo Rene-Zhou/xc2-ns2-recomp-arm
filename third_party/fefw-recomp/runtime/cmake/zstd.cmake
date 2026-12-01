@@ -5,8 +5,11 @@ if(NOT DEFINED NXRT_DEPS_DIR)
     set(NXRT_DEPS_DIR "${CMAKE_BINARY_DIR}/_deps/downloads")
 endif()
 # zstd: the shader preload pack (src/gfx/nvn/nvn_shaders.cpp). The library sources only (no CLI, no x86-64 assembly).
+# Some proxies retain GitHub's redirect past its signed URL's expiry.
+set(zstd_archive "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz")
+string(TIMESTAMP zstd_fetch_hour "%Y%m%d%H" UTC)
 FetchContent_Declare(zstd
-    URL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+    URL "${zstd_archive}" "${zstd_archive}?download=${zstd_fetch_hour}"
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
     URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
     SOURCE_SUBDIR none)

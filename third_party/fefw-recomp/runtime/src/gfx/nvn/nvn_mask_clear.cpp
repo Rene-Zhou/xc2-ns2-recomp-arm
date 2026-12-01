@@ -264,6 +264,22 @@ bool MaskClear::record(VkCommandBuffer cb, VkFormat color_format, uint32_t total
     if (x1 <= x0 || y1 <= y0) return true;
     const uint32_t w = static_cast<uint32_t>(x1 - x0), h = static_cast<uint32_t>(y1 - y0);
 
+    // Integer red-only targets have exactly one writable component. A clear
+    // of red replaces the whole pixel; any mask excluding red is a no-op.
+    // This also avoids treating an integer Metal attachment as blendable.
+    if (color_format == VK_FORMAT_R8_UINT || color_format == VK_FORMAT_R8_SINT ||
+        color_format == VK_FORMAT_R16_UINT || color_format == VK_FORMAT_R16_SINT ||
+        color_format == VK_FORMAT_R32_UINT || color_format == VK_FORMAT_R32_SINT) {
+        if (mask & VK_COLOR_COMPONENT_R_BIT) {
+            VkClearAttachment clear{};
+            clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            clear.colorAttachment = attachment;
+            std::memcpy(&clear.clearValue.color, value, sizeof clear.clearValue.color);
+            VkClearRect area{{{x0, y0}, {w, h}}, 0, 1};
+            vkCmdClearAttachments(cb, 1, &clear, 1, &area);
+        }
+        return true;
+    }
     const VkPipeline pipe = pipeline_for(Key{static_cast<int>(color_format), total_attachments, attachment, mask, kind, sample_count});
     if (!pipe) return false;
 
