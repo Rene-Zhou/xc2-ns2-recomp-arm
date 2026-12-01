@@ -30,3 +30,12 @@ target_link_libraries(nxrt_loader PUBLIC nxrt_memory ${CMAKE_DL_LIBS})
 
 find_package(Threads REQUIRED)
 target_link_libraries(nxrt_loader PUBLIC Threads::Threads)
+
+option(NXRT_BUILD_AUDIO "Build native SDL audio output" OFF)
+if(NXRT_BUILD_AUDIO)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/sdl.cmake")
+    add_library(nxrt_audio STATIC audio.cpp
+        "${nxrt_src}/services/audio_sink.cpp" "${nxrt_src}/services/audio_paced.cpp"
+        "${nxrt_src}/services/audio_wav.cpp")
+    target_link_libraries(nxrt_audio PUBLIC nxrt_loader PRIVATE SDL3::SDL3-static)
+endif()

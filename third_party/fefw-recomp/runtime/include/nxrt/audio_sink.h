@@ -65,11 +65,18 @@ public:
 };
 
 void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sink (closing the old one)
-// Never null. [audio] sink: auto (default: XAudio2 when it can open the default output device, else the null sink), xaudio2 (the same,
-// but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
+// Never null. The auto sink uses XAudio2 on Windows or SDL3 on POSIX, falling back to null if no device opens.
+// Other choices are the explicit device name, paced (a simulated device), and null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
 // a WAV tee (make_wav_tee).
 std::shared_ptr<AudioSink> sink();
 std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
+#ifdef _WIN32
+inline constexpr const char* device_sink_name = "xaudio2";
+inline std::shared_ptr<AudioSink> make_device_sink() { return make_xaudio2_sink(); }
+#else
+inline constexpr const char* device_sink_name = "sdl";
+std::shared_ptr<AudioSink> make_device_sink();
+#endif
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and
 // the underrun checks run on when no audio device is present. src/services/audio_paced.cpp.
