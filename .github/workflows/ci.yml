@@ -41,7 +41,9 @@ jobs:
           echo "VK_DRIVER_FILES=$manifest" >> "$GITHUB_ENV"
           echo "VK_LOADER_DEBUG=error,warn" >> "$GITHUB_ENV"
           echo "VK_LAYER_PATH=$(brew --prefix vulkan-validationlayers)/share/vulkan/explicit_layer.d" >> "$GITHUB_ENV"
-          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix vulkan-loader)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
+          validation=$(brew list vulkan-validationlayers | awk '/libVkLayer_khronos_validation.dylib$/ {print; exit}')
+          test -f "$validation"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(dirname "$validation"):$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
       - name: Build and run a lifted AArch64 program
         shell: bash
         run: |
