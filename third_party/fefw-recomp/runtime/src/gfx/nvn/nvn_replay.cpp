@@ -818,8 +818,7 @@ void log_once(const char* key, const char* msg) {
 
 #ifndef _WIN32
 void export_prefill_sampler(const std::string& hash) {
-    static const bool capture = nxrt::config_get_bool("nvn", "ds_debug", false) &&
-                                !nxrt::config_get_str("nvn", "dump_missing", "").empty();
+    static const bool capture = !nxrt::config_get_str("nvn", "dump_missing", "").empty();
     if (capture && !shader_cache().export_for_sampler_retype(hash))
         NXLOG_W(kTag, "prefill: could not export %s.spv for stencil sampler retyping", hash.c_str());
 }
