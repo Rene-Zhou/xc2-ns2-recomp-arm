@@ -1,7 +1,7 @@
 # Quickstart
 
 These steps launch retail 3.0.1 on Windows x86-64. If a step fails, see [Common failures](#common-failures).
-On `linux-arm64` and `macos-arm64`, start by building and running the [sample AArch64 lift](ARM64.md).
+For `linux-arm64` and `macos-arm64`, download the matching tools archive from the branch CI. The [Arm64 guide](ARM64.md) covers local installation, shader preparation and launching the player.
 
 ## If you downloaded the release package
 

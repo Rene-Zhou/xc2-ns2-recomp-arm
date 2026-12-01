@@ -4,6 +4,8 @@
 program id `0400E95004038001`.
 You need your own dump: the ExeFS of the 3.0.1 program and its romfs. No game data is distributed here.
 
+Native Linux Arm64 and Apple Silicon builds have a separate [compatibility and installation guide](ARM64.md). The performance figures below come from the Windows build. Retail performance on the native Arm hosts is unmeasured.
+
 ## Requirements
 
 - **Native Windows 11 x86-64** with AVX2 *(primary official release target covered by regression testing — **Windows 10 x64** and **Linux / SteamOS / Proton / Wine** receive best-effort compatibility without guaranteed full regression support; community PRs and forks adapting other environments are welcome)*

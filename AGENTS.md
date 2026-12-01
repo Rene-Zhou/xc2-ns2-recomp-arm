@@ -65,6 +65,8 @@ a habit. The rules that go with it:
 
 ## Build and run
 
+Use the [Arm64 guide](docs/ARM64.md) for the Linux and Apple Silicon builds, local installation and native CI. The PowerShell commands below reproduce the Windows reference build.
+
 [docs/QUICKSTART.md](docs/QUICKSTART.md) is the five-step version with the failures people actually hit.
 [docs/BUILD.md](docs/BUILD.md) is the full build, including the shader cache.
 

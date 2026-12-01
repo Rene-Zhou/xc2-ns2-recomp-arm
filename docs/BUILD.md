@@ -1,6 +1,6 @@
 # Building
 
-This guide builds the Windows x86-64 reference version. For the native Linux and macOS host ABI check, see the [Arm64 port plan](ARM64.md).
+This guide builds the Windows x86-64 reference version. The [Arm64 build and install guide](ARM64.md) covers the native Linux and Apple Silicon players, their toolkits and the remaining retail checks.
 
 The Windows build has three parts: the runtime libraries (C++/Vulkan), the lifted game code
 (the NSO modules translated to C++), and the boot executable that links them.
