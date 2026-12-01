@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate seven self-authored NSOs to exercise the player-facing build and boot."""
 import hashlib
+import json
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
 import lz4.block
+from shader_install import make_archive
 
 
 def make_module(name, sites):
@@ -58,7 +61,25 @@ def make_module(name, sites):
 
 
 if __name__ == "__main__":
-    out, sites = map(Path, sys.argv[1:])
-    out.mkdir(parents=True, exist_ok=True)
+    kit, root = map(Path, sys.argv[1:])
+    out = root / "dump/exefs"
+    romfs = root / "dump/romfs"
+    dest = root / "player"
+    out.mkdir(parents=True)
+    romfs.mkdir()
     for name in ("rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk"):
-        (out / name).write_bytes(make_module(name, sites))
+        (out / name).write_bytes(make_module(name, kit / "xc2/sites"))
+    digest = make_archive(romfs / "bf2.ard")
+    setup = [sys.executable, str(kit / "tools/setup/xc2_setup.py"), "--install-arm64",
+             "--install", str(dest), "--exefs", str(out), "--romfs", str(romfs)]
+    result = subprocess.run(setup, cwd=root)
+    status = json.loads((dest / "setup/status.json").read_text())
+    if result.returncode != 1 or status["state"] != "failed" or status["step"] != "shaders":
+        raise ValueError("expected the headless test program to stop at prefill: " + str(status))
+    if [s["state"] for s in status["steps"]] != ["done", "done", "failed"]:
+        raise ValueError("expected successful ingest and local executable build: " + str(status))
+    if not (dest / "shader_cache/spirv" / (digest + ".spv")).is_file() or (dest / "build/prefilled").exists():
+        raise ValueError("incorrect archive or prefill state")
+    boot_log = (dest / "setup/prefill.log").read_text()
+    if "rtld returned 23; svc: 1 calls, 1 distinct, 0 unknown" not in boot_log:
+        raise ValueError("guest syscall or cross-module call failed: " + boot_log[-1000:])

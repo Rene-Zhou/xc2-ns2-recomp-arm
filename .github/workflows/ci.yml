@@ -81,18 +81,8 @@ jobs:
         run: |
           set -eu
           kit="$RUNNER_TEMP/installed-tools"
-          dest="$RUNNER_TEMP/player"
-          build="$RUNNER_TEMP/player-build"
           python -m pip install lz4
-          python "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$dest/exefs" "$kit/xc2/sites"
-          cmake -S "$kit/xc2/recomp" -B "$build" -DXC2_EXEFS="$dest/exefs"
-          python -m pip install -r "$build/_deps/xc2_nxrecomp-src/recomp/requirements.txt"
-          cmake --build "$build" --parallel 2
-          cmake --install "$build" --prefix "$dest"
-          result=0
-          "$dest/xc2_boot" --exefs "$dest/exefs" --log "$dest/boot.log" || result=$?
-          test "$result" = 23
-          grep -q 'rtld returned 23; svc: 1 calls, 1 distinct, 0 unknown' "$dest/boot.log"
+          python "$GITHUB_WORKSPACE/xc2/tests/module_install.py" "$kit" "$RUNNER_TEMP/native-setup"
 
       - uses: actions/upload-artifact@v4
         with:

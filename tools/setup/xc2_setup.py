@@ -2846,27 +2846,81 @@ def restart_from_payload(repo, argv):
         return 2
 
 
+def native_build(r, kit, install, exefs, romfs, jobs):
+    started = r.step("ingest")
+    inputs = {"exefs": (exefs, MODULES), "romfs": (romfs, ["bf2.ard"])}
+    try:
+        for name, (source, required) in inputs.items():
+            dest = install / name
+            source = (source or dest).resolve(strict=True)
+            for item in required:
+                if not (source / item).is_file():
+                    raise ValueError("missing " + str(source / item))
+            if dest.exists() or dest.is_symlink():
+                if dest.resolve(strict=True) != source:
+                    raise ValueError(str(dest) + " already points to another dump")
+            else:
+                dest.symlink_to(source, target_is_directory=True)
+    except (ValueError, OSError) as error:
+        return r.end_step("ingest", started, False, str(error))
+    r.end_step("ingest", started, True)
+
+    started = r.step("build")
+    build = install / "build" / "native"
+    venv = install / "build" / "python"
+    py = venv / "bin" / "python"
+    if not py.is_file() and r.run([sys.executable, "-m", "venv", venv]):
+        return r.end_step("build", started, False, "could not create the lifter Python environment")
+    cmake = shutil.which("cmake")
+    if not cmake:
+        return r.end_step("build", started, False, "CMake 3.25 or newer is required")
+    rc = r.run([cmake, "-S", kit / "xc2/recomp", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+                "-DNX_PYTHON=" + str(py), "-DXC2_EXEFS=" + str(install / "exefs")])
+    if rc:
+        return r.end_step("build", started, False, "configuring the seven-module build failed")
+    requirements = build / "lifter-requirements.txt"
+    if r.run([py, "-m", "pip", "--disable-pip-version-check", "install", "-r", requirements]):
+        return r.end_step("build", started, False, "installing the lifter requirements failed")
+    if r.run([cmake, "--build", build, "--config", "Release", "--parallel", str(jobs), "--target", "xc2_boot"]):
+        return r.end_step("build", started, False, "building the seven-module executable failed")
+    if r.run([cmake, "--install", build, "--config", "Release", "--prefix", install]):
+        return r.end_step("build", started, False, "installing xc2_boot failed")
+    return r.end_step("build", started, True)
+
+
+def native_setup():
+    cli = argparse.ArgumentParser(description="Build an Arm64 game installation or resume shader preparation")
+    mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--install-arm64", action="store_true", help="build the native executable and prepare its cache")
+    mode.add_argument("--prepare-cache", action="store_true", help="resume cache preparation in an existing installation")
+    cli.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2], help="extracted tools package")
+    cli.add_argument("--install", type=Path, required=True, help="local installation directory")
+    cli.add_argument("--exefs", type=Path, help="3.0.1 ExeFS (default: exefs in the installation)")
+    cli.add_argument("--romfs", type=Path, help="3.0.1 RomFS (default: romfs in the installation)")
+    cli.add_argument("--jobs", type=int, default=2, help="parallel build and translation jobs")
+    args = cli.parse_args()
+    if sys.platform not in ("linux", "darwin") or args.jobs < 1:
+        cli.error("native setup requires Linux or macOS and at least one job")
+    if args.prepare_cache and (args.exefs or args.romfs):
+        cli.error("--exefs and --romfs apply to --install-arm64")
+    import fcntl
+    runner = Runner(args.install.resolve(), False)
+    runner.total_steps = 3 if args.install_arm64 else 1
+    kit = args.repo.resolve()
+    with (runner.state_dir / "prepare-cache.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.install_arm64 and not native_build(runner, kit, runner.install, args.exefs, args.romfs, args.jobs):
+            runner.write_status(state="failed")
+            return 1
+        ok = step_shaders_package(runner, kit, runner.install, Path(sys.executable), args.jobs, native=True)
+        runner.write_status(state="done" if ok else "failed")
+    return 0 if ok else 1
+
+
 def main():
     global PYTHON_EXE
-    if "--prepare-cache" in sys.argv[1:]:
-        cli = argparse.ArgumentParser(description="Prepare the local shader cache from an Arm64 tools installation")
-        cli.add_argument("--prepare-cache", action="store_true")
-        cli.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2],
-                         help="extracted tools package")
-        cli.add_argument("--install", type=Path, required=True, help="game installation containing romfs and exefs")
-        cli.add_argument("--jobs", type=int, default=0)
-        args = cli.parse_args()
-        if os.name != "posix":
-            cli.error("--prepare-cache requires the Linux or macOS tools package")
-        import fcntl
-        install = args.install.resolve()
-        runner = Runner(install, False)
-        runner.total_steps = 1
-        with (runner.state_dir / "prepare-cache.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            ok = step_shaders_package(runner, args.repo.resolve(), install, Path(sys.executable), args.jobs, native=True)
-            runner.write_status(state="done" if ok else "failed")
-        return 0 if ok else 1
+    if "--prepare-cache" in sys.argv[1:] or "--install-arm64" in sys.argv[1:]:
+        return native_setup()
     if "--emit-env" in sys.argv[1:]:
         # Prints GAME_ENV as KEY=VALUE lines. tools/run/play.ps1 sources this before launching, so a dev run gets the
         # same switches a package gets from launch.env - the profile no longer keeps a copy that can drift (2026-11-26:

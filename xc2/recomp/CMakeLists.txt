@@ -7,6 +7,7 @@ if(NOT IS_DIRECTORY "${XC2_EXEFS}")
     message(FATAL_ERROR "Set XC2_EXEFS to the absolute path of your extracted 3.0.1 ExeFS.")
 endif()
 include(cmake/Xc2Lifter.cmake)
+configure_file("${NXRECOMP_ROOT}/requirements.txt" lifter-requirements.txt COPYONLY)
 
 # Read the same pinned game profile the lift command will use. Import IDs
 # depend on the position in this list, which differs from guest load order.

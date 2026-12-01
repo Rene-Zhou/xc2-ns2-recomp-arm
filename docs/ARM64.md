@@ -95,6 +95,15 @@ kit=$(mktemp -d)
 tar -xzf xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$kit"
 ```
 
+从空目录安装需要 Python 3.12、CMake 3.25 以上、C++20 编译器和 `patch`。设置三个绝对路径后运行：
+
+```bash
+python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL" \
+    --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS"
+```
+
+安装器连接本地转储目录，为举升器建立 Python 环境，编译七模块程序，然后依次完成归档扫描和运行时预填充。每一步的结果记录在 `$XC2_INSTALL/setup/status.json`。
+
 工具包内的翻译器自带 .NET 运行时。上节的七模块构建命令也适用于解包目录，将源码路径改为 `"$kit/xc2/recomp"`。本地构建工具包的步骤见[安装工具说明](../tools/setup/README.md)。
 
 `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"` 从本地 `romfs/bf2.ard` 生成归档缓存，然后调用安装目录的 `xc2_boot` 采集游戏运行时才生成的着色器。尚未本地链接启动程序时，安装器会报告缺少的文件。已链接时，预填充仍需运行时提交实际游戏画面才能完成。两种情况下都保留已生成的归档缓存。已有的合成归档测试覆盖第二次扫描，游戏二次启动仍待验收。

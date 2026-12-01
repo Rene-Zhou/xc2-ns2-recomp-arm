@@ -104,7 +104,7 @@ install(DIRECTORY "${nxrt_root}/src/" DESTINATION "${vendor}/runtime/src" FILES_
     PATTERN "*.h" PATTERN "*.inc" PATTERN "*.inl")
 install(FILES "${nxrt_root}/cmake/sdl.cmake" DESTINATION "${vendor}/runtime/cmake")
 install(FILES "${nxrt_root}/platform/posix/CMakeLists.txt" "${nxrt_root}/platform/posix/sources.cmake"
-    DESTINATION "${vendor}/runtime/platform/posix")
+    "${nxrt_root}/platform/posix/memory_copy.h" DESTINATION "${vendor}/runtime/platform/posix")
 install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2ns2/xc2ns2_core.cpp"
     "${nxrt_root}/games/xc2ns2/xc2ns2_data.cpp" DESTINATION "${vendor}/runtime/games/xc2ns2")
 install(FILES "${repo}/${vendor}/MODIFICATIONS.md" "${repo}/${vendor}/LICENSE" DESTINATION "${vendor}")
