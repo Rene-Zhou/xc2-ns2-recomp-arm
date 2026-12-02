@@ -1,123 +1,115 @@
-# Quickstart
+# Quickstart (Arm64)
 
-These steps launch retail 3.0.1 on Windows x86-64. If a step fails, see [Common failures](#common-failures).
-For `linux-arm64` and `macos-arm64`, download the matching tools archive from the branch CI. The [Arm64 guide](ARM64.md) covers local installation, shader preparation and launching the player.
+Run or build *Xenoblade Chronicles 2 – Nintendo Switch 2 Edition* (retail **3.0.1**) natively on **Apple Silicon (`macos-arm64`)** or **Linux Arm64 (`linux-arm64`)**.
 
-## If you downloaded the release package
-
-The release is a self-contained package: no MSVC, no Python, no .NET, no Zig — nothing to install.
-
-1. Unzip `XC2-package-dist.zip` anywhere (491.7 MB; the game itself is unpacked next to it, about 30 GB).
-2. Run `xc2-launcher.exe`.
-3. **Game files**: pick the folder that holds `exefs/` and `romfs/`, or press `.nup` and pick a package; then
-   press **Use these game files**.
-4. **Set up** — 8–15 minutes. It recompiles the game's own code from your dump (537 translation units), links
-   it, translates about 12,150 shader programs and collects the few that exist in no file. The step list and the
-   log below it move the whole time; a slower machine takes longer, and it is not hung.
-5. **Play**. The first launch after that compiles GPU pipelines for about 20 seconds, once per driver.
-
-DLC is picked up from the dump automatically; saves land in `save/` next to the launcher. The launcher's own
-program files live in `app/` — the first run moves them there, and an update swaps `app/` as a whole; everything
-outside it (`save/`, `mods/`, `shader_cache/`, `build/`, `game/`, `work/`, `setup/`, the `.ini` files) is
-yours, and no update touches it. The folder is self-contained in the file sense — setup writes
-`exefs`/`romfs`/`dlc` and the launcher writes `save_dir = save`, all relative to it, so moving or renaming
-it moves the game, its saves and `app/` together. It still holds your own dump; that is what makes it run.
-Everything below is the source path — clone and build it yourself.
+If you hit a build or runtime failure, check [Common failures](#common-failures) below and [TROUBLESHOOTING.md](TROUBLESHOOTING.md). For architectural background on Apple Silicon memory constraints and M1–M5 status, see [ARM64.md](ARM64.md).
 
 ## Before you start
 
-| you need | why |
+| Requirement | Notes |
 |---|---|
-| **your own dump of the 3.0.1 program** (ExeFS + romfs) | nothing is distributed with this repository |
-| Windows 10/11 x64, a Vulkan 1.3 GPU, 16 GB of RAM | the runtime renders through Vulkan |
-| about 60 GB of free disk | 25.6 GB of romfs, the rest for the build |
-| the toolchain | VS Build Tools, LLVM/clang-cl, CMake + Ninja, .NET 10 SDK, Vulkan SDK, Python 3.12, **PowerShell 7** |
+| **Your own retail 3.0.1 dump** (`exefs/` + `romfs/`, or `.nup` unpacked via `tools/analysis/nup_extract.py`) | Zero game code, assets, or keys ship with this repository. Read-only `romfs/` is ~25.6 GB; DLC is optional |
+| **Arm64 host OS** | Apple Silicon **macOS** (with MoltenVK) or **Linux Arm64** (Vulkan 1.3 driver / Mesa) |
+| **Memory & disk** | 16 GB+ RAM recommended; keep ~60 GB free for `romfs/` plus locally generated C++/objects and shader cache |
+| **Toolchain** | `cmake` >= 3.25, C++20 compiler (`clang++` recommended, or `g++`), `python3` >= 3.12, `patch`, `pkg-config`, and Make/Ninja |
 
-Put the tools on `PATH`, or write a script that does and point `XC2_ENV` at it.
+---
 
-## 1. Clone, and get the recompiler
+## Path A: Install from the Arm64 CI Toolkit (Recommended)
 
-```powershell
-git clone https://github.com/weile10000/xc2-ns2-recomp.git
-cd xc2-ns2-recomp
-git clone https://github.com/drakolordx7/nxrecomp.git third_party/nxrecomp
+The CI artifact (`xc2-arm64-tools-macos-arm64` or `xc2-arm64-tools-linux-arm64`) bundles the prebuilt `.NET 10` `spirv_harness` shader translator, runtime sources, setup script, and cache tools.
+
+### 1. Download and verify the toolkit
+
+Download the matching archive from [branch CI](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64), verify its SHA-256 digest, and extract it:
+
+```bash
+shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256
+kit=$(mktemp -d)
+tar -xzf xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$kit"
 ```
 
-## 2. Drop your dump in place
+### 2. Install host Vulkan and media dependencies
 
-```
-xc2\game\xc2ns301\   main, sdk, subsdk0, subsdk1, subsdk2, subsdk3, rtld, main.npdm
-```
+* **macOS (Apple Silicon)**:
+  ```bash
+  brew install molten-vk vulkan-loader vulkan-validationlayers pkgconf dav1d libvorbis libogg
+  export VK_DRIVER_FILES="$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')"
+  export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib"
+  ```
+* **Linux Arm64 (Ubuntu / Debian)**:
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y pkg-config libdav1d-dev libvorbis-dev libogg-dev \
+      libvulkan1 mesa-vulkan-drivers \
+      libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
+  ```
 
-The romfs stays wherever you keep it; the launcher reads it from `NXRT_FS_ROMFS`.
+### 3. Install and prepare shaders
 
-## 3. Source dependencies (once)
+Using absolute paths to your target install directory (`XC2_INSTALL`) and extracted 3.0.1 dump (`XC2_EXEFS`, `XC2_ROMFS`):
 
-The graphics shell links an ASTC transcoder:
-
-```powershell
-pwsh -File third_party\fefw-recomp\tools\textures\scripts\fetch_third_party.ps1
-```
-
-Nothing else is configured by hand: the link step in section 4 configures its own CMake project. The two runtime
-builds below are only for the runtime's tests and for `build-census.ps1` - skip them if all you want is to play.
-Pass the compilers explicitly, or a `clang.exe` on `PATH` wins over `clang-cl` and the build dies on MSVC-only flags.
-
-```powershell
-cmake -S third_party/fefw-recomp/runtime -B third_party/fefw-recomp/build/runtime-gfx `
-      -G Ninja -DCMAKE_BUILD_TYPE=Release -DNXRT_BUILD_GFX=ON -DNXRT_BUILD_GAMES=OFF -DNXRT_BUILD_TESTS=OFF `
-      -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
-cmake --build third_party/fefw-recomp/build/runtime-gfx --target nxrt nxrt_gfx
-
-cmake -S third_party/fefw-recomp/runtime -B third_party/fefw-recomp/build/xc2-game-probe `
-      -G Ninja -DCMAKE_BUILD_TYPE=Release -DNXRT_BUILD_GFX=ON -DNXRT_BUILD_GAMES=ON `
-      -DNXRT_TEST_GAME=xc2ns2 -DNXRT_BUILD_TESTS=OFF `
-      -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
-cmake --build third_party/fefw-recomp/build/xc2-game-probe `
-      --target nxrt_game_xc2ns2_core nxrt_game_xc2ns2_data
+```bash
+python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 \
+    --install "$XC2_INSTALL" \
+    --exefs "$XC2_EXEFS" \
+    --romfs "$XC2_ROMFS"
 ```
 
-`-DNXRT_BUILD_GAMES=ON` is required for the second configure: without it CMake builds only the built-in test game.
+This creates a local Python virtualenv, fetches and patches `nxrecomp`, lifts and compiles the 7 modules into `xc2_boot`, extracts & translates **12,132** archive shaders from `bf2.ard` / `ndsr.pck`, and launches headless prefill to collect the **5** runtime-generated shaders (**12,137** total). Stop prefill with `Ctrl+C` once instructed; you can resume shader preparation any time with `--prepare-cache --install "$XC2_INSTALL"`.
 
-## 4. Lift, then link the release split
+### 4. Launch
 
-```powershell
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
-    -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
-    -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
-.\tools\build\build-release.ps1
+```bash
+"$XC2_INSTALL/xc2-play"
 ```
 
-`build-release.ps1` writes `xc2\build\release`: `xc2_rt.dll` (the runtime), the Zig-linked `xc2_boot.exe`, the DLL's
-linker map and the guest-name sidecar. Zig must be on `PATH` or in `%XC2_ZIG%`, and `VCPKG_ROOT` must point at a vcpkg
-with `libvpx` and `libvorbis` - the build refuses to produce a DLL without them, because a runtime without vorbis
-freezes the second cutscene of a pair (2026-11-30).
+Passes `--gfx window` by default (use `--gfx headless` for headless testing). Saves land in `$XC2_INSTALL/save/` and logs in `$XC2_INSTALL/logs/player.log`.
 
-## 5. Play
+---
 
-```powershell
-.\tools\run\play-301.cmd -60
+## Path B: Build & Verify from Source
+
+Keep all build directories outside the repository checkout (for example inside `mktemp -d`):
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+python3 -m venv "$out/venv"
+source "$out/venv/bin/activate"
+
+# 1. Run the full lift, runtime, audio, media, input & Vulkan test suite
+cmake -S "$repo/xc2/tests/lift" -B "$out/lift" -DCMAKE_CXX_COMPILER=clang++ \
+    -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_MEDIA=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON
+python -m pip install -r "$out/lift/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
+cmake --build "$out/lift" --parallel
+ctest --test-dir "$out/lift" --output-on-failure
+
+# 2. Build and install the seven-module player from your 3.0.1 ExeFS
+cmake -S "$repo/xc2/recomp" -B "$out/recomp" -DXC2_EXEFS="$XC2_EXEFS"
+cmake --build "$out/recomp" --target xc2_boot --parallel
+cmake --install "$out/recomp" --prefix "$XC2_INSTALL"
 ```
 
-The first launch compiles pipelines: about 22 seconds with no frame, then it never happens again. Logs land in
-`work\logs\play-301-<time>.log`.
+See [BUILD.md](BUILD.md) for building `spirv_harness` (`.NET 10` SDK) and regenerating the shader cache manually.
+
+---
 
 ## Common failures
 
-| symptom | cause |
+| Symptom | Cause & Fix |
 |---|---|
-| `missing module: ...\main` | the dump is not in `xc2\game\xc2ns301\`, or you passed a relative `-Exefs` from another directory |
-| `no python` | Python is not on `PATH` and `XC2_PYTHON` is unset |
-| `ForEach-Object : ... -Parallel` | you are on Windows PowerShell 5.1; use `pwsh` (PowerShell 7) |
-| `missing ...\nxrt_game_xc2ns2_core.lib` | step 3's second `cmake` block was skipped |
-| the log has no `hook` lines at all | `xc2/sites/` is missing (it ships with the repository) |
-| `ExeFS not found` | same as the first row |
-| the window opens and closes | read the log: a missing romfs path (`NXRT_FS_ROMFS`) is the usual cause |
-| 30 fps | add `-60`; the default is the game's 30 Hz step |
+| `No MoltenVK ICD / Vulkan loader found` on macOS | Export `VK_DRIVER_FILES` and `DYLD_FALLBACK_LIBRARY_PATH` (including `vulkan-validationlayers` if validation is enabled) in your shell |
+| `ModuleNotFoundError: No module named 'capstone'` or `'lz4'` | Install `requirements.txt` from `_deps/xc2_nxrecomp-src/recomp/requirements.txt` inside the active Python environment |
+| `Missing dav1d / vorbis / ogg` during CMake configure | Install `pkg-config`/`pkgconf` + `dav1d`, `libvorbis`, and `libogg` development packages |
+| CMake complains SDL3 found no Linux video backend | Install X11 or Wayland dev headers (`libx11-dev ...`), or configure headless with `-DSDL_UNIX_CONSOLE_BUILD=ON` / `-DNXRT_BUILD_GRAPHICS=OFF` |
+| Missing `NXRT_FS_ROMFS` / immediate exit | Pass `--romfs <dir>` or verify `$XC2_INSTALL/romfs` contains `bf2.ard` and `bf2.arh` |
+| Black title screen or missing effects | Shader cache stopped at archive-only (**12,132** or **12,104**); run `--prepare-cache` so all **12,137** shaders (including the 5 runtime-generated blocks) are present |
 
 ## Where to go next
 
-- [docs/BUILD.md](BUILD.md) — the full build, including how to rebuild the shader cache
-- [docs/COMPATIBILITY.md](COMPATIBILITY.md) — measured frame rates and the known issues
-- [docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md) — it builds and runs but the screen is wrong, the driver crashes, or the frame rate is off
-- [docs/ENVIRONMENT.md](ENVIRONMENT.md) — the toolchain in detail, and the pitfalls
+* [ARM64.md](ARM64.md) — M1–M5 status and the Apple Silicon Option 1 VA layout decision
+* [BUILD.md](BUILD.md) — Full Arm64 build and shader pipeline reference
+* [COMPATIBILITY.md](COMPATIBILITY.md) — macOS & Linux Arm64 platform support matrix and known limits
+* [ENVIRONMENT.md](ENVIRONMENT.md) — Toolchains, environment variables, and diagnostic switches
+* [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — Runtime log inspection, MoltenVK validation, and device diagnostics

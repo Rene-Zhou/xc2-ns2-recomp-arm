@@ -1,140 +1,66 @@
 # Working on this repository
 
-A note for whoever is reading the code next — a person, or an assistant with no memory of the last session.
-It says what the project is, what must not break, and where to look. Everything else is in [docs/](docs/).
+Guidance for human developers and coding agents working on this Arm64-only fork of *Xenoblade Chronicles 2 – Nintendo Switch 2 Edition* (retail 3.0.1).
 
-## What this is
+## What this repository is
 
-Static recompilation of *Xenoblade Chronicles 2 — Nintendo Switch 2 Edition* (retail 3.0.1) to native Windows
-and Vulkan. The game's NSO modules are lifted to C++ by [nxrecomp](https://github.com/drakolordx7/nxrecomp) and
-linked against the runtime in `third_party/fefw-recomp`, which replays the game's NVN/NVN2 command stream on
-Vulkan. It is not an emulator: there is no interpretation at run time.
+This fork (`Rene-Zhou/xc2-ns2-recomp-arm`, branch `port/arm64`) statically recompiles the Switch 2 Edition 3.0.1 NSO modules to run natively on **Apple Silicon (macOS)** and **Linux Arm64** over Vulkan 1.3 / MoltenVK. It is not an emulator: [nxrecomp](https://github.com/drakolordx7/nxrecomp) lifts the seven ARM64 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) ahead of time into C++, and the POSIX/Arm64 runtime in `third_party/fefw-recomp/` replays Horizon OS calls and NVN/NVN2 command buffers on Vulkan.
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the picture; [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) has
-the measured frame rates and the known issues.
+Legacy Windows reference files (`xc2/src/xc2_boot.cpp`, `launcher/`, `tools/build/`, `tools/run/*.cmd`, `xc2/release/`) remain temporarily in-tree only as a hook/behavior reference during retail 3.0.1 Arm64 bring-up. New features, fixes, CI, and documentation target **Apple Silicon** and **Linux Arm64** exclusively.
+
+See [docs/ARM64.md](docs/ARM64.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [STATUS.md](STATUS.md) for current design and verification status.
 
 ## Ground rules
 
-These are not style preferences. Each one exists because breaking it cost a session.
+1. **No game data, ever.** Never commit NSO modules, RomFS archives/files, cryptographic keys, lifted game C++, shader caches, or anything derived from the game's own assets (including hand-edited game shaders or `patch` lines in `xc2/sites/`). Rule of thumb: *if it cannot be reconstructed without the user's game files, it does not belong in git.* See [docs/INVARIANTS.md](docs/INVARIANTS.md).
+2. **The shader cache is append-only.** Never delete or rebuild a working cache from scratch. `spirv.preload.pack` is loaded before loose `.spv` files, so a stale pack masks updated shaders. A complete retail 3.0.1 cache contains **12,137** translated shaders: **12,132** translated from archive blocks (12,126 embedded groups + 28 in `ndsr.pck` = 12,154 blocks) plus **5** runtime-built shaders captured via `NXRT_NVN_DUMP_MISSING`. Never add the 12 unreferenced `ndsr.pck` compute control variants.
+3. **Single game instance managed by the operator.** `xc2-play` / `xc2_setup.py` share an advisory instance lock (`setup/prepare-cache.lock`). Automation must not forcibly kill or restart a running operator session.
+4. **Out-of-tree builds and clean root layout.** Keep all build directories, virtualenvs, downloads, and temporary test artifacts outside the repository checkout (e.g. `mktemp -d` or external paths). `python3 tools/ci/check_invariants.py` enforces a fixed set of top-level directories and files.
+5. **Never push upstream or leak local paths.** Only push to `origin` when requested; never push to upstream `weile10000`. Keep personal/absolute machine paths out of tracked files, commit messages, and PR descriptions.
 
-1. **No game data, ever.** No NSO modules, no romfs, no keys, no lifted C++, no shader cache, and nothing
-   derived from the game's own assets (a hand-edited shader counts — it is still the game's code). The rule of
-   thumb: *if it cannot be reconstructed without the game files, it does not belong here.* CI checks the
-   obvious cases; `docs/INVARIANTS.md` has the reasoning.
-2. **The shader cache is append-only.** Never rebuild or delete it. It holds 21,171 translated programs, and
-   `spirv.preload.pack` is read before the loose `.spv` files, so a stale pack silently wins over an edited
-   shader. If you change a shader patch, run `tools\build\patch-shaders.ps1 -Check` and expect exit 0.
-   **A cache built from the romfs alone is never complete:** the archive yields 12,154 blocks (12,126 embedded
-   groups + 28 in `ndsr.pck`), 12,132 of them translate, and 5 more exist in no file at all — the game builds
-   them at run time, so they only arrive through `NXRT_NVN_DUMP_MISSING`. A fresh install therefore ends at
-   **12,137**, which is what a complete cache has; a cache of 12,104 renders a black title screen. Any new build,
-   package or setup path must run the archive scan **and** the prefill; see handover 139 for the chain and the
-   checklist. `ndsr.pck` also names 12 compute variants in its control table — those are never dispatched (zero
-   hits in 8,502 docked and 2,184 handheld requests, measured 2026-11-19), so no setup path may add them; handover
-   163 has the numbers.
-3. **The game runs in one instance, started by the operator.** Automation must not terminate or restart it.
-   Reading logs and snapshots at any time is fine. After it exits, the next launch waits about 25 seconds.
-4. **Absolute paths in scripts and commands.** Relative paths break as soon as the working directory moves,
-   and several build scripts change directory part-way through.
+## Repository layout
 
-## Layout
-
-The checkout holds only what cannot be rebuilt elsewhere. Everything heavy has one home outside it, reached by a
-junction, so no script has to know about a second copy:
-
-| path | what |
+| Path | Contents |
 |---|---|
-| `xc2\` | the game-specific half: `src`, `sites`, `tests`, the release CMake project, the module table |
-| `tools\` | `build` (build and package), `run` (start the game), `shader` (cache and patches), `analysis`, `ci` (the gates), `setup` |
-| `launcher\` | the launcher sources; its built exe is what `make-package.ps1` copies |
-| `config\` | the machine-readable settings table (`keys.tsv`) and the undocumented backlog |
-| `docs\`, `licenses\`, `third_party\` | reference, licences, upstream code |
-| `work\` → external `work` dir (junction) | logs, screenshots, scratch |
-| `xc2\game\` → external `exefs` dir (junction) | the user's own dump; `xc2\build\boot\game\*` likewise for romfs and DLC |
+| `xc2/` | Game-specific Arm64 port: `src/` (`xc2_boot_posix.cpp`, `xc2_sdk_boot.h`, Opus/audio shims), `sites/` (hook addresses), `recomp/` (7-module build), `tests/` (lift/runtime CTest suite) |
+| `third_party/fefw-recomp/` | Vendored Switch runtime and NVN → Vulkan replay (`runtime/platform/posix/` holds the macOS & Linux Arm64 implementation) |
+| `tools/` | `setup/` (`xc2_setup.py`), `shader/` (packager & cache builders), `lifter/` (`nxrecomp` Arm64 patches), `mods/`, `ci/` (repo checks), `tests/` |
+| `config/` | Runtime configuration schema (`keys.tsv`) and default install template (`nxrt.ini.in`) |
+| `docs/` | Public guides (`ARM64.md`, `QUICKSTART.md`, `BUILD.md`, `COMPATIBILITY.md`, `ARCHITECTURE.md`, `ENVIRONMENT.md`, `TROUBLESHOOTING.md`, `SETTINGS.md`, `INVARIANTS.md`, `MEDIA.md`, `MODS.md`) |
 
-`python tools/ci/check_invariants.py` fails when a new top-level entry appears, so the shape above is a rule and not
-a habit. The rules that go with it:
+## Build and test (Apple Silicon & Linux Arm64)
 
-1. **One entry point per intent**: `tools/build/build*.ps1`, `tools/run/play*.cmd`, `tools/build/make-package.ps1`.
-   A new script is a subcommand of one of them, not a new name at the root.
-2. **Directory names carry no date and no version.** Versions go in arguments, file names or `build.json`.
-3. **One-off scripts never go in `tools\`.** Keep them outside the repository (e.g. an external archive directory); `tools\` is for what the next person uses.
-4. **Data has one physical copy.** The junctions above are the only second names for it.
-5. **Build outputs stay out of the checkout**: `xc2\build\` holds `boot` (runtime cwd and shader cache), `301`,
-   `census`, `release` — four directories, nothing else.
+```bash
+# Host ABI & exclusive atomic check
+out=$(mktemp -d)
+libs=()
+if [[ $(uname -s) == Linux ]]; then libs+=(-latomic); fi
+clang++ -std=c++20 -Ithird_party/fefw-recomp/recomp/include \
+  xc2/tests/host_abi.cpp xc2/src/rt_stub.cpp "${libs[@]}" -o "$out/xc2-host-abi" && "$out/xc2-host-abi"
 
-## Build and run
-
-Use the [Arm64 guide](docs/ARM64.md) for the Linux and Apple Silicon builds, local installation and native CI. The PowerShell commands below reproduce the Windows reference build.
-
-[docs/QUICKSTART.md](docs/QUICKSTART.md) is the five-step version with the failures people actually hit.
-[docs/BUILD.md](docs/BUILD.md) is the full build, including the shader cache.
-
-```powershell
-pwsh -File third_party\fefw-recomp\tools\textures\scripts\fetch_third_party.ps1   # once
-# two cmake configures, see QUICKSTART section 3
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
-    -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
-    -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
-.\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe -> xc2\build\release
-.\tools\run\play-301.cmd -60
+# Full lift, POSIX runtime, and Vulkan/MoltenVK CTest suite
+python3 -m venv "$out/venv" && source "$out/venv/bin/activate"
+cmake -S xc2/tests/lift -B "$out/lift" -DCMAKE_CXX_COMPILER=clang++ \
+  -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_MEDIA=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON
+python -m pip install -r "$out/lift/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
+cmake --build "$out/lift" --parallel
+ctest --test-dir "$out/lift" --output-on-failure
 ```
 
-## Where to look
+On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the three Vulkan rendering tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`) run with Khronos validation enabled. See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
-| question | file |
-|---|---|
-| how does the lift, the runtime and the shader pipeline fit together | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| what runs, what does not, how fast | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
-| it builds but the screen is wrong, or the driver crashes | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
-| the toolchain, and the switches that print diagnostics | [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) |
-| the rules, and why they exist | [docs/INVARIANTS.md](docs/INVARIANTS.md) |
-| how films are decoded and why the end-of-stream protocol looks inverted | [docs/MEDIA.md](docs/MEDIA.md) |
-| the mod path: asset catalog (M0), what a mod may replace, where its tools and output live | [tools/mods/README.md](tools/mods/README.md) and [docs/MODS.md](docs/MODS.md) |
-| the hook sites the lifter uses | [xc2/sites/README.md](xc2/sites/README.md) |
-| third-party components and their licences | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+## Before committing or opening a PR
 
-## Before you open a pull request
+Run all repository hygiene checks and Python tests:
 
-```powershell
-python tools/ci/check_links.py          # every relative link resolves
-python tools/ci/check_invariants.py     # no private paths, no game data, ASCII build inputs
+```bash
+git diff --check
+python3 tools/ci/check_links.py
+python3 tools/ci/check_invariants.py
+python3 tools/ci/config_table.py --check
+python3 tools/ci/check_play_settings.py
+python3 tools/ci/check_install_template.py
+python3 -m unittest discover -s tools/tests -p "test_*.py" -v
 ```
 
-The second one also runs as a git hook (`pwsh -File tools/ci/install-git-hooks.ps1` installs it) and in CI.
-If you change a file under `third_party/fefw-recomp/`, add the change to that directory's `MODIFICATIONS.md`
-— GPL-3.0 requires a modification notice.
-
-**The prose is public too, and the checks above never see it.** Commit messages and the PR body are read by
-people who do not have this machine: no `docs/internal/`, no `work/` paths, no absolute paths, and no
-"prerequisite that lives outside the repository" — if the build needs a file that is not in the tree, script it
-or say plainly that it is a known limitation.
-
-A PR body is not a file you can edit: change it through the API, then **read it back and scan it**. A local copy
-that looks right proves nothing.
-
-## If you have the maintainer's local tree (`docs/internal/`)
-
-This repository is developed alongside git-ignored local notes: `docs/internal/` holds the working state, the
-decision log, and round-by-round history, while `work/` holds logs and scratch.
-
-**Mandatory cross-session protocol (applies to every harness/agent, even if started mid-conversation without an onboarding prompt):**
-
-1. **At session start**: read `docs/internal/AGENTS.md` and `docs/internal/STATE.md` (and any parent workspace onboarding card reported below), then run:
-
-```powershell
-pwsh -File tools/agent-brief.ps1
-```
-
-   Do **not** scan all of `docs/internal/handover/` upfront — grep only inside `docs/internal/handover/` when needed. Full maintainer rules live in `docs/internal/AGENTS.md`.
-
-2. **Before finishing any code/doc task**: follow the closeout checklist in `docs/internal/AGENTS.md`:
-   - Overwrite `docs/internal/STATE.md` (current status, verified facts, next steps)
-   - Append newly settled decisions with `§` numbers to `docs/internal/DECISIONS.md`
-   - Write `docs/internal/handover/NN-<date>-<topic>.md` and update `docs/internal/handover/_index.json`
-   - Update any external onboarding card (keeping its hardlink to the maintenance copy intact if used) and run external maintenance sync if configured
-   - Run the closeout verification & commit tracked files cleanly by path:
-
-```powershell
-pwsh -File tools/agent-brief.ps1 -VerifyCloseout
-```
+If you modify any file under `third_party/fefw-recomp/`, add a dated summary line at the top of [third_party/fefw-recomp/MODIFICATIONS.md](third_party/fefw-recomp/MODIFICATIONS.md) as required by GPL-3.0.

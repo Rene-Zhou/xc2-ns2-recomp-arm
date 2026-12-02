@@ -1,141 +1,115 @@
-# Environment and toolchain
+# Environment and Toolchain (Arm64)
 
-Everything needed to lift, compile and run the game on Windows. Run
-`pwsh -NoProfile -File tools\setup\check-env.ps1` first: it reports what is missing and can fill in the Python
-packages the lifter needs.
+Everything needed to lift, compile, package, and diagnose *Xenoblade Chronicles 2 – Nintendo Switch 2 Edition* (3.0.1) on **Apple Silicon (`macos-arm64`)** and **Linux Arm64 (`linux-arm64`)**.
 
-## 1. Host toolchain
+---
 
-Put these on `PATH`, or point `XC2_ENV` at a script that does it (the build scripts dot-source that script):
+## 1. Host Toolchains
 
-| tool | used for |
-|---|---|
-| CMake 3.28+ | configuring `third_party/fefw-recomp/build/runtime-gfx` |
-| Ninja | the CMake generator |
-| LLVM / `clang-cl` 18+ | compiling the lifted C++ (`llvm-objdump`, `llvm-mc`, `llvm-cxxfilt` come along) |
-| MSVC 14.4x + Windows SDK 10.0.2xxxx | headers and libraries `clang-cl` links against |
-| Vulkan SDK 1.4+ | `glslc`, `spirv-as`, `spirv-dis`, `spirv-val`, validation layers |
-| .NET SDK 10 | the Ampere shader front end |
-| Python 3.12 | the lifter and the analysis tools |
-| NASM, Rust/cargo | only some upstream pieces |
-| Git | obviously |
+### Apple Silicon (`macos-arm64`)
 
-```powershell
-$env:XC2_ENV = '<path to your env script>.ps1'     # optional, if the tools are not on PATH
+* **Xcode Command Line Tools / AppleClang** (`clang++` with C++20 support)
+* **CMake** (>= 3.25) and **Ninja** / GNU Make
+* **Python** (>= 3.12)
+* **Homebrew packages**:
+  ```bash
+  brew install molten-vk vulkan-loader vulkan-validationlayers pkgconf dav1d libvorbis libogg
+  ```
+* **.NET 10 SDK** *(only required when building `tools/shader` / `spirv_harness` from source)*
+
+Export Vulkan / MoltenVK environment variables in shells running `xc2_boot`, `xc2-play`, or `ctest`:
+
+```bash
+export VK_DRIVER_FILES="$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')"
+export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib"
+
+# Add Khronos validation layer when debugging graphics or running Vulkan CTest:
+export VK_LAYER_PATH="$(brew --prefix vulkan-validationlayers)/share/vulkan/explicit_layer.d"
+export VK_LOADER_DEBUG=error,warn
 ```
 
-## 2. Python packages
+### Linux Arm64 (`linux-arm64`)
 
-| package | needed by |
+* **Clang** (`clang++` tested in CI) or **GCC** (`g++`) with C++20 support + `libatomic`
+* **CMake** (>= 3.25), **Ninja** / Make, `patch`, `python3` (>= 3.12)
+* **Ubuntu / Debian packages**:
+  ```bash
+  sudo apt-get install -y pkg-config libdav1d-dev libvorbis-dev libogg-dev \
+      libvulkan1 mesa-vulkan-drivers \
+      libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
+  ```
+  *(On headless CI without X11/Wayland, configure with `-DSDL_UNIX_CONSOLE_BUILD=ON` or `-DNXRT_BUILD_GRAPHICS=OFF`, and point `VK_DRIVER_FILES` at `/usr/share/vulkan/icd.d/lvp_icd*.json` for `lavapipe` software rendering.)*
+* **.NET 10 SDK** *(optional; only to build `tools/shader` from source)*
+
+---
+
+## 2. Python Packages
+
+| Package | Needed by |
 |---|---|
-| `lz4` | the lifter: NSO LZ4 segments (`nxrecomp/nso.py`) |
-| `capstone` 5.0.9 exactly | the lifter: jump-table disassembly (`nxrecomp/jumptables.py`) |
-| `unicorn` | the upstream differential oracle (optional) |
-| `zstandard` | `tools/analysis/nup_extract.py` (zstd records in a `.nup`) |
-| `pyelftools` | only the upstream survey tools (optional) |
-| `torch` + `transformers` + `av` | only the optional voice tools in `tools/voice/` (see below) |
+| `lz4`, `capstone` | `nxrecomp` NSO/jump-table lifting (`pip install -r _deps/xc2_nxrecomp-src/recomp/requirements.txt`) |
+| `ziglang==0.14.1` | Synthetic AArch64 ELF test fixture in `xc2/tests/lift` (`zig cc`) |
+| `zstandard` | Compressed `.nup` extraction (`tools/analysis/nup_extract.py`) |
+| `torch`, `transformers`, `av` | Optional local ASR subtitle tools (`tools/voice/`; see [VOICE-SUBTITLES.md](VOICE-SUBTITLES.md)) |
 
-`tools\setup\check-env.ps1` installs `lz4`/`capstone`/`unicorn` for you if it can find them locally.
-`ModuleNotFoundError: No module named 'lz4'` (from `nso_info`) or `'capstone'` (from `jumptables`) means the
-environment is incomplete.
+---
 
-The project's own tools do **not** need them: `nso_seg.py` carries a pure-Python LZ4 block decoder and
-`symat.py` reads the NSO header directly.
+## 3. Data & Output Layout (Never Committed)
 
-### Optional: the voice tools
-
-`tools/voice/` is a self-contained toolkit for building pure-JSON subtitle packs from your own local copy of
-the game audio. Nothing in the runtime depends on it, and the repository ships no transcripts, audio or packs.
-See `docs/VOICE-SUBTITLES.md` for the pack format.
-
-The transcription scripts need a PyTorch environment with a GPU backend and a speech-recognition model that
-you supply yourself; they are not part of the default setup:
-
-| what | how |
+| Path / Variable | Purpose |
 |---|---|
-| `transcribe_voices_rocm.py` / `transcribe_voices_qwen3.py` | any CUDA or ROCm PyTorch environment with `transformers` and `av` |
-| `--model` | a local directory (or Hub id) holding a compatible ASR model, e.g. `<path-to-your-asr-model>` |
-| `--romfs` | the same 3.0.1 romfs as the runtime; the audio is read in place, never copied |
+| `XC2_EXEFS` / `--exefs` | Extracted 3.0.1 ExeFS directory (`main`, `sdk`, `subsdk0..3`, `rtld`, `main.npdm`) |
+| `XC2_ROMFS` / `--romfs` / `NXRT_FS_ROMFS` | Extracted 3.0.1 RomFS (~25.6 GB: `bf2.ard`, `bf2.arh`, `stream/`) |
+| `NXRT_AOC_DIR` | Optional add-on content directory |
+| `NXRT_NVN_SHADER_CACHE` | Translated `.spv` and `spirv.preload.pack` directory (append-only) |
+| `NXRT_FS_SAVE_DIR` | Save directory (defaults to `<install>/save` when launched via `xc2-play`) |
+| `NXRT_INI` | Override path to `nxrt.ini` |
 
-If `torch` is missing you get `ModuleNotFoundError: No module named 'torch'`; that only affects these
-optional tools, so the build and the runtime keep working.
+Keep all CMake builds, downloads, and temporary test directories **outside the repository checkout** (e.g. `mktemp -d`).
 
-## 3. Build and run
+---
 
-| what | command | measured |
-|---|---|---|
-| the runtime | `cmake --build third_party/fefw-recomp/build/runtime-gfx --target nxrt nxrt_gfx` | a few seconds for one file |
-| lift | `tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib` | lift 13 s for `main`; longer for the rest |
-| link | `tools\build\build-release.ps1` | `xc2_rt.dll` ~25 s, exe ~1 min, 135 MB |
-| play | `tools\run\play-301.cmd -60` | cold start 2–3 s to the title applet |
+## 4. Analysis Tools
 
-The install path links the release split, so a checkout and a package run the same program. `build-boot.ps1` (the
-monolithic exe) is still there for `build-census.ps1` and for a linker map that covers lifted code.
-
-## 4. Data layout (read-only, never committed)
-
-| path | what | size |
-|---|---|---|
-| `xc2\game\xc2ns301\` | the 3.0.1 ExeFS: `main`, `sdk`, `subsdk0..3`, `rtld`, `main.npdm` | 17 MB |
-| `<your romfs 3.0.1>\` | `bf2.ard`, `bf2.arh`, `stream\` — `NXRT_FS_ROMFS` at run time | 25.6 GB |
-| `<your dlc>\` | optional add-on content — `NXRT_AOC_DIR` | — |
-| `xc2\build\boot\shader_cache\` | the translated shaders (`spirv\<hash>.spv`) | — |
-| `<install>\save\` (or `%APPDATA%\MPRRecomp\save` when `[fs] save_dir` is unset) | save data | 1.1 MB |
-| `work\` | scratch: dumps, logs, analysis output | git-ignored |
-
-## 5. Tools
-
-| task | tool |
+| Task | Tool |
 |---|---|
-| environment check | `tools\setup\check-env.ps1` |
-| address → symbol | `tools\analysis\symat.py --dump <module>` |
-| disassemble a range | `tools\analysis\dis.py <start> <stop>` |
-| NSO → segments | `tools\analysis\nso_seg.py <module>` |
-| `.nup` list / verify / unpack | `tools\analysis\nup_extract.py --list / --verify / --pkg N --out DIR` |
-| pull a file out of `bf2.ard` | `tools\analysis\ard_get.py` |
-| find / read bdat tables | `bdat_scan.py`, `bdat_table.py`, `bdat_cols.py` |
-| patch one instruction (diagnostic) | `patch <addr> <orig> <new>` in `xc2\build\sites-<module>.txt`, then delete `.base` and re-lift |
-| log a function's arguments | `entryhook` + `NXRT_DEBUG_ENTRY` |
-| dump memory at a crash | `[debug] dump_ptrs` / `dump_at` |
-| replay phase timings | `[nvn] replay_stats = 60` + `tools\analysis\replay_stats.py` |
-| GPU pass timings | `[prof] gpu_passes = 1` |
-| launch logs and session census | `work\logs\`, `tools\analysis\session_census.py` |
+| `.nup` list / verify / unpack | `python3 tools/analysis/nup_extract.py --list / --verify / --pkg N --out DIR` |
+| Address → symbol | `python3 tools/analysis/symat.py --dump <module>` |
+| NSO segment table | `python3 tools/analysis/nso_seg.py <module>` |
+| Read `bf2.ard` entries | `python3 tools/analysis/ard_get.py` |
+| Inspect replay timing logs | `python3 tools/analysis/replay_stats.py` |
+| Session census / trace summaries | `python3 tools/analysis/session_census.py` |
 
-## 6. Diagnostics
+---
 
-Every switch lives in `nxrt.ini` next to the executable (or as an `NXRT_*` environment variable, which wins).
+## 5. Runtime Switches & Diagnostics
 
-| switch | what it prints |
+All runtime switches live in `nxrt.ini` next to the player working directory, or as `NXRT_*` environment variables (which take precedence over `nxrt.ini`). See [SETTINGS.md](SETTINGS.md) for the full schema.
+
+| Switch | Effect |
 |---|---|
-| `[gfx] validation = 1` | the Vulkan validation layer's complaints, with VUIDs. **Start here for anything that looks wrong on screen**: it is the only thing that says which call the driver rejected |
-| `[gfx] log_fps = 1` | one line per second: mean/1% low/worst frame time, plus the GPU time of the present pass. A present pass of 0 ms with a black screen means the GPU is not doing the work |
-| `[nvn] replay_stats = 60` | the replay phase breakdown every 60 frames (draw setup, call, out, per-phase µs). `tools/analysis/replay_stats.py` reads these lines |
-| `[prof] gpu_passes = 1` | GPU time per render pass and per non-pass operation (feedback copies, gaps, memory writes) |
-| `[nvn] fb_debug = 1` | why a sampler binding is or is not treated as a self-sampled attachment |
-| `[nvn] gpl = 0` | turns off `VK_EXT_graphics_pipeline_library`. **The first thing to try if the device is lost** (`vkQueueSubmit2` returning -4, a TDR in the event log) |
-| `[nvn] async_submit = 0` | serialises submissions; narrows down a hang that only happens with several frames in flight |
-| `[debug] dump_ptrs` / `dump_at` | dumps memory at a crash |
+| `[gfx] validation = 1` (`NXRT_GFX_VALIDATION=1`) | Enables Vulkan/MoltenVK validation layers and prints VUIDs. **First step for any rendering issue** |
+| `[gfx] log_fps = 1` | Logs per-second mean / 1% low / worst frame times and present pass GPU time |
+| `[nvn] replay_stats = 60` | Prints replay phase breakdown every 60 frames |
+| `[nvn] gpl = 0` | Disables `VK_EXT_graphics_pipeline_library` (first workaround to try on driver/device-lost faults) |
+| `[nvn] async_submit = 0` | Serializes Vulkan submissions to isolate multi-frame sync issues |
+| `[memory] heap_section = 0` | Selects private anonymous memory instead of `mach_vm_remap`/`memfd_create` shared heap views |
+| `XC2_301_VAMM=1` | Enables the `sdk+0x16dcc0` `VammManager` initializer hook |
+| `XC2_301_BOOTPARAM=1` | Writes adopted main-thread handle into the 3.0.1 boot parameter block (`sdk+0x170030`) |
+| `NXRT_NVN_DUMP_MISSING=<dir>` | Captures missing runtime-generated shader blocks during prefill |
 
-The log names the device's capabilities once, near the top:
+The top of `player.log` logs Vulkan device capabilities once at startup:
 
-```
-gfx: features: geometry 1 float64 1 ... hostMemImport 1 pushDesc 1 uboRobustness 0
-gfx: swapchain 2560x1440, 4 images, format 64, color space 1000104008 (hdr10), present mode fifo
+```text
+gfx: features: geometry 0 float64 0 ... hostMemImport 0 pushDesc 1 uboRobustness 0
+gfx: swapchain 1280x720, 3 images, format 44, color space 0, present mode fifo
 ```
 
-If a line there says a feature is 0 that you expect to be 1, that is the first thing to look at.
+---
 
-## 7. Pitfalls
+## 6. Pitfalls
 
-1. `xc2\build\*.txt` must stay **pure ASCII** (the lifter reads those tables as ANSI).
-2. After editing `sites-<module>.txt`, delete `xc2\build\lift\<module>\.base`, or the lift is not redone
-   (freshness is judged by the ExeFS mtime only).
-3. `build.ps1 -LiftOnly` stops after the lift; the link is `build-release.ps1`.
-4. Wait about 25 s after the game exits before starting it again; a fast relaunch hits
-   `MapViewOfFileEx error 487` and the game asserts.
-5. The game is single-instance: linking while it runs fails with `permission denied`.
-6. `snap_d*` files survive across runs — delete them before taking measurements.
-7. Do not set `[gfx] present_mode = mailbox`: this HDR surface does not support it and it silently degrades.
-8. A `shot_frames` step of 1 drops the frame rate to about 4 fps; use `trace_frame` for per-frame timing.
-9. Shader patch installation must also drop `spirv.preload.pack`: the pack is read before loose `.spv` files and
-   shadows an edited one.
+1. **Pure-ASCII site tables**: `xc2/sites/*.txt` and `xc2/build/sites-*.txt` must remain pure ASCII; after editing a site table, remove the `.base` stamp in the build directory so `nxrecomp` re-lifts that module.
+2. **Stale `spirv.preload.pack`**: `spirv.preload.pack` is read before loose `.spv` files; any shader patch/rebuild must refresh or drop `spirv.preload.pack` via `tools/shader/cache/pack.py`.
+3. **Apple Silicon alias window**: Never ignore `alias_size()` diagnostics on macOS — see [ARM64.md](ARM64.md) for Option 1 VA constraints.
+4. **Do not break the single-instance lock**: `xc2-play` and `xc2_setup.py` hold `setup/prepare-cache.lock` across the install directory.

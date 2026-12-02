@@ -164,9 +164,9 @@ cmake --install "$out/recomp" --prefix "$XC2_INSTALL"
 
 | Category | Documents |
 |---|---|
-| **Arm64 Guide & Status** | [docs/ARM64.md](docs/ARM64.md) · [STATUS.md](STATUS.md) |
-| **Architecture & Systems** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/SETTINGS.md](docs/SETTINGS.md) · [docs/MEDIA.md](docs/MEDIA.md) · [docs/MODS.md](docs/MODS.md) |
-| **Governance** | [docs/INVARIANTS.md](docs/INVARIANTS.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| **Getting Started & Status** | [docs/QUICKSTART.md](docs/QUICKSTART.md) · [docs/BUILD.md](docs/BUILD.md) · [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) · [docs/ARM64.md](docs/ARM64.md) · [STATUS.md](STATUS.md) · [CHANGELOG.md](CHANGELOG.md) |
+| **Architecture & Diagnostics** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) · [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [docs/SETTINGS.md](docs/SETTINGS.md) · [docs/MEDIA.md](docs/MEDIA.md) · [docs/MODS.md](docs/MODS.md) |
+| **Governance & Contributing** | [docs/INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 
 ---
 

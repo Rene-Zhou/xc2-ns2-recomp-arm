@@ -1,53 +1,50 @@
 # Contributing
 
+Contributions targeting **Apple Silicon (`macos-arm64`)** and **Linux Arm64 (`linux-arm64`)** are welcome.
+
 ## Reporting a problem
 
-Open an issue with:
+When opening an issue on [GitHub Issues](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/issues), please include:
 
-- the build you ran (the release tag or the commit),
-- your GPU, driver and Windows version,
-- the log from `work\logs\` (one file per launch, written by `tools\run\play-301.cmd`; it is timestamped so it
-  survives the next start),
-- and, if the problem is visual, the area of the game and what you expected to see.
+* The commit SHA or CI `xc2-arm64-tools` build you ran.
+* Your hardware and OS (`macOS` version + Apple Silicon chip, or Linux distro + kernel + Vulkan driver / Mesa version).
+* The player log (`logs/player.log` or the file passed to `--log`).
+* For rendering bugs, rerun with `[gfx] validation = 1` in `nxrt.ini` (or `NXRT_GFX_VALIDATION=1`) and attach the Vulkan/MoltenVK validation messages along with the scene/area and expected output.
 
-If you can, say whether the problem also happens with `[dlss] upscaler = taau` and with
-`[gfx] window_width/height` set to 1280x720 — that separates renderer problems from upscaler problems.
+Do **not** attach game dumps, lifted game C++ files, `.spv` caches, or cryptographic keys to issues or pull requests.
 
-## Building
+## Building and testing locally
 
-See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM clang-cl, CMake, Ninja,
-.NET SDK, Vulkan SDK, Python 3.12), your own game dump in `xc2/game/`, then
+See [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/BUILD.md](docs/BUILD.md) for full setup instructions. Always keep CMake build trees outside the repository checkout (for example inside `mktemp -d`).
 
-```powershell
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
-    -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
-    -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib      # lift the seven modules
-.\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe (the split a package ships)
+```bash
+out=$(mktemp -d)
+python3 -m venv "$out/venv" && source "$out/venv/bin/activate"
+cmake -S xc2/tests/lift -B "$out/lift" -DCMAKE_CXX_COMPILER=clang++ \
+  -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_MEDIA=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON
+python -m pip install -r "$out/lift/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
+cmake --build "$out/lift" --parallel
+ctest --test-dir "$out/lift" --output-on-failure
 ```
 
-## Before you open a pull request
+## Before opening a pull request
 
-- Read [docs/INVARIANTS.md](docs/INVARIANTS.md) — the three rules above all else.
-- Keep the guest data out of the diff. Nothing under `xc2/game/` may be committed.
-- If you change a shader patch, run `tools\build\patch-shaders.ps1 -Check` and make sure it exits 0.
-- If you change a file under `third_party/fefw-recomp/`, add the change to that directory's
-  `MODIFICATIONS.md` (GPL-3.0 requires a modification notice).
-- If you add or change runtime config keys (`config_get_*`), F1 settings (`play_config.cpp`), or `config/nxrt.ini.in`,
-  update `config/keys.tsv`, regenerate `CONFIG.md` with `python tools/ci/config_table.py --emit`, and run the local CI
-  checks (`check_invariants.py`, `check_links.py`, `config_table.py --check`, `check_play_settings.py`,
-  `check_install_template.py`, plus `python -m unittest discover -s tools/tests -p "test_*.py" -v`).
-- For pre-release versions (`0.x`), tag releases as **pre-release** and publish a `SHA256SUMS` table for all attached
-  zip/tarball assets alongside the release notes.
-- Say which build you tested on, and what you measured. Numbers with a scene and a build are worth more than
-  "it feels faster".
+* Read [docs/INVARIANTS.md](docs/INVARIANTS.md) and ensure no game data, keys, site `patch` lines, or personal/absolute paths appear in code or prose.
+* Document any modification under `third_party/fefw-recomp/` in [third_party/fefw-recomp/MODIFICATIONS.md](third_party/fefw-recomp/MODIFICATIONS.md) (required by GPL-3.0).
+* Run all repository checks cleanly:
 
-## AI assistance
+```bash
+git diff --check
+python3 tools/ci/check_links.py
+python3 tools/ci/check_invariants.py
+python3 tools/ci/config_table.py --check
+python3 tools/ci/check_play_settings.py
+python3 tools/ci/check_install_template.py
+python3 -m unittest discover -s tools/tests -p "test_*.py" -v
+```
 
-The maintainer works with an AI pair-programmer (credited in the README). Issues and pull requests may be
-answered with its help; every reply is reviewed before it is posted, and the maintainer stands behind its content.
+* Report exact tested platform, environment, and observed results rather than unverified assumptions.
 
 ## Licence
 
-The project is **GPL-3.0-or-later**; by contributing you agree to license your work under the same terms.
-Third-party components keep their own licences — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
-`third_party/fefw-recomp/MODIFICATIONS.md`.
+Project code is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). By contributing, you agree to license your changes under the same terms. Third-party components retain their respective licences; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
