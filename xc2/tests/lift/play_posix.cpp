@@ -70,6 +70,20 @@ bool draw_overlay(gfx::Renderer& renderer) {
     });
     gfx::FrameInfo frame;
     if (!renderer.begin_frame(&frame)) return false;
+    // The overlay loads the scene color. Start with black on the fresh offscreen image.
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = frame.view;
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.clearValue.color = {{0.f, 0.f, 0.f, 1.f}};
+    VkRenderingInfo scene{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    scene.renderArea.extent = frame.extent;
+    scene.layerCount = 1;
+    scene.colorAttachmentCount = 1;
+    scene.pColorAttachments = &color;
+    vkCmdBeginRendering(frame.cmd, &scene);
+    vkCmdEndRendering(frame.cmd);
     std::vector<uint8_t> pixels;
     uint32_t w = 0, h = 0;
     renderer.capture_next_frame(&pixels, &w, &h);
@@ -146,7 +160,9 @@ int main() {
     auto device = gfx::Device::create(desc, &error);
     if (!device) {
         std::fprintf(stderr, "%s\n", error.c_str());
-        return error.starts_with("no Vulkan physical device") ? 77 : 1;
+        if (error.starts_with("no Vulkan loader") || error.starts_with("no Vulkan physical device") ||
+            error.find("VK_ERROR_INCOMPATIBLE_DRIVER") != std::string::npos) return 77;
+        return 1;
     }
     if (!device->validation_enabled()) return fail("Khronos validation layer is required");
     if (!platform::init({.gamepads = true, .video = false})) return fail(SDL_GetError());

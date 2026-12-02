@@ -61,10 +61,13 @@ string(JSON sdk GET "${lock}" toolchain dotnet version)
 file(WRITE "${stage}/global.json" "{\"sdk\":{\"version\":\"${sdk}\",\"rollForward\":\"disable\"}}\n")
 set(publish "${CMAKE_CURRENT_BINARY_DIR}/publish")
 set(manifest "${CMAKE_CURRENT_BINARY_DIR}/published-files.txt")
+# MSBuild resolves relative project references from the physical working directory.
+# Use the same paths for restore and publish when the build is under a symlink.
+file(REAL_PATH "${ryubing_SOURCE_DIR}/src" ryu_src)
 add_custom_command(OUTPUT "${publish}/spirv_harness" "${manifest}"
-    COMMAND "${dotnet}" publish "${stage}/harness/SpirvHarness.csproj"
+    COMMAND "${dotnet}" publish harness/SpirvHarness.csproj
         -c Release -r "${XC2_SHADER_RID}" --self-contained true --output "${publish}"
-        "-p:ArmPackageManifest=${manifest}" "-p:RyuSrc=${ryubing_SOURCE_DIR}/src/" "-p:PatchPython=${Python3_EXECUTABLE}" -p:DebugType=None -p:DebugSymbols=false
+        "-p:ArmPackageManifest=${manifest}" "-p:RyuSrc=${ryu_src}/" "-p:PatchPython=${Python3_EXECUTABLE}" -p:DebugType=None -p:DebugSymbols=false
     WORKING_DIRECTORY "${stage}"
     DEPENDS ${deps} "${lock_file}" VERBATIM)
 add_custom_target(shader_tools ALL DEPENDS "${publish}/spirv_harness" "${manifest}")
