@@ -1,7 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-02: POSIX write-watch stores 128-bit MurmurHash3 digests in sparse 64-page chunks. Texture and pool scans read contiguous armed pages together and retry unreadable spans one page at a time.
 - 2026-12-02: The POSIX heap shares anonymous pages through Mach VM remaps on macOS and a memfd on Linux. The existing `[memory] heap_section` setting can select a private anonymous heap on either host.
-
 - 2026-12-02: Darwin executables reserve the fixed guest layout in a zero-fill Mach-O segment. Released mappings regain anonymous, inaccessible backing. GetInfo and mapping consumers use the actual size of the 39-bit alias window.
 
 - 2026-12-01: The native shader cache validates candidate pack frames before promotion and preserves records available only in the active pack. Corrupt packed SPIR-V falls back to loose data when available.
