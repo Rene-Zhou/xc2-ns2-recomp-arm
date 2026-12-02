@@ -159,6 +159,13 @@ if(TARGET nxrt_shader_cache)
 endif()
 
 if(NXRT_BUILD_GRAPHICS)
+    add_executable(xc2_play_posix_test play_posix.cpp)
+    target_link_libraries(xc2_play_posix_test PRIVATE nxrt_play)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/play-settings")
+    add_test(NAME play_posix COMMAND xc2_play_posix_test)
+    set_tests_properties(play_posix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/play-settings")
+
     target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_graphics)
     target_compile_definitions(nxrt_memory_svc_test PRIVATE TEST_WRITE_WATCH)
     add_executable(nxrt_texture_tests "${runtime_tests}/test_main.cpp" texture_codec.cpp

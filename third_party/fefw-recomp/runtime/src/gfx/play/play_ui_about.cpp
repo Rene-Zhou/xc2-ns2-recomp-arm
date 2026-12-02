@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The About page of the F1 settings menu (play_ui.h draw_about_page): which build this is and where the files in use are. Every path is a
 // read-only text field, so it can be selected and copied.
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include "../../diag/executable_path.h"
 
 #include <cctype>
 #include <cfloat>
@@ -34,10 +31,7 @@ std::string absolute(const std::string& path) {
 }
 
 std::string exe_folder() {
-    char buf[MAX_PATH * 2] = {};
-    const DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof buf));
-    if (n == 0 || n >= sizeof buf) return {};
-    return fs::path(buf).parent_path().string();
+    return fs::path(nxrt::detail::executable_path()).parent_path().string();
 }
 
 bool exists(const std::string& path) {

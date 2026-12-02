@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-02: Ported the ImGui Vulkan overlay, performance HUD and SDL play-mode settings and input pump to macOS and Linux. POSIX graphics builds link the pinned ImGui backend.
 - 2026-12-02: RomFS native-to-UTF-8 conversion on POSIX accepts empty paths, matching Windows.
 - 2026-12-02: Log, fatal, network and miscellaneous service tests use guest memory for 39-bit HIPC buffer descriptors.
 - 2026-12-02: Darwin builds probe `__NXRT_GUEST` linker options (including `-no_huge` and default segment protection with startup `mprotect(..., PROT_NONE)`) at configure time and fall back to runtime `vm_allocate` when rejected by the host toolchain or kernel.
