@@ -73,10 +73,12 @@ struct UploadAlloc {
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 
+struct StagedPools;
 struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
+    std::shared_ptr<StagedPools> staged;  // allocated only if this recording touches a shadow
     // Host-visible memory valid until the submission has completed: small per-draw data (support buffer, driver constants,
     // inline uniform data). align is a power of two.
     UploadAlloc upload(VkDeviceSize size, VkDeviceSize align);
@@ -139,12 +141,20 @@ struct BufRef {
 // The buffer and offset of `size` bytes at a GPU address. When the address is in no pool (or size runs past the pool), ok is
 // false and the buffer is the dummy buffer (a zeroed 64 KiB buffer) so the draw can go on; this is logged once per address.
 BufRef resolve_buffer(uint64_t gpu_address, uint64_t size);
+inline uint64_t uniform_binding_bytes(uint64_t declared) {
+    return !declared || declared >= 65536 - 64 ? 65536 : declared + 64;
+}
 VkBuffer dummy_buffer();
 // The last 32 bytes of the dummy buffer hold the default of an unset vertex attribute: float (0,0,0,1) and integer (0,0,0,1).
 constexpr VkDeviceSize kDummyAttrFloatOffset = 65504, kDummyAttrIntOffset = 65520;
 uint64_t pool_imports();          // statistics
 // Called from destroy_pool_gpu on the render thread.
 void pool_gpu_destroy(PoolGpu* p);
+Frame* recording_frame();  // null outside the render thread's recording callback
+bool staged_publish_aliases(Frame& f);  // after the replay operation which recorded a write
+void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region);
+void staged_upload(Frame& f);
+void staged_readback(Frame& f);
 void pool_shutdown();             // destroys every imported pool still alive and the dummy buffer (device idle)
 // Device-local copies of pool pages (S38, [nvn] pool_mirror). resolve_read is resolve_buffer for data draws only read (vertex and index
 // buffers, uniform blocks): it gives the device-local copy when every page of the range is current there, else the pool. The replay calls

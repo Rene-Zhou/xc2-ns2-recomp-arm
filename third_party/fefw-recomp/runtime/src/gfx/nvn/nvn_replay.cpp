@@ -2810,8 +2810,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         // 48 bytes (three rows), and a binding of exactly 48 makes robustBufferAccess return zeros for that row:
                         // gl_Position.w becomes 0, the caster collapses, the cascade maps stay empty and the sun leaks through the
                         // roof (HANDOVER 28.9). Bind the block plus one matrix row of slack, taken from the same pool bytes.
-                        constexpr VkDeviceSize kBlockSlack = 64;
-                        const VkDeviceSize want = std::min<VkDeviceSize>((bind.size ? bind.size : 65536) + kBlockSlack, 65536);
+                        const VkDeviceSize want = uniform_binding_bytes(bind.size);
                         bool bound_tsr = false;
                         if (br.ok && tsr && ufs == 1.0f) {
                             Texture* dtex = S.depth_tex.get();
@@ -5896,7 +5895,7 @@ void do_draw_indirect(const P_DrawIndirect& p) {
     const uint64_t n_cmds = p.multi && p.count_address ? std::max<uint64_t>(1, p.max_count) : 1;
     BufRef ib = held_or_pool(p.indirect_address, (p.stride ? static_cast<uint64_t>(p.stride) : cmd_size) * (n_cmds - 1) + cmd_size, kOutIndirect, false);
     if (indexed) {
-        BufRef xb = resolve_buffer(p.index_address, 4);
+        BufRef xb = resolve_buffer(p.index_address, 0);   // indirect arguments can select any index in the bound range
         bind_index_buffer_cached(xb.buffer, xb.offset, vk_index_type(static_cast<int>(p.type)));
     }
     if (p.multi && p.count_address) {
@@ -6532,6 +6531,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     const uint64_t row_blocks = (rw + bw - 1) / bw;
     const uint64_t row_bytes = row_blocks * bpb;
     const uint64_t stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : row_bytes;
+    if (!stride || !bpb) return;
     c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
     c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh) : 0;
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
@@ -6540,9 +6540,17 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     c.imageExtent = {rw, rh, rd};
     if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = tex_layers(t); c.imageExtent.depth = 1; }
     if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
-    const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
+    const uint64_t rows = (rh + bh - 1) / bh;
+    const uint64_t slice_rows = c.bufferImageHeight ? (c.bufferImageHeight + bh - 1) / bh : rows;
+    const uint64_t slices = static_cast<uint64_t>(c.imageExtent.depth) * c.imageSubresource.layerCount;
+    if (!rows || !slices || !row_bytes || !slice_rows ||
+        slices - 1 > ((UINT64_MAX - row_bytes) / stride) / slice_rows) return;
+    const uint64_t preceding_rows = (slices - 1) * slice_rows;
+    if (rows - 1 > (UINT64_MAX - row_bytes) / stride - preceding_rows) return;
+    const uint64_t buf_bytes = stride * (preceding_rows + rows - 1) + row_bytes;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
+    if (!br.ok) return;
     c.bufferOffset = br.offset;
     if (to_texture) {
         tex_ensure_current(t, *F);
@@ -6555,7 +6563,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
-        gpu_wrote(p.address, stride * ((rh + bh - 1) / bh) * rd, kWriteImageCopy);
+        gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
     }
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
@@ -6892,6 +6900,8 @@ void run_list(const CmdList& list, int depth) {
                         if (S.stage[st] != ns) { same = false; S.stage[st] = ns; }
                     }
                 }
+                if ((p.stages & (1u << kGeometry)) && S.stage[kGeometry] && !device().features().geometry_shader)
+                    log_once("geometryShader", "Guest bound a geometry shader on a device without geometryShader");
                 if (g_trace && (p.stages & (1u << kCompute))) {
                     g_cs_missing = (p.program && !p.program->stage[kCompute]) ? std::string(p.program->missing) : std::string();
                     if (!g_cs_missing.empty()) TRACE("bind program: compute block(s) %s not in the shader cache", g_cs_missing.c_str());
@@ -7053,6 +7063,8 @@ void run_list(const CmdList& list, int depth) {
                 if (check_same) { ++g_rs.binds; if (raw_same(g_raw_state[0], r.payload<P_RawState>().bytes)) { ++g_rs.binds_same; if (sb_on) break; } }
                 g_dirty |= kPipe;
                 NVNcolorState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.color = decode(&st);
+                if (S.color.logic_op != 0 && S.color.logic_op != NVN_LOGIC_OP_COPY && !device().features().logic_op)
+                    log_once("logicOp", "Guest requested a non-COPY logic operation on a device without logicOp");
                 break;
             }
             case Op::BindChannelMask: {
@@ -7513,7 +7525,8 @@ void run_list(const CmdList& list, int depth) {
                             static_cast<unsigned long long>(S.xfb[0].size));
                 TRACE("%s control %llx", op_name(r.op()), static_cast<unsigned long long>(p.address));
                 if (!device().features().transform_feedback) {
-                    note_unsupported("transform feedback (the device has no VK_EXT_transform_feedback)");
+                    if (r.op() == Op::BeginXfb)
+                        note_unsupported("guest began transform feedback on a device without transformFeedback");
                     break;
                 }
                 if (r.op() == Op::BeginXfb) {
@@ -7539,10 +7552,39 @@ void run_list(const CmdList& list, int depth) {
             }
             default: note_unsupported(op_name(r.op())); break;
         }
+        if (F->staged && staged_publish_aliases(*F)) {
+            // A cached writable binding must be reported again if another draw writes it.
+            g_dirty |= kDesc;
+            ++g_bind_gen;
+        }
     }
 }
 
 }  // namespace
+
+// Transfers between overlapping pool chunks have to run in command order. A bind may
+// discover the overlap inside a dynamic rendering instance. Keep the bound graphics state
+// in the same command buffer and reopen its attachments with LOAD after the transfer.
+void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region) {
+    const bool rendering = F == &f && P.open;
+    const bool feedback = rendering && g_xfb_began;
+    if (rendering) {
+        xfb_end_in_pass();
+        vkCmdEndRendering(f.cb);
+        P.open = false;
+    }
+    memory_barrier(f.cb);
+    vkCmdCopyBuffer(f.cb, src, dst, 1, &region);
+    memory_barrier(f.cb);
+    if (rendering) {
+        ensure_pass(P.depth_ro, true, P.depth_general, P.color_general, P.color_feedback);
+        if (feedback) {
+            const VkDeviceSize off = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
+            vkCmdBeginTransformFeedbackEXT(f.cb, 0, 1, &g_xfb_counter.buffer, &off);
+            g_xfb_began = true;
+        }
+    }
+}
 
 // [display] unpaced_loading (default on): the limiter stops waiting while the game loads, since its loading code advances once per
 // presented frame. Loading = presented frames with fewer than 16 draws (boot's black screen draws 3: exposure, bloom, tone map; the

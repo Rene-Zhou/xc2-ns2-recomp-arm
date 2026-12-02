@@ -147,6 +147,7 @@ struct Gpu {
 };
 
 Gpu* g = nullptr;
+thread_local Frame* g_recording_frame = nullptr;
 void flush_batch();   // [nvn] submit_batch, below
 std::mutex g_install_mu;
 
@@ -663,6 +664,7 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 }
 
 // ---- general helpers ---------------------------------------------------------------------------------------------------
+Frame* recording_frame() { return g_recording_frame; }
 bool on_render_thread() { return g && std::this_thread::get_id() == g->tid; }
 gfx::Device& device() { return *g->dev; }
 VkDevice vkdev() { return g->dev->device(); }
@@ -926,14 +928,19 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.timed = true;
         s.cpu_t0 = ft::now_ns();
     }
+    Frame* previous = g_recording_frame;
+    g_recording_frame = &f;
+    auto clear_frame = on_exit([previous] { g_recording_frame = previous; });
     bool aborted = false;
     try {
         test_throw(g_test_records);
         record(f);
+        if (f.staged) staged_publish_aliases(f);
     } catch (const std::exception& e) {
         // An empty command buffer still signals the serial, so every wait for it (fences, the game's syncs, slot reuse) returns.
         NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
                 static_cast<unsigned long long>(serial), e.what());
+        f.staged.reset();
         replay_abort_submit();
         vkResetCommandPool(g->dev->device(), s.pool, 0);
         s.pro_next = 0;
@@ -944,11 +951,22 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.gp_labels.clear();
         aborted = true;
     }
+    if (f.staged) {
+        VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &host;
+        vkCmdPipelineBarrier2(s.cb, &dep);
+    }
     if (g->gpool && !aborted) gpass_stamp(f, "tail", 0);
     if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
     vkEndCommandBuffer(s.cb);
     s.pro_final = end_prologue(s);
-    if (!unsignalled) {
+    if (!unsignalled && !f.staged) {
         s.serial = serial;
         g->submitted = serial;
         g->last_submitted.store(serial);
@@ -958,7 +976,9 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
         return serial;
     }
-    flush_batch();      // debug path: submitted on its own, after everything recorded before it, signalling nothing
+    // A staged submission publishes guest memory before its public serial can signal.
+    // This also serializes reuse of persistently mapped shadows across split/batched work.
+    flush_batch();
     VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
     uint32_t ncb = 0;
     if (s.pro_final) cbi[ncb++].commandBuffer = s.pro_final;
@@ -972,15 +992,47 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         const uint64_t tl = nxrt::hitch_ticks();
         std::unique_lock<std::mutex> lk(g->dev->queue_mutex());
         nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
-        r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
-        if (r == VK_SUCCESS) vkQueueWaitIdle(g->dev->queue());   // nothing else tells when it is done
-        else {
+        r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+        if (f.staged && r == VK_SUCCESS) {
+            r = vkQueueWaitIdle(g->dev->queue());
             lk.unlock();
-            g->dev->note_device_lost(r, "nvn sync submit(vkQueueSubmit2)");
+            if (r == VK_SUCCESS) staged_upload(f);
+            lk.lock();
+        }
+        if (r == VK_SUCCESS) r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
+        if (r == VK_SUCCESS) r = vkQueueWaitIdle(g->dev->queue());
+        lk.unlock();
+        if (f.staged && r == VK_SUCCESS) staged_readback(f);
+        if (r != VK_SUCCESS) {
+            NXLOG_E(kTag, "synchronous NVN submission failed (%d)", static_cast<int>(r));
+            g->dev->note_device_lost(r, "nvn synchronous submission");
+        }
+        if (f.staged && !unsignalled && !g->dev->device_lost()) {
+            // Even if the driver rejected this submit, retire its serial after all
+            // earlier work. A guest fence waiting on a dropped submit must wake.
+            if (r != VK_SUCCESS) {
+                std::lock_guard<std::mutex> queue_lock(g->dev->queue_mutex());
+                r = vkQueueWaitIdle(g->dev->queue());
+            }
+            if (r == VK_SUCCESS) {
+                VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                signal.semaphore = g->timeline;
+                signal.value = serial;
+                r = vkSignalSemaphore(g->dev->device(), &signal);
+            }
+            if (r != VK_SUCCESS) g->dev->note_device_lost(r, "nvn staged completion");
         }
     }
+    if (!unsignalled) {
+        s.serial = serial;
+        g->submitted = g->flushed = serial;
+        g->last_submitted.store(serial);
+        g->flushed_pub.store(serial);
+        after_flush(serial);
+        g->ctr.submits.fetch_add(1);
+    }
     g->recording = 0;
-    s.serial = 0;
+    if (unsignalled) s.serial = 0;
     return serial;
 }
 
@@ -990,7 +1042,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
 // recorded. The command buffer recorded so far goes to the queue on its own (no signal: the frame's serial is signalled by its last part),
 // and the recording continues in a fresh one that starts with a full memory barrier, so everything the earlier part wrote is visible to it.
 bool split_flush(Frame& f) {
-    if (!g || !f.slot || f.cb == VK_NULL_HANDLE || g->dev->device_lost()) return false;
+    if (!g || !f.slot || f.cb == VK_NULL_HANDLE || g->dev->device_lost() || f.staged) return false;
     Slot* s = static_cast<Slot*>(f.slot);
     flush_batch();                          // anything queued before this goes first (one queue: submission order is the order here)
     if (g->dev->device_lost()) return false;

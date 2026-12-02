@@ -64,6 +64,7 @@ struct DeviceDesc {
     int validation = -1;                  // 1 on, 0 off, -1: [gfx] validation, default on in debug builds only
     std::string gpu;                      // override (see pick_gpu); empty: [gfx] gpu
     int headless = -1;                    // 1 no window/surface, 0 use the platform window, -1: [gfx] headless (env NXRT_GFX_HEADLESS)
+    bool allow_external_memory_host = true;   // tests can exercise the host-visible fallback
 };
 
 struct ValidationStats {

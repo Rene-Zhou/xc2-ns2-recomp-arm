@@ -1,5 +1,6 @@
 # Modifications to fefw-recomp
 
+- 2026-12-02: NVN memory pools use coherent mapped Vulkan buffers when host-pointer import is unavailable or refused. Replay reports unsupported logic operations, geometry shaders and transform feedback.
 - 2026-12-02: POSIX write-watch stores 128-bit MurmurHash3 digests in sparse 64-page chunks. Texture and pool scans read contiguous armed pages together and retry unreadable spans one page at a time.
 - 2026-12-02: The POSIX heap shares anonymous pages through Mach VM remaps on macOS and a memfd on Linux. The existing `[memory] heap_section` setting can select a private anonymous heap on either host.
 - 2026-12-02: Darwin executables reserve the fixed guest layout in a zero-fill Mach-O segment. Released mappings regain anonymous, inaccessible backing. GetInfo and mapping consumers use the actual size of the 39-bit alias window.
