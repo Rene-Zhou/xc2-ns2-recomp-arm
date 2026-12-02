@@ -7,6 +7,9 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
 #include <sys/event.h>
 #include <unistd.h>
 #endif
@@ -21,6 +24,14 @@ constexpr auto env_key = "NXRT_MEMORY_HEAP_SECTION";
 volatile uint32_t& word(uint64_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
 
 #ifdef __APPLE__
+bool in_guest_segment(uint64_t addr, uint64_t size) {
+    unsigned long length = 0;
+    const auto start = reinterpret_cast<uint64_t>(
+        getsegmentdata(&_mh_execute_header, "__NXRT_GUEST", &length));
+    return length == 0x1000000000ull && start == 0x7000000000ull + _dyld_get_image_vmaddr_slide(0)
+        && addr >= start && size <= length && addr - start <= length - size;
+}
+
 bool anonymous_mapping(uint64_t addr) {
     vm_address_t start = addr;
     vm_size_t size = 0;
@@ -75,11 +86,18 @@ bool shared_heap() {
     CHECK(mem::release_fixed(alias));
     CHECK(mem::heap_alias(0, granule, alias) == alias);
     CHECK(mem::heap_private_view(0, granule));
-    mem::shutdown(); // release live views and reseal the primary range
+    mem::shutdown(); // release the heap and its live views
     CHECK(!mem::heap_exists() && !mem::heap_has_section() && !mem::is_mapped(base, 1));
 #ifdef __APPLE__
+    constexpr auto size = 2 * granule;
     vm_address_t claim = mem::kHeapBase;
-    CHECK(vm_allocate(mach_task_self(), &claim, 2 * granule, VM_FLAGS_FIXED) == KERN_NO_SPACE);
+    const auto result = vm_allocate(mach_task_self(), &claim, size, VM_FLAGS_FIXED);
+    if (in_guest_segment(mem::kHeapBase, size)) {
+        CHECK(result == KERN_NO_SPACE);
+    } else {
+        CHECK(result == KERN_SUCCESS || result == KERN_NO_SPACE);
+        if (result == KERN_SUCCESS) CHECK(vm_deallocate(mach_task_self(), claim, size) == KERN_SUCCESS);
+    }
 #endif
     return true;
 }
