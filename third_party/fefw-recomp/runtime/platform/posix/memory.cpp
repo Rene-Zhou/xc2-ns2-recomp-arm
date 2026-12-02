@@ -65,13 +65,33 @@ int access(Prot p) {
 }
 
 #ifdef __APPLE__
-bool in_guest_segment(uint64_t addr, uint64_t bytes) {
+struct GuestSegment {
+    uint64_t start = 0;
+    uint64_t length = 0;
+    bool owned = false;
+};
+
+const GuestSegment& guest_segment() {
     // getsegmentdata returns the slid address in the loaded main executable.
     // Verify its identity before allowing MAP_FIXED to replace any pages.
-    static unsigned long length = 0;
-    static const auto start = reinterpret_cast<uint64_t>(getsegmentdata(&_mh_execute_header, "__NXRT_GUEST", &length));
-    static const bool owned = length == 0x1000000000ull && start == 0x7000000000ull + _dyld_get_image_vmaddr_slide(0);
-    return owned && addr >= start && bytes <= length && addr - start <= length - bytes;
+    static const GuestSegment seg = [] {
+        unsigned long length = 0;
+        const auto start = reinterpret_cast<uint64_t>(
+            getsegmentdata(&_mh_execute_header, "__NXRT_GUEST", &length));
+        const bool owned = length == 0x1000000000ull &&
+                           start == 0x7000000000ull + _dyld_get_image_vmaddr_slide(0);
+        if (owned) {
+            // Ensure untouched pages are PROT_NONE even when the linker emitted default rw protections.
+            (void)mprotect(reinterpret_cast<void*>(start), length, PROT_NONE);
+        }
+        return GuestSegment{start, length, owned};
+    }();
+    return seg;
+}
+
+bool in_guest_segment(uint64_t addr, uint64_t bytes) {
+    const auto& seg = guest_segment();
+    return seg.owned && addr >= seg.start && bytes <= seg.length && addr - seg.start <= seg.length - bytes;
 }
 
 // Called under lock. Include the host-page tail of a short reservation.
@@ -428,6 +448,9 @@ bool copy_to_guest(uint64_t addr, const void* src, size_t size) {
 bool init(const Config& cfg) {
     std::lock_guard guard(lock);
     if (ready) return true;
+#ifdef __APPLE__
+    (void)guest_segment();
+#endif
     if (cfg.reserve_regions) {
         if (!reserve(kStackBase, kStackSize)) {
             std::perror("nxrt: reserve guest stack at 0x7c00000000");

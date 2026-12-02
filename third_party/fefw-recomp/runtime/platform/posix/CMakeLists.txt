@@ -7,12 +7,109 @@ target_compile_features(nxrt_memory PUBLIC cxx_std_20)
 target_include_directories(nxrt_memory PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 
 if(APPLE)
-    target_sources(nxrt_memory PRIVATE ${nxrt_darwin_memory_sources})
-    # Pull the zero-fill section out of the static archive in every executable.
-    target_link_options(nxrt_memory INTERFACE
+    set(_nxrt_probe_src "${CMAKE_CURRENT_BINARY_DIR}/nxrt_guest_reserve_probe.cpp")
+    file(WRITE "${_nxrt_probe_src}" [=[
+#include <cstdint>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+#include <sys/mman.h>
+
+int main() {
+    unsigned long len = 0;
+    void* seg = getsegmentdata(&_mh_execute_header, "__NXRT_GUEST", &len);
+    const auto expected = 0x7000000000ull + static_cast<uint64_t>(_dyld_get_image_vmaddr_slide(0));
+    if (!seg || len != 0x1000000000ul || reinterpret_cast<uint64_t>(seg) != expected) return 2;
+    if (mprotect(seg, len, PROT_NONE) != 0) return 3;
+    void* p = mmap(reinterpret_cast<void*>(expected + 0x100000000ull), 0x4000,
+                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED) return 4;
+    *static_cast<volatile int*>(p) = 1;
+    return *static_cast<volatile int*>(p) == 1 ? 0 : 5;
+}
+]=])
+
+    set(_nxrt_guest_opts_no_huge_prot_none
+        "LINKER:-u,_nxrt_guest_reserve"
+        "LINKER:-no_huge"
+        "LINKER:-segaddr,__NXRT_GUEST,0x7000000000"
+        "LINKER:-segprot,__NXRT_GUEST,rw,-")
+    set(_nxrt_guest_opts_no_huge_default_prot
+        "LINKER:-u,_nxrt_guest_reserve"
+        "LINKER:-no_huge"
+        "LINKER:-segaddr,__NXRT_GUEST,0x7000000000")
+    set(_nxrt_guest_opts_prot_none
         "LINKER:-u,_nxrt_guest_reserve"
         "LINKER:-segaddr,__NXRT_GUEST,0x7000000000"
         "LINKER:-segprot,__NXRT_GUEST,rw,-")
+    set(_nxrt_guest_opts_default_prot
+        "LINKER:-u,_nxrt_guest_reserve"
+        "LINKER:-segaddr,__NXRT_GUEST,0x7000000000")
+
+    set(_nxrt_guest_winner "")
+    set(_nxrt_guest_bins "")
+
+    if(CMAKE_CROSSCOMPILING)
+        foreach(_name IN ITEMS no_huge_prot_none prot_none)
+            try_compile(NXRT_DARWIN_GUEST_SEG_COMPILE_${_name}
+                SOURCES "${_nxrt_probe_src}" "${nxrt_darwin_memory_sources}"
+                CXX_STANDARD 11
+                LINK_OPTIONS ${_nxrt_guest_opts_${_name}}
+                OUTPUT_VARIABLE _compile_out)
+            if(NXRT_DARWIN_GUEST_SEG_COMPILE_${_name})
+                set(_nxrt_guest_winner "${_name}")
+                break()
+            endif()
+        endforeach()
+    else()
+        set(_nxrt_first_built_bin "")
+        foreach(_name IN ITEMS no_huge_prot_none no_huge_default_prot prot_none default_prot)
+            set(_probe_bin "${CMAKE_CURRENT_BINARY_DIR}/nxrt_guest_reserve_probe_${_name}")
+            file(REMOVE "${_probe_bin}")
+            try_run(NXRT_DARWIN_GUEST_SEG_RUN_${_name} NXRT_DARWIN_GUEST_SEG_COMPILE_${_name}
+                SOURCES "${_nxrt_probe_src}" "${nxrt_darwin_memory_sources}"
+                CXX_STANDARD 11
+                LINK_OPTIONS ${_nxrt_guest_opts_${_name}}
+                COPY_FILE "${_probe_bin}"
+                COMPILE_OUTPUT_VARIABLE _compile_out
+                RUN_OUTPUT_VARIABLE _run_out)
+            if(EXISTS "${_probe_bin}")
+                list(APPEND _nxrt_guest_bins "${_probe_bin}")
+                if(NOT _nxrt_first_built_bin)
+                    set(_nxrt_first_built_bin "${_probe_bin}")
+                endif()
+            endif()
+            if(NXRT_DARWIN_GUEST_SEG_COMPILE_${_name} AND "${NXRT_DARWIN_GUEST_SEG_RUN_${_name}}" STREQUAL "0")
+                set(_nxrt_guest_winner "${_name}")
+                break()
+            endif()
+        endforeach()
+    endif()
+
+    if(_nxrt_guest_winner)
+        target_sources(nxrt_memory PRIVATE ${nxrt_darwin_memory_sources})
+        # Pull the zero-fill section out of the static archive in every executable.
+        target_link_options(nxrt_memory INTERFACE ${_nxrt_guest_opts_${_nxrt_guest_winner}})
+        message(STATUS "nxrt_memory: Darwin __NXRT_GUEST enabled (${_nxrt_guest_winner})")
+    else()
+        message(STATUS "nxrt_memory: Darwin __NXRT_GUEST disabled on this toolchain/OS; falling back to runtime vm_allocate")
+        if(NOT CMAKE_CROSSCOMPILING AND _nxrt_first_built_bin)
+            find_program(_nxrt_otool otool)
+            if(_nxrt_otool)
+                execute_process(
+                    COMMAND "${_nxrt_otool}" -l "${_nxrt_first_built_bin}"
+                    OUTPUT_VARIABLE _otool_out
+                    ERROR_QUIET)
+                string(REGEX MATCHALL "[^\n]*(cmd LC_SEGMENT_64|segname|vmaddr|vmsize|fileoff|filesize|maxprot|initprot|flags)[^\n]*" _seg_lines "${_otool_out}")
+                string(JOIN "\n" _seg_summary ${_seg_lines})
+                message(STATUS "nxrt_memory: probe Mach-O segments (${_nxrt_first_built_bin}):\n${_seg_summary}")
+            endif()
+        endif()
+    endif()
+
+    foreach(_bin IN LISTS _nxrt_guest_bins)
+        file(REMOVE "${_bin}")
+    endforeach()
 endif()
 
 add_library(nxrt_loader STATIC ${nxrt_loader_sources})
