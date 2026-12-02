@@ -692,6 +692,23 @@ void defer_destroy(std::function<void()> fn) {
     g_gauge_deferred.add(1);
 }
 
+void flush_deferred_destroys() {
+    if (!g || !on_render_thread()) return;
+    flush_batch();
+    if (!g->dev->device_lost()) g->dev->wait_idle();
+    // Idling waits for submitted work only. Keep resources referenced by the
+    // recording frame alive until its timeline serial completes.
+    const uint64_t done = g->dev->device_lost() ? UINT64_MAX : read_completed();
+    for (;;) {
+        drain_pending_destroy();
+        if (g->deferred.empty() || g->deferred.front().serial > done) break;
+        auto fn = std::move(g->deferred.front().fn);
+        g->deferred.pop_front();
+        g_gauge_deferred.sub(1);
+        fn();
+    }
+}
+
 void run_on_render_thread(const std::function<void()>& fn) {
     if (!g) return;
     if (on_render_thread()) {

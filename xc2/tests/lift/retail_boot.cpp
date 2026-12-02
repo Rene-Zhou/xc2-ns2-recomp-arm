@@ -36,6 +36,26 @@ bool check_main_hooks() {
     using nxrt::HookKind;
     if (mode == "defaults")
         return !nxrt::fn_lookup(main_base + 0xba1320) && !nxrt::hook_count_at(main_base + 0xb8eaa0, HookKind::Entry);
+    const auto cam_hook = main_base + 0xbbb0c0;
+    if (mode == "ultrawide" || mode == "tall") {
+        const bool tall = mode == "tall";
+        const int w = tall ? 1920 : 3840, h = tall ? 1200 : 1080;
+        const auto* dims = reinterpret_cast<const uint32_t*>(main_base + 0xc346cc);
+        if (dims[0] != w || dims[1] != h || nxrt::hook_count_at(cam_hook, HookKind::Entry) != 1) return false;
+        Ctx ctx{};
+        if (nx_hook_entry(&ctx, main_base + 0x8d9ce0) != 1 || ctx.x[0] != 2) return false;
+        const uint64_t camera = nxrt::mem::alloc_kernel(0x1000);
+        if (!camera) return false;
+        const uint64_t info = camera + 0x100;
+        *reinterpret_cast<uint64_t*>(camera + (tall ? 0x78 : 0x80)) = info;
+        auto& aspect = *reinterpret_cast<float*>(info + 0x200);
+        ctx.x[0] = camera;
+        aspect = 1.0f;
+        if (nx_hook_entry(&ctx, cam_hook) || aspect != 1.0f) return false;
+        aspect = 16.0f / 9;
+        return !nx_hook_entry(&ctx, cam_hook) && std::fabs(aspect - static_cast<float>(w) / h) < 1e-6f;
+    }
+    if (nxrt::hook_count_at(cam_hook, HookKind::Entry)) return false;
     if (nxrt::hook_count_at(main_base + 0xb8eaa0, HookKind::Entry) != (ini ? 1 : 0)) return false;
 
     Ctx c{};
@@ -196,7 +216,11 @@ int main(int argc, char** argv) {
         std::ofstream("custom.ini") << "[nvn]\ngob_switch1=0\npresent_interval_hz=60\n"
             "mirror_capture=off\n[process]\nprogram_id=123\n[fs]\nsave_dir=ini-save\nromfs=" << fs::absolute("ini-romfs").string()
             << "\n[xc2]\n" << (mode == "ini" ? "fps=120\nfps_interval=1\nnative_res=2\nnative_w=1920\nres_class=3\n"
+                                               : (mode == "tall" || mode == "ultrawide") ? "ultrawide=auto\n"
                                                : "fps=90\ncutscene_fps=30\nfps_follow=0\nnative_res=1\nres_class=1\nframe_boundary=0\n")
+            << (mode == "cli" ? "ultrawide=off\n" : "")
+            << "[gfx]\nwindow_width=" << (mode == "tall" ? 1920 : mode == "ini" ? 1280 : 5120)
+            << "\nwindow_height=" << (mode == "tall" ? 1200 : mode == "ini" ? 720 : 1440) << '\n'
             << "[dlss]\nupscaler=" << (mode == "ini" ? "spatial" : "taau") << '\n';
     }
     const FnEntry entry{rtld, guest_entry};

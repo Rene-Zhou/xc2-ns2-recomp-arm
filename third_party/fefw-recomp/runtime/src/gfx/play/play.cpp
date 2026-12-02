@@ -419,7 +419,18 @@ Game3dSettings hydrate_game3d_from_config() {
     else fv = "3.1";
     r.fsr_version = fv;
     r.sharpness = std::clamp(config_get_double("dlss", "sharpness", 0.5), 0.0, 1.0);
-    r.out_height = render_output_height();
+    {
+        std::string ores = config_get_str("am", "resolution", "");
+        const auto first = ores.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) ores.clear();
+        else ores = ores.substr(first, ores.find_last_not_of(" \t\r\n") - first + 1);
+        r.out_res = ores;
+    }
+    {
+        std::string uw = config_get_str("xc2", "ultrawide", "auto");
+        for (char& c : uw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        r.ultrawide = (uw == "off" || uw == "0" || uw == "false") ? "off" : "auto";
+    }
     std::string cap = config_get_str("nvn", "mirror_capture", "auto");
     for (char& c : cap) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     r.capture = cap == "auto" ? "auto" : (cap == "1" || cap == "on" || cap == "true" || cap == "yes") ? "on" : "off";
@@ -450,12 +461,23 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         if (!config_write("nvn", "mirror_capture", g3d.capture, &err)) NXLOG_W(kTag, "cannot persist [nvn] mirror_capture to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "mirror_capture -> %s saved to nxrt.ini (takes effect on restart)", g3d.capture.c_str());
     }
-    if (g3d.out_height != old_g.out_height && g3d.out_height >= 720) {   // the output resolution: what the game is told its TV is
-        char res[32];
-        std::snprintf(res, sizeof res, "%dx%d", g3d.out_height * 16 / 9, g3d.out_height);
+    if (g3d.out_res != old_g.out_res) {
         std::string err;
-        if (!config_write("am", "resolution", res, &err)) NXLOG_W(kTag, "cannot persist [am] resolution to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)", res);
+        bool saved = config_write("am", "resolution", g3d.out_res, &err);
+        int w = 0, h = 0;
+        if (saved && (g3d.out_res.empty() ||
+                      (std::sscanf(g3d.out_res.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240))) {
+            saved = config_write("gfx", "window_width", std::to_string(w), &err) &&
+                    config_write("gfx", "window_height", std::to_string(h), &err);
+        }
+        if (!saved) NXLOG_W(kTag, "cannot persist output resolution to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)",
+                     g3d.out_res.empty() ? "auto" : g3d.out_res.c_str());
+    }
+    if (g3d.ultrawide != old_g.ultrawide) {
+        std::string err;
+        if (!config_write("xc2", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc2] ultrawide to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "ultrawide -> %s saved to nxrt.ini (takes effect on restart)", g3d.ultrawide.c_str());
     }
     // The mode is stored as intent: the runtime derives the scales and the lock from it and [am] resolution at start-up
     // (nxrt/render_quality.h), so changing the output resolution here or in the launcher cannot leave the scales of another output.

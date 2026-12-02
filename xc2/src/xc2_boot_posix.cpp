@@ -13,6 +13,7 @@
 #include "nxrt/controller.h"
 #ifdef XC2_NATIVE_GRAPHICS
 #include "xc2_play_posix.h"
+#include <SDL3/SDL_video.h>
 #include "nxrt/gfx.h"
 #include "nxrt/extras.h"
 #include "nxrt/diag.h"
@@ -79,11 +80,26 @@ public:
         nxrt::nvn::set_device_initializer(initialize_guest_device);
     }
 
-    bool open_window() {
+    bool open_window(int& width, int& height) {
         xc2::play_posix::load();
         if (!nxrt::platform::init({.gamepads = true, .video = true})) return false;
         active_ = true;
-        if (!nxrt::platform::create_window({.title = "Xenoblade Chronicles 2"})) return false;
+        const auto display = nxrt::play::display();
+        nxrt::platform::WindowDesc window{.title = "Xenoblade Chronicles 2"};
+        if (width > 0 && height > 0) {
+            window.width = width;
+            window.height = height;
+        } else if (display.width >= 320 && display.height >= 240) {
+            window.width = display.width;
+            window.height = display.height;
+        } else {
+            SDL_Rect bounds{};
+            if (SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &bounds) && bounds.w >= 320 && bounds.h >= 240) {
+                window.height = std::min(bounds.h, 1440);
+                window.width = static_cast<int>(int64_t{bounds.w} * window.height / bounds.h);
+            }
+        }
+        if (!nxrt::platform::create_window(window)) return false;
         if (!create_device(false)) return false;
         std::string error;
         renderer_ = nxrt::gfx::Renderer::create(*device_, {}, &error);
@@ -92,6 +108,7 @@ public:
             return false;
         }
         play_started_ = play_session_.start(*device_, *renderer_);
+        nxrt::platform::pixel_size(&width, &height);
         if (!play_started_) NXLOG_E("boot", "Cannot start POSIX play session");
         return play_started_;
     }
@@ -281,9 +298,11 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         NXLOG_E("boot", "Missing lifted rtld entry");
         return 1;
     }
+    int window_w = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
+    int window_h = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
 #ifdef XC2_NATIVE_GRAPHICS
     PlayerGraphics graphics;
-    if (windowed && !graphics.open_window()) return 1;
+    if (windowed && !graphics.open_window(window_w, window_h)) return 1;
 #endif
     const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
     if (!main_handle) return 1;
@@ -297,7 +316,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         limiter = graphics.limiter();
         if (windowed) on_boundary = xc2::play_posix::Session::frame_boundary_tick;
 #endif
-        xc2::install_retail_main_hooks(main_module->base(), limiter, on_boundary);
+        xc2::install_retail_main_hooks(main_module->base(), limiter, on_boundary, window_w, window_h);
     }
     auto* ctx = nxrt::kernel::current_ctx();
     // Host relocation followed by entry at rtld+0, with the retail boot register state.

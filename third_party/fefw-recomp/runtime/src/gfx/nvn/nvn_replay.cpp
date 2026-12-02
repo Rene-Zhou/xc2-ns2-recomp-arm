@@ -54,6 +54,8 @@
 #include "nvn_shaders.h"
 #include "nvn_texprep.h"
 
+#include "../../media/film_state.h"
+
 namespace nxrt::nvn::be::gpu {
 namespace {
 
@@ -890,6 +892,8 @@ bool same_image(Texture* a, Texture* b) { return a == b || (a && b && a->gpu && 
 // to_pass: the caller only starts another pass or changes image layouts next (ensure_pass, prepare_textures); with tracked barriers the pass
 // then ends without a barrier when it only wrote its attachments. Any other caller gets a full barrier, also for passes ended earlier
 // without one.
+bool g_vp_centered = false;
+
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
 bool end_pass(bool to_pass = false) {
@@ -910,6 +914,7 @@ bool end_pass(bool to_pass = false) {
     vkCmdEndRendering(F->cb);
     P.open = false;
     P.targets_clean = false;
+    g_vp_centered = false;
     if (gpass_on()) {
         char b[112];
         std::snprintf(b, sizeof b, "pass %ux%u c%u:%d d%d%s", P.extent.width, P.extent.height, P.ncolor, static_cast<int>(P.color_fmt[0]), static_cast<int>(P.depth_fmt),
@@ -1249,15 +1254,115 @@ VkRect2D scissor_rect(const int32_t* r) {
     return {{x, y}, {static_cast<uint32_t>(w), static_cast<uint32_t>(h)}};
 }
 
+bool is_ultrawide_fullscreen_fill() {
+    if (!S.stage[kFragment]) return false;
+    const std::string& h = S.stage[kFragment]->hash;
+    return h == "42c917e6eb2c6411" || h == "2eb318b420f14532" || h == "474b8377a29d79dc";
+}
+
+bool want_ultrawide_center_ui() {
+    if (P.ncolor != 1 || !hudless_is_window_texture(P.color[0].tex)) return false;
+    const GameViewportInfo gvi = game_viewport_info();
+    if (gvi.base_w == 0 || gvi.base_h == 0) return false;
+    const float asp = static_cast<float>(gvi.base_w) / static_cast<float>(gvi.base_h);
+    if (asp <= 1.85f && asp >= 1.72f) return false;
+    return !is_ultrawide_fullscreen_fill();
+}
+
 void set_viewports_and_scissors() {
     VkCommandBuffer cb = F->cb;
     VkViewport vp[16];
     VkRect2D sc[16];
+    const GameViewportInfo gvi = game_viewport_info();
+    const float gvi_asp = (gvi.base_w > 0 && gvi.base_h > 0)
+                              ? (static_cast<float>(gvi.base_w) / static_cast<float>(gvi.base_h))
+                              : (16.0f / 9.0f);
+    const bool is_wide = (gvi.base_w > 0 && gvi.base_h > 0 && gvi_asp > 1.85f);
+    const bool is_tall = (gvi.base_w > 0 && gvi.base_h > 0 && gvi_asp < 1.72f);
+    const bool is_uw_window = ((is_wide || is_tall) && P.ncolor == 1 && hudless_is_window_texture(P.color[0].tex));
+    const bool center_ui = is_uw_window && !is_ultrawide_fullscreen_fill();
+    g_vp_centered = center_ui;
+    const float uw_base_w = static_cast<float>(gvi.base_w);
+    const float uw_base_h = static_cast<float>(gvi.base_h);
+    const float uw_ui_w = is_wide ? (uw_base_h * (16.0f / 9.0f)) : uw_base_w;
+    const float uw_ui_h = is_tall ? (uw_base_w * (9.0f / 16.0f)) : uw_base_h;
+    const float uw_pad_x = is_wide ? ((uw_base_w - uw_ui_w) * 0.5f) : 0.0f;
+    const float uw_pad_y = is_tall ? ((uw_base_h - uw_ui_h) * 0.5f) : 0.0f;
+    const float uw_sx = uw_base_w > 0.0f ? (uw_ui_w / uw_base_w) : 1.0f;
+    const float uw_sy = uw_base_h > 0.0f ? (uw_ui_h / uw_base_h) : 1.0f;
+    if (center_ui && first_time_key("ultrawide ui")) {
+        NXLOG_I(kTag, "ultrawide: centering window-target 2D UI to 16:9 (x=%.0f y=%.0f w=%.0f h=%.0f inside %ux%u)",
+                uw_pad_x, uw_pad_y, uw_ui_w, uw_ui_h, gvi.base_w, gvi.base_h);
+    }
+    if (is_uw_window && (nxrt::media::media_film_active() || !hudless_scene_drawn_this_frame()) && !hudless_pillarbox_cleared()) {
+        const int32_t ext_w = static_cast<int32_t>(P.extent.width);
+        const int32_t ext_h = static_cast<int32_t>(P.extent.height);
+        VkClearRect rects[2] = {};
+        uint32_t nrects = 0;
+        if (is_wide) {
+            const int32_t pad_x_px = static_cast<int32_t>(std::lround(uw_pad_x));
+            const int32_t ui_w_px = static_cast<int32_t>(std::lround(uw_ui_w));
+            const uint32_t clr_h = static_cast<uint32_t>(std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(gvi.base_h), ext_h)));
+            if (clr_h > 0) {
+                const int32_t lw = std::max<int32_t>(0, std::min<int32_t>(pad_x_px, ext_w));
+                if (lw > 0) {
+                    rects[nrects++] = {{{0, 0}, {static_cast<uint32_t>(lw), clr_h}}, 0, 1};
+                }
+                const int32_t rx = pad_x_px + ui_w_px;
+                const int32_t rw = std::max<int32_t>(0, ext_w - rx);
+                if (rx >= 0 && rw > 0) {
+                    rects[nrects++] = {{{rx, 0}, {static_cast<uint32_t>(rw), clr_h}}, 0, 1};
+                }
+            }
+        } else {
+            const int32_t pad_y_px = static_cast<int32_t>(std::lround(uw_pad_y));
+            const int32_t ui_h_px = static_cast<int32_t>(std::lround(uw_ui_h));
+            const uint32_t clr_w = static_cast<uint32_t>(std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(gvi.base_w), ext_w)));
+            if (clr_w > 0) {
+                const int32_t th = std::max<int32_t>(0, std::min<int32_t>(pad_y_px, ext_h));
+                if (th > 0) {
+                    rects[nrects++] = {{{0, 0}, {clr_w, static_cast<uint32_t>(th)}}, 0, 1};
+                }
+                const int32_t by = pad_y_px + ui_h_px;
+                const int32_t bh = std::max<int32_t>(0, ext_h - by);
+                if (by >= 0 && bh > 0) {
+                    rects[nrects++] = {{{0, by}, {clr_w, static_cast<uint32_t>(bh)}}, 0, 1};
+                }
+            }
+        }
+        if (nrects > 0) {
+            VkClearAttachment att = {};
+            att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            att.colorAttachment = 0;
+            att.clearValue.color.float32[0] = 0.0f;
+            att.clearValue.color.float32[1] = 0.0f;
+            att.clearValue.color.float32[2] = 0.0f;
+            att.clearValue.color.float32[3] = 1.0f;
+            vkCmdClearAttachments(cb, 1, &att, nrects, rects);
+        }
+        hudless_mark_pillarbox_cleared();
+    }
     const uint32_t nvp = S.nvp ? S.nvp : 1;
     for (uint32_t i = 0; i < nvp; ++i) {
         float x = S.vp[i][0], y = S.vp[i][1], w = S.vp[i][2], h = S.vp[i][3];
         if (!S.nvp) { x = 0; y = 0; w = static_cast<float>(P.extent.width); h = static_cast<float>(P.extent.height); }
         else if (P.scale != 1.0f) { x *= P.scale; y *= P.scale; w *= P.scale; h *= P.scale; }
+        if (center_ui) {
+            if (!S.nvp || (x == 0.0f && y == 0.0f &&
+                           w >= static_cast<float>(P.extent.width) - 1.0f &&
+                           h >= static_cast<float>(P.extent.height) - 1.0f &&
+                           (gvi.base_w < P.extent.width || gvi.base_h < P.extent.height))) {
+                x = uw_pad_x;
+                y = uw_pad_y;
+                w = uw_ui_w;
+                h = uw_ui_h;
+            } else {
+                x = uw_pad_x + x * uw_sx;
+                y = uw_pad_y + y * uw_sy;
+                w = w * uw_sx;
+                h = h * uw_sy;
+            }
+        }
         // Upper-left origin: window y is the image row from the top and NDC +y is the top edge of the rectangle (negative height).
         // Lower-left origin (the GL convention): window y 0 is memory row 0 and NDC -y is the first row, so no flip.
         const bool lower_left = S.window_origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
@@ -1267,8 +1372,58 @@ void set_viewports_and_scissors() {
                                                 static_cast<int>(S.window_origin), S.dr[i][0] > S.dr[i][1] ? "yes" : "no");
     vp[i] = lower_left ? VkViewport{x, y, w, h, S.dr[i][0], S.dr[i][1] == 0.0f && S.dr[i][0] == 0.0f ? 1.0f : S.dr[i][1]}
                            : VkViewport{x, y + h, w, -h, S.dr[i][0], S.dr[i][1] == 0.0f && S.dr[i][0] == 0.0f ? 1.0f : S.dr[i][1]};
-        if (i < S.nsc) sc[i] = scissor_rect(S.sc[i]);
-        else sc[i] = {{0, 0}, P.extent};
+        if (i < S.nsc) {
+            sc[i] = scissor_rect(S.sc[i]);
+            if (center_ui) {
+                const int32_t pad_x_px = std::max<int32_t>(0, static_cast<int32_t>(std::lround(uw_pad_x)));
+                const int32_t pad_y_px = std::max<int32_t>(0, static_cast<int32_t>(std::lround(uw_pad_y)));
+                const int32_t ui_w_px = std::max<int32_t>(0, static_cast<int32_t>(std::lround(uw_ui_w)));
+                const int32_t ui_h_px = std::max<int32_t>(0, static_cast<int32_t>(std::lround(uw_ui_h)));
+                const int32_t ui_r_px = std::min<int32_t>(static_cast<int32_t>(P.extent.width), pad_x_px + ui_w_px);
+                const int32_t ui_b_px = std::min<int32_t>(static_cast<int32_t>(P.extent.height), pad_y_px + ui_h_px);
+                int32_t sx0, sw, sy0, sh;
+                if (is_wide) {
+                    if (sc[i].offset.x == 0 && sc[i].extent.width >= P.extent.width && gvi.base_w < P.extent.width) {
+                        sx0 = pad_x_px;
+                        sw = std::max<int32_t>(0, ui_r_px - sx0);
+                    } else {
+                        sx0 = static_cast<int32_t>(std::lround(uw_pad_x + static_cast<float>(sc[i].offset.x) * uw_sx));
+                        sw = static_cast<int32_t>(std::lround(static_cast<float>(sc[i].extent.width) * uw_sx));
+                        const int32_t sx1 = std::min<int32_t>(ui_r_px, sx0 + sw);
+                        sx0 = std::max<int32_t>(pad_x_px, sx0);
+                        sw = std::max<int32_t>(0, sx1 - sx0);
+                    }
+                    sy0 = sc[i].offset.y;
+                    sh = (sy0 == 0 && sc[i].extent.height >= P.extent.height && gvi.base_h < P.extent.height)
+                             ? static_cast<int32_t>(gvi.base_h)
+                             : static_cast<int32_t>(sc[i].extent.height);
+                } else {
+                    sx0 = sc[i].offset.x;
+                    sw = (sx0 == 0 && sc[i].extent.width >= P.extent.width && gvi.base_w < P.extent.width)
+                             ? static_cast<int32_t>(gvi.base_w)
+                             : static_cast<int32_t>(sc[i].extent.width);
+                    if (sc[i].offset.y == 0 && sc[i].extent.height >= P.extent.height && gvi.base_h < P.extent.height) {
+                        sy0 = pad_y_px;
+                        sh = std::max<int32_t>(0, ui_b_px - sy0);
+                    } else {
+                        sy0 = static_cast<int32_t>(std::lround(uw_pad_y + static_cast<float>(sc[i].offset.y) * uw_sy));
+                        sh = static_cast<int32_t>(std::lround(static_cast<float>(sc[i].extent.height) * uw_sy));
+                        const int32_t sy1 = std::min<int32_t>(ui_b_px, sy0 + sh);
+                        sy0 = std::max<int32_t>(pad_y_px, sy0);
+                        sh = std::max<int32_t>(0, sy1 - sy0);
+                    }
+                }
+                sc[i] = {{sx0, sy0}, {static_cast<uint32_t>(std::max<int32_t>(0, sw)), static_cast<uint32_t>(std::max<int32_t>(0, sh))}};
+            }
+        } else if (center_ui) {
+            const int32_t sx0 = std::max<int32_t>(0, static_cast<int32_t>(std::lround(uw_pad_x)));
+            const int32_t sy0 = std::max<int32_t>(0, static_cast<int32_t>(std::lround(uw_pad_y)));
+            const int32_t sw = std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(std::lround(uw_ui_w)), static_cast<int32_t>(P.extent.width) - sx0));
+            const int32_t sh = std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(std::lround(uw_ui_h)), static_cast<int32_t>(P.extent.height) - sy0));
+            sc[i] = {{sx0, sy0}, {static_cast<uint32_t>(sw), static_cast<uint32_t>(sh)}};
+        } else {
+            sc[i] = {{0, 0}, P.extent};
+        }
     }
     vkCmdSetViewportWithCount(cb, nvp, vp);
     vkCmdSetScissorWithCount(cb, nvp, sc);
@@ -2300,6 +2455,14 @@ void out_draw_read(uint64_t addr, uint64_t size, bool copy_ok, int why) {
 // The buffer for [addr, +size) that a command reads through a plain buffer binding (storage buffers, indirect arguments, copy sources): the
 // pool copy when it holds a compute result there and is current for the whole range, else the pool, after the results there went back
 // (flush: false inside a pass, where out_before_op has done that already).
+// Segmented transfers must stop at the end of the guest pool even if another pool
+// starts at the next address. A dummy buffer also has a nonzero available size.
+bool can_split_pool_range(uint64_t addr, uint64_t size, const BufRef& first) {
+    if (!first.buffer || !first.avail || first.buffer == dummy_buffer()) return false;
+    const PoolHit hit = pool_lookup(addr);
+    return hit.pool && size <= hit.pool->size - hit.offset;
+}
+
 BufRef held_or_pool(uint64_t addr, uint64_t size, int why, bool flush) {
     if (size && out_overlaps(addr, size)) {
         if (out_lazy() && out_servable(addr, size)) {
@@ -2939,6 +3102,26 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         if (read_only_gfx && !ro_logged) {
                             ro_logged = true;
                             NXLOG_I("nvn", "gfx_ssbo_readonly: first read-only storage buffer bind (binding %u, stage %d)", b.binding, int(d.nvn_stage));
+                        }
+                        if (!br.ok && read_only_gfx && bind.size && can_split_pool_range(bind.addr, bind.size, br)) {
+                            // Assemble the binding at this draw so it sees preceding GPU writes in the same submission.
+                            gfx::Buffer tmp;
+                            if (device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                       gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk ro ssbo") == VK_SUCCESS) {
+                                const VkBuffer dummy = dummy_buffer();
+                                uint64_t done = 0;
+                                while (done < bind.size) {
+                                    const uint64_t rem = bind.size - done;
+                                    const BufRef ss = done ? resolve_buffer(bind.addr + done, rem) : br;
+                                    const uint64_t take = std::min<uint64_t>(rem, ss.avail);
+                                    if (!ss.buffer || ss.buffer == dummy || !take) break;
+                                    replay_copy_alias(*F, ss.buffer, tmp.buffer, {ss.offset, done, take});
+                                    done += take;
+                                }
+                                if (done == bind.size) bi = {tmp.buffer, 0, bind.size};
+                                // Even a partial assembly may have recorded commands referencing tmp.
+                                F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+                            }
                         }
                         if (br.ok && !read_only_gfx) gpu_wrote(bind.addr, bi.range, kWriteStorage);      // a storage buffer may be written by the shader
                     }
@@ -4918,6 +5101,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     rs_mark(kRsPipe);
+    if (want_ultrawide_center_ui() != g_vp_centered) g_dirty |= kDynVp;
     set_dynamic_state(g_dirty, topo, indexed, index_type);
     rs_mark(kRsDyn);
     if (ubo_fast) {
@@ -6550,8 +6734,42 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     const uint64_t buf_bytes = stride * (preceding_rows + rows - 1) + row_bytes;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
-    if (!br.ok) return;
     c.bufferOffset = br.offset;
+    std::vector<BufRef> pieces;
+    gfx::Buffer tmp{};
+    if (!br.ok) {
+        // Resolve every piece before recording the transfer. A missing tail leaves
+        // the original destination intact and never puts a dummy buffer in a copy.
+        if (!can_split_pool_range(p.address, buf_bytes, br)) return;
+        const VkBuffer dummy = dummy_buffer();
+        BufRef piece = br;
+        for (uint64_t done = 0; done < buf_bytes;) {
+            if (!piece.buffer || piece.buffer == dummy || !piece.avail) return;
+            piece.avail = std::min<uint64_t>(piece.avail, buf_bytes - done);
+            pieces.push_back(piece);
+            done += piece.avail;
+            if (done < buf_bytes) {
+                piece = to_texture ? held_or_pool(p.address + done, buf_bytes - done, kOutBufferRead, true)
+                                   : resolve_buffer(p.address + done, buf_bytes - done);
+            }
+        }
+        if (device().create_buffer(buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk texture copy") != VK_SUCCESS) return;
+        F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+        // Image-to-buffer copies skip row and slice padding. Seed those bytes from
+        // the destination before scattering the temporary back into guest buffers.
+        if (to_texture || stride != row_bytes || slice_rows != rows) {
+            uint64_t offset = 0;
+            for (const auto& piece : pieces) {
+                const VkBufferCopy cp{piece.offset, offset, piece.avail};
+                vkCmdCopyBuffer(F->cb, piece.buffer, tmp.buffer, 1, &cp);
+                offset += piece.avail;
+            }
+            memory_barrier(F->cb);
+        }
+        br.buffer = tmp.buffer;
+        c.bufferOffset = 0;
+    }
     if (to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -6563,7 +6781,18 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
-        gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+        if (tmp.buffer) {
+            memory_barrier(F->cb);
+            uint64_t offset = 0;
+            for (const auto& piece : pieces) {
+                const VkBufferCopy cp{offset, piece.offset, piece.avail};
+                vkCmdCopyBuffer(F->cb, tmp.buffer, piece.buffer, 1, &cp);
+                gpu_wrote(p.address + offset, piece.avail, kWriteImageCopy);
+                offset += piece.avail;
+            }
+        } else {
+            gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+        }
     }
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
@@ -6685,10 +6914,27 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     }
     tsr_cache_clear();
     BufRef b = resolve_buffer(gpu_addr, size);
-    if (!b.ok) return;
-    gpu_wrote(gpu_addr, size, kWriteUpdate);
-    vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
-    mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
+    if (b.ok) {
+        gpu_wrote(gpu_addr, size, kWriteUpdate);
+        vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
+        mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
+    } else {
+        const VkBuffer dummy = dummy_buffer();
+        if (!can_split_pool_range(gpu_addr, size, b)) return;
+        uint32_t done = 0;
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        while (done < size) {
+            const uint32_t rem = size - done;
+            const BufRef s = (done == 0) ? b : resolve_buffer(gpu_addr + done, rem);
+            const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(rem, s.avail)) & ~3u;
+            if (!s.buffer || s.buffer == dummy || !take) break;
+            vkCmdUpdateBuffer(F->cb, s.buffer, s.offset, take, bytes + done);
+            gpu_wrote(gpu_addr + done, take, kWriteUpdate);
+            done += take;
+        }
+        if (!done) return;
+        mirror_capture_update(F->cb, gpu_addr, data, done);
+    }
     for (uint16_t& m : g_ubo_dirty_mask) m = 0xFFFF;
     if (!mirror_capture_on()) g_dirty |= kDescUbo;
     g_pending_write_mem = true;
@@ -7287,12 +7533,32 @@ void run_list(const CmdList& list, int depth) {
                 end_pass();
                 tsr_cache_clear();
                 BufRef b = resolve_buffer(p.address, p.size);
-                if (b.ok) vkCmdFillBuffer(F->cb, b.buffer, b.offset, p.size & ~3ull, p.value);
-                if (b.ok) gpu_wrote(p.address, p.size, kWriteFill);
+                const uint64_t total = p.size & ~3ull;
+                uint64_t done = 0;
+                if (b.ok) {
+                    if (total) {
+                        vkCmdFillBuffer(F->cb, b.buffer, b.offset, total, p.value);
+                        gpu_wrote(p.address, p.size, kWriteFill);
+                    }
+                    done = total;
+                } else {
+                    const VkBuffer dummy = dummy_buffer();
+                    if (can_split_pool_range(p.address, total, b)) {
+                        while (done < total) {
+                            const uint64_t rem = total - done;
+                            const BufRef s = (done == 0) ? b : resolve_buffer(p.address + done, rem);
+                            const uint64_t take = std::min<uint64_t>(rem, s.avail) & ~3ull;
+                            if (!s.buffer || s.buffer == dummy || !take) break;
+                            vkCmdFillBuffer(F->cb, s.buffer, s.offset, take, p.value);
+                            gpu_wrote(p.address + done, take, kWriteFill);
+                            done += take;
+                        }
+                    }
+                }
                 // [nvn] trace: where a fill / copy lands. The light list's vertex shader multiplies its cube by the block bound
                 // at slot 4 (HANDOVER 42.15); if the game updates that block on the GPU, this is the line that says so.
                 if (g_trace) TRACE("fill buffer %llx size %llu value %x%s", static_cast<unsigned long long>(p.address),
-                                   static_cast<unsigned long long>(p.size), p.value, b.ok ? "" : " (not resolvable)");
+                                   static_cast<unsigned long long>(p.size), p.value, (b.ok || done == total) ? "" : " (not resolvable)");
                 memory_barrier(F->cb);
                 counters().clears.fetch_add(1);
                 gstamp("fill buffer");
@@ -7303,14 +7569,31 @@ void run_list(const CmdList& list, int depth) {
                 end_pass();
                 tsr_cache_clear();
                 BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
+                uint64_t done = 0;
                 if (s.ok && d.ok) {
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
                     gpu_wrote(p.dst, p.size, kWriteCopy);
+                    done = p.size;
+                } else if (p.size) {
+                    const VkBuffer dummy = dummy_buffer();
+                    if (can_split_pool_range(p.src, p.size, s) && can_split_pool_range(p.dst, p.size, d)) {
+                        while (done < p.size) {
+                            const uint64_t rem = p.size - done;
+                            const BufRef ss = (done == 0) ? s : held_or_pool(p.src + done, rem, kOutBufferRead, true);
+                            const BufRef dd = (done == 0) ? d : resolve_buffer(p.dst + done, rem);
+                            const uint64_t take = std::min<uint64_t>({rem, ss.avail, dd.avail});
+                            if (!ss.buffer || ss.buffer == dummy || !dd.buffer || dd.buffer == dummy || !take) break;
+                            const VkBufferCopy c{ss.offset, dd.offset, take};
+                            vkCmdCopyBuffer(F->cb, ss.buffer, dd.buffer, 1, &c);
+                            gpu_wrote(p.dst + done, take, kWriteCopy);
+                            done += take;
+                        }
+                    }
                 }
                 if (g_trace) TRACE("copy buffer %llx -> %llx size %llu%s", static_cast<unsigned long long>(p.src),
                                    static_cast<unsigned long long>(p.dst), static_cast<unsigned long long>(p.size),
-                                   s.ok && d.ok ? "" : " (not resolvable)");
+                                   ((s.ok && d.ok) || done == p.size) ? "" : " (not resolvable)");
                 memory_barrier(F->cb);
                 counters().copies.fetch_add(1);
                 gstamp("copy buffer");

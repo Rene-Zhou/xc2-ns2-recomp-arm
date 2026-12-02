@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-02: Synced VAMM chunk imports and cross-chunk transfers, removed the normal movie EOS dump, added the stranded audio end-frame regression, and ported adaptive ultrawide and 16:10 rendering with F1 presets.
+
 - 2026-12-02: Ported the ImGui Vulkan overlay, performance HUD and SDL play-mode settings and input pump to macOS and Linux. POSIX graphics builds link the pinned ImGui backend.
 - 2026-12-02: RomFS native-to-UTF-8 conversion on POSIX accepts empty paths, matching Windows.
 - 2026-12-02: Log, fatal, network and miscellaneous service tests use guest memory for 39-bit HIPC buffer descriptors.

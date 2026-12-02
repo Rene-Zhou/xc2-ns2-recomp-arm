@@ -866,7 +866,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     ii.Device = ctx.device->device();
     ii.QueueFamily = ctx.device->queue_family();
     ii.Queue = ctx.device->queue();
-    ii.DescriptorPoolSize = 16;
+    ii.DescriptorPoolSize = 256;
     ii.MinImageCount = 2;
     ii.ImageCount = std::max(2u, ctx.renderer->image_count());
     ii.UseDynamicRendering = true;

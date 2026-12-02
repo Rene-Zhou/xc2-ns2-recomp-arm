@@ -7,10 +7,12 @@
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "../../third_party/fefw-recomp/runtime/platform/posix/memory_copy.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/services_api.h"
 #ifdef XC2_NATIVE_GRAPHICS
 #include "nxrt/nvn_backend.h"
+#include "nxrt/gfx_tuning.h"
 #endif
 #ifdef XC2_NATIVE_MEDIA
 #include "nxrt/movie_vdec.h"
@@ -293,6 +295,7 @@ struct Xc2RenderIntent {
     int64_t rcls = 0;
     int32_t w = 2560;
     int32_t h = 1440;
+    int32_t adaptive_w = 0, adaptive_h = 0;  // aligned mode-5 output before render-quality scaling
     uint32_t pin_w = 0, pin_h = 0;
     bool from_quality = false;
     const char* quality_key = "";
@@ -302,7 +305,7 @@ struct Xc2RenderIntent {
 // 1. Explicit [xc2] native_res > 0 takes precedence with [xc2] native_w/native_h / [xc2] res_class.
 // 2. When [xc2] native_res == 0 (the default), [upscale] render_quality uses the NVN attachment scaling path in
 //    nvn_gpu_texture.cpp (quality_scales) with a fixed render size.
-inline Xc2RenderIntent resolve_xc2_render_intent() {
+inline Xc2RenderIntent resolve_xc2_render_intent(int window_w, int window_h) {
     Xc2RenderIntent r;
     int32_t am_w = 1920, am_h = 1080;
     const bool have_am_res = [&] {
@@ -318,13 +321,21 @@ inline Xc2RenderIntent resolve_xc2_render_intent() {
         }
         return false;
     }();
-    const int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
+    int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
     const int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+    const double aspect = window_h > 0 ? static_cast<double>(window_w) / window_h : 0.0;
+    if (window_w >= 1280 && window_h >= 720 && (aspect > 1.85 || aspect < 1.72) &&
+        nxrt::config_get_bool("xc2", "ultrawide", true)) {
+        const double scale = std::min({1.0, 3840.0 / window_w, 2160.0 / window_h});
+        r.adaptive_w = std::clamp((static_cast<int>(std::lround(window_w * scale)) + 8) & ~15, 640, 3840);
+        r.adaptive_h = std::clamp((static_cast<int>(std::lround(window_h * scale)) + 4) & ~7, 360, 2160);
+        if (explicit_mode <= 0) explicit_mode = 2;
+    }
     if (explicit_mode > 0) {
         r.mode = explicit_mode;
-        r.rcls = explicit_rcls;
-        const int32_t def_w = have_am_res ? am_w : 2560;
-        const int32_t def_h = have_am_res ? am_h : 1440;
+        r.rcls = r.adaptive_w ? 2 : explicit_rcls;
+        const int32_t def_w = r.adaptive_w ? r.adaptive_w : (have_am_res ? am_w : 2560);
+        const int32_t def_h = r.adaptive_h ? r.adaptive_h : (have_am_res ? am_h : 1440);
         const int64_t cw = nxrt::config_get_int("xc2", "native_w", 0);
         const int64_t ch = nxrt::config_get_int("xc2", "native_h", 0);
         const std::string q_key = nxrt::config_get_str("upscale", "render_quality", "");
@@ -377,10 +388,14 @@ inline bool upscaler_is_spatial() {
 // [xc2] native_res = 0 (off) | 1 (native 100%, DLSS off) | 2 (DLSS/FSR 1:1 Native AA at [xc2] native_w x native_h)
 // [xc2] native_w / native_h: target 3D render size for native_res=2 (defaults to [am] resolution, fallback 2560x1440)
 // [xc2] res_class  = 0 (auto) | 2 (force mode 5: 2560x1440) | 1 (force mode 1: 3840x2160)
-inline void arm_native_res(uint64_t main_base) {
+inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
     using namespace retail_301;
     static Xc2RenderIntent ri;
-    ri = resolve_xc2_render_intent();
+    ri = resolve_xc2_render_intent(window_w, window_h);
+#ifdef XC2_NATIVE_GRAPHICS
+    if (ri.mode > 0 && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale"))
+        nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
+#endif
     const auto mode = ri.mode;
     const auto rcls = ri.rcls;
     // Report dimensions on the first three rebuilds and whenever they change.
@@ -458,7 +473,7 @@ inline void arm_native_res(uint64_t main_base) {
         int64_t effective_rcls = rcls;
         if (rcls == 1) {
             effective_rcls = 0;
-        } else if (rcls == 3) {
+        } else if (rcls == 3 || ri.adaptive_w) {
             effective_rcls = 2;
             const uint64_t dim_addr = main_base + 0xc346ccULL;
             if (nxrt::mem::is_mapped(dim_addr, 8)) {
@@ -469,11 +484,11 @@ inline void arm_native_res(uint64_t main_base) {
                     const auto page = dim_addr & ~(page_size - 1);
                     const auto rodata = nxrt::mem::vm_query(dim_addr);
                     if (nxrt::mem::protect(page, page_size, nxrt::mem::Prot::RW)) {
-                        const uint32_t target_1080[2] = {1920, 1080};
-                        std::memcpy(reinterpret_cast<void*>(dim_addr), target_1080, sizeof target_1080);
+                        const int32_t target[2] = {ri.adaptive_w ? ri.adaptive_w : 1920, ri.adaptive_h ? ri.adaptive_h : 1080};
+                        std::memcpy(reinterpret_cast<void*>(dim_addr), target, sizeof target);
                         if (rodata.perm == 1 && page >= rodata.addr && page + page_size <= rodata.addr + rodata.size)
                             nxrt::mem::protect(page, page_size, nxrt::mem::Prot::R);
-                        NXLOG_I("xc2", "native_res: patched docked mode 5 base dimensions 2560x1440 -> 1920x1080");
+                        NXLOG_I("xc2", "native_res: patched docked mode 5 base dimensions 2560x1440 -> %dx%d", target[0], target[1]);
                     } else {
                         NXLOG_W("xc2", "native_res: cannot make the mode 5 dimensions writable");
                     }
@@ -667,6 +682,22 @@ inline void arm_native_res(uint64_t main_base) {
             c->v[0].f[0] = (std::min)(1.0f, static_cast<float>(ri.w) / denom);
         });
     }
+    if (ri.adaptive_w) {
+        nxrt::hook_add_entry(main_base + 0xbbb0c0, [](::Ctx* c, uint64_t, void*) -> int {
+            const uint64_t camera = c->x[0];
+            if (!camera) return 0;
+            const float target = static_cast<float>(ri.adaptive_w) / ri.adaptive_h;
+            for (uint64_t offset : {0x80u, 0x78u}) {
+                uint64_t info = 0;
+                float aspect = 0;
+                if (nxrt::mem::copy_from_guest(&info, camera + offset, sizeof info) && info &&
+                    nxrt::mem::copy_from_guest(&aspect, info + 0x200, sizeof aspect) &&
+                    aspect >= 1.70f && aspect <= 1.85f)
+                    nxrt::mem::copy_to_guest(info + 0x200, &target, sizeof target);
+            }
+            return 0;
+        });
+    }
     if (ri.from_quality) {
         NXLOG_I("xc2", "native_res: armed mode %lld from [upscale] render_quality=%s (target %dx%d, res_class %lld)",
                 static_cast<long long>(mode), ri.quality_key, ri.w, ri.h, static_cast<long long>(rcls));
@@ -684,9 +715,9 @@ inline void arm_frame_boundary(uint64_t main_base, void (*on_boundary)() = nullp
 }
 
 inline void install_retail_main_hooks(uint64_t main_base, nxrt::FrameLimiter* limiter = nullptr,
-                                      void (*on_boundary)() = nullptr) {
+                                      void (*on_boundary)() = nullptr, int window_w = 0, int window_h = 0) {
     arm_frame_rate(main_base, limiter);
-    arm_native_res(main_base);
+    arm_native_res(main_base, window_w, window_h);
     arm_frame_boundary(main_base, on_boundary);
 }
 }  // namespace xc2

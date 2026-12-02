@@ -14,7 +14,7 @@ using namespace nxrt::nvn::be;
 
 namespace {
 
-bool texture_roundtrip(MemoryPool& pool) {
+bool texture_roundtrip(MemoryPool& pool, size_t src_offset, size_t dst_offset) {
     Texture texture;
     texture.b.target = NVN_TEXTURE_TARGET_2D_ARRAY;
     texture.b.format = NVN_FORMAT_RGBA8;
@@ -31,8 +31,8 @@ bool texture_roundtrip(MemoryPool& pool) {
     texture.layers = layout.layers;
 
     constexpr unsigned row = 16, layer = 64, bytes = 2 * layer;
-    auto* src = pool.base + 4096;
-    auto* dst = pool.base + 8192;
+    auto* src = pool.base + src_offset;
+    auto* dst = pool.base + dst_offset;
     std::array<uint8_t, bytes> expected;
     expected.fill(0x5a);
     std::memset(dst, 0x5a, bytes);
@@ -58,7 +58,7 @@ bool texture_roundtrip(MemoryPool& pool) {
     return std::memcmp(dst, expected.data(), bytes) == 0;
 }
 
-bool exercise_pool(bool refuse_import) {
+bool exercise_pool(bool refuse_import, bool disjoint) {
     constexpr uint64_t stride = 4ull << 20;
     constexpr uint64_t size = 3 * stride;
     if (!mem::heap_create(size) || !mem::heap_commit(0, size)) return false;
@@ -88,6 +88,19 @@ bool exercise_pool(bool refuse_import) {
     list->emit(Op::CopyBufferToBuffer, P_CopyBufferToBuffer{boundary - 8, a + 2 * stride, stride / 4 + 16});
 
     bool ok = true;
+    if (disjoint) {
+        // Touch the middle chunk first so later spans cannot re-import its host VA.
+        // Copy through a refused first chunk and an imported tail with padded rows.
+        gpu::run_on_render_thread([&] {
+            const auto before = gpu::pool_imports();
+            ok = gpu::resolve_buffer(boundary, 4).ok;
+            if (gpu::device().properties().vendorID != 0x10de && gpu::pool_imports() > before) {
+                const auto split = gpu::resolve_buffer(boundary - 12, 24);
+                ok &= !split.ok && split.buffer != gpu::dummy_buffer() && split.avail == 12;
+            }
+        });
+        ok &= texture_roundtrip(pool, stride - 12, 2 * stride - 12);
+    }
     for (unsigned pass = 0; pass < 2; ++pass) {
         auto src = input;
         src.front() += pass;
@@ -119,7 +132,7 @@ bool exercise_pool(bool refuse_import) {
         }
     });
     ok &= std::memcmp(pool.base, pool.base + 128, 12) == 0;
-    ok &= texture_roundtrip(pool);
+    ok &= texture_roundtrip(pool, 4096, 8192);
     gpu::finish();
     pool_unregister(&pool);
     return ok;
@@ -127,8 +140,9 @@ bool exercise_pool(bool refuse_import) {
 
 }  // namespace
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
     const bool refuse_import = argc > 1;
+    const bool disjoint = refuse_import && !std::strcmp(argv[1], "disjoint");
     gfx::DeviceDesc desc;
     desc.headless = 1;
     desc.validation = 1;
@@ -145,6 +159,7 @@ int main(int argc, char**) {
     config_set("nvn", "pool_import_granule_mb", "4");
     config_set("nvn", "pool_import_chunk_mb", "4");
     config_set("nvn", "pool_view", "0");
+    if (disjoint) config_set("nvn", "mirror_capture", "1");
     config_set("nvn", "pool_chunk_unviewed", "1");
     if (refuse_import && !dev->features().external_memory_host) {
         std::puts("Device has no host-pointer import to refuse");
@@ -153,7 +168,7 @@ int main(int argc, char**) {
     auto gauges = [] { return std::array{vk_gauge_buffers().get(), vk_gauge_memory_allocs().get(), vk_gauge_memory_bytes().get()}; };
     const auto before = gauges();
     if (dev->features().external_memory_host != refuse_import || !gpu::init_for_test(*dev)) return 1;
-    const bool ok = exercise_pool(refuse_import);
+    const bool ok = exercise_pool(refuse_import, disjoint);
     gpu::shutdown_for_test();
     mem::shutdown();
     const auto validation = dev->validation_stats();
