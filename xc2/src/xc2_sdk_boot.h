@@ -4,12 +4,42 @@
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <string_view>
 
 namespace xc2 {
+// nninitStartup and nnMain each reserve a region from the same alias window.
+inline uint64_t clamp_vamm_region_size(uint64_t requested, uint64_t usable_alias, int64_t override_gb) {
+    if (override_gb < 0) return requested;
+    if (override_gb > 0) {
+        const auto gib = static_cast<uint64_t>(override_gb);
+        if (gib > (UINT64_MAX >> 30)) return requested;
+        return (std::min)(requested, gib << 30);
+    }
+    if (usable_alias >= nxrt::mem::kAliasSize) return requested;
+    constexpr uint64_t alignment = 0x200000;
+    return (std::min)(requested, (usable_alias / 2) & ~(alignment - 1));
+}
+
+inline int64_t vamm_region_override(const char* value) {
+    if (!value) return 0;
+    const std::string_view setting(value);
+    if (setting == "off" || setting == "false" || setting == "-1") return -1;
+    if (setting.empty() || setting == "auto") return 0;
+    int64_t gib = 0;
+    const auto end = value + setting.size();
+    const auto result = std::from_chars(value, end, gib);
+    if (result.ptr != end || *value == '-') return 0;
+    if (result.ec == std::errc::result_out_of_range) return (std::numeric_limits<int64_t>::max)();
+    return result.ec == std::errc{} ? gib : 0;
+}
+
 inline void install_rtld_flag_hook(uint64_t rtld_base) {
     nxrt::hook_add_entry(rtld_base + 0x1470, [](Ctx*, uint64_t site, void*) -> int {
         const auto flag = site - 0x1470 + 0x3000;
@@ -68,6 +98,16 @@ inline void install_retail_sdk_boot(uint64_t sdk_base, uint32_t main_handle) {
                     NXLOG_W("boot", "VammManager 0x%llx: InitializeIfEnabled called, +0x40 0x%llx -> 0x%llx",
                             static_cast<unsigned long long>(mgr), static_cast<unsigned long long>(inited),
                             static_cast<unsigned long long>(after));
+            }
+            const uint64_t alias = nxrt::mem::alias_size();
+            const uint64_t requested = c->x[2];
+            const uint64_t size = clamp_vamm_region_size(requested, alias,
+                vamm_region_override(std::getenv("XC2_301_VAMM_REGION_GB")));
+            if (size < requested) {
+                NXLOG_W("boot", "VAMM region clamped: requested 0x%llx, clamped 0x%llx, alias_size() 0x%llx",
+                        static_cast<unsigned long long>(requested), static_cast<unsigned long long>(size),
+                        static_cast<unsigned long long>(alias));
+                c->x[2] = size;
             }
             return 0;
         }, nullptr);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_modules.h"
+#include "xc2_hooks_301.h"
 #include "xc2_sdk_boot.h"
 #include "nvn_shaders.h"
 #include "nvn_impl.h"
@@ -70,6 +71,8 @@ void pump_player_window() {
 
 class PlayerGraphics {
 public:
+    nxrt::FrameLimiter* limiter() { return &limiter_; }
+
     PlayerGraphics() {
         instance_ = this;
         nxrt::nvn::set_device_initializer(initialize_guest_device);
@@ -274,7 +277,15 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
     if (!main_handle) return 1;
     xc2::install_rtld_flag_hook(rtld->base());
-    xc2::install_retail_sdk_boot(nxrt::module_by_name("sdk")->base(), main_handle);
+    if (const auto* sdk = nxrt::module_by_name("sdk"))
+        xc2::install_retail_sdk_boot(sdk->base(), main_handle);
+    if (const auto* main_module = nxrt::module_by_name("main")) {
+        nxrt::FrameLimiter* limiter = nullptr;
+#ifdef XC2_NATIVE_GRAPHICS
+        limiter = graphics.limiter();
+#endif
+        xc2::install_retail_main_hooks(main_module->base(), limiter);
+    }
     auto* ctx = nxrt::kernel::current_ctx();
     // Host relocation followed by entry at rtld+0, with the retail boot register state.
     ctx->x[0] = ctx->x[1] = ctx->x[2] = ctx->x[3] = ctx->x[30] = 0;
@@ -298,6 +309,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     nxrt::watchdog_start();
 #endif
     nxrt::dispatch_call(ctx, rtld->base());
+    xc2::stop_retail_main_hooks();
     const auto status = static_cast<int>(ctx->x[0] & 0xff);
     NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());
     if (pump) {

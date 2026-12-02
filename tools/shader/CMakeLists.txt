@@ -123,7 +123,8 @@ install(FILES "${nxrt_root}/games/xc2ns2/xc2ns2_game.h" "${nxrt_root}/games/xc2n
     "${nxrt_root}/games/xc2ns2/xc2ns2_data.cpp" DESTINATION "${vendor}/runtime/games/xc2ns2")
 install(FILES "${repo}/${vendor}/MODIFICATIONS.md" "${repo}/${vendor}/LICENSE" DESTINATION "${vendor}")
 install(FILES "${repo}/xc2/src/xc2_stub.cpp" "${repo}/xc2/src/xc2_boot_posix.cpp"
-    "${repo}/xc2/src/xc2_modules.h" "${repo}/xc2/src/xc2_sdk_boot.h" "${repo}/xc2/src/x2_opus301.cpp" "${repo}/xc2/src/x2_audio301.cpp" DESTINATION xc2/src)
+    "${repo}/xc2/src/xc2_modules.h" "${repo}/xc2/src/xc2_sdk_boot.h" "${repo}/xc2/src/xc2_hooks_301.h"
+    "${repo}/xc2/src/x2_opus301.cpp" "${repo}/xc2/src/x2_audio301.cpp" DESTINATION xc2/src)
 install(FILES "${repo}/tools/run/play-arm64.py" DESTINATION tools/run)
 install(FILES "${repo}/tools/setup/README.md" DESTINATION tools/setup)
 
