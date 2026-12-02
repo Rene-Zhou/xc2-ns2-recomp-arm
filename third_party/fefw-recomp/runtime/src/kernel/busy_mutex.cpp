@@ -11,7 +11,11 @@
 // the disable count), so the lock word and the TLS field look exactly as they do on the console.
 //
 // Config: [sched] busy_mutex_hle (env NXRT_SCHED_BUSY_MUTEX_HLE), default on; off leaves the SDK code in charge.
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include <chrono>
+#include <thread>
 
 #include <atomic>
 #include <cstdint>
@@ -22,6 +26,9 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#ifndef _WIN32
+#include "nxrt/nxmodule.h"
+#endif
 #include "kernel_internal.h"
 
 namespace nxrt::kernel {
@@ -31,6 +38,16 @@ constexpr const char* kLockName = "_ZN2nn2os13LockBusyMutexEPNS0_13BusyMutexType
 constexpr uint64_t kWordOffset = 0x10;       // BusyMutexType: the lock word
 constexpr uint64_t kTlsDisableCount = 0x100; // ThreadLocalRegion: u16 disable count
 
+void pause_core() {
+#ifdef _WIN32
+    YieldProcessor();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#else
+    std::this_thread::yield();
+#endif
+}
+
 void lock_busy_mutex(::Ctx* c) {
     auto* word = reinterpret_cast<std::atomic<uint32_t>*>(c->x[0] + kWordOffset);
     auto* disable = reinterpret_cast<uint16_t*>(c->tpidrro + kTlsDisableCount);
@@ -38,9 +55,9 @@ void lock_busy_mutex(::Ctx* c) {
     for (uint32_t spins = 0;; spins++) {
         uint32_t expected = 0;
         if (word->load(std::memory_order_relaxed) == 0 && word->compare_exchange_weak(expected, 1, std::memory_order_acquire)) break;
-        if (spins < 64) YieldProcessor();
+        if (spins < 64) pause_core();
         else if (spins < 20000) yield_host();
-        else Sleep(1);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     *disable = static_cast<uint16_t>(held + 1);
 }
@@ -50,7 +67,7 @@ void lock_busy_mutex(::Ctx* c) {
 void spin_hint(int kind) {
     thread_local uint32_t n = 0;
     if (kind == 1 || (++n & 63) == 0) yield_host();
-    else YieldProcessor();
+    else pause_core();
 }
 
 }  // namespace
@@ -65,14 +82,19 @@ void install_spin_hint() {
 }
 
 void install_busy_mutex_hle() {
+#ifdef _WIN32
     install_thread_diag();   // [kernel] thread_log (off by default); installed here with the other nn::os replacements
     install_host_placement();   // [sched] render_place / place_log (off by default)
+#endif
     if (!config_get_bool("sched", "busy_mutex_hle", true)) {
         NXLOG_I("sched", "[sched] busy_mutex_hle = 0: nn::os::LockBusyMutex stays the SDK's spin loop");
         return;
     }
     hle_register(kLockName, lock_busy_mutex);
     module_override_symbol(kLockName);
+#ifndef _WIN32
+    if (auto addr = nxmodule_find_export(kLockName)) fn_register(addr, lock_busy_mutex);
+#endif
     NXLOG_I("sched", "nn::os::LockBusyMutex runs as host code that yields while waiting (debug note 240)");
 }
 

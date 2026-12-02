@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-02: Darwin executables reserve the fixed guest layout in a zero-fill Mach-O segment. Released mappings regain anonymous, inaccessible backing. GetInfo and mapping consumers use the actual size of the 39-bit alias window.
+
 - 2026-12-01: The native shader cache validates candidate pack frames before promotion and preserves records available only in the active pack. Corrupt packed SPIR-V falls back to loose data when available.
 - 2026-12-01: POSIX hosts register the HID sampler and Horizon time services. The sampler stops at player exit, and service writers hold the shared-memory view through guest mapping changes. Calendar conversion uses host timezone transitions on macOS and Linux.
 - 2026-12-01: POSIX players execute NVN command lists on Vulkan, including GPU memory pools, texture uploads, shaders, draw/compute replay, presentation, TAAU and spatial/HDR passes. Portable snapshot-based write tracking detects changes through guest aliases. Thread diagnostics, counters and the frame watchdog use native host APIs. The main thread services window events during blocking sleeps.
@@ -59,6 +61,10 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 - 2026-12-01: Guest synchronisation uses standard C++ mutexes, condition variables and the monotonic clock. Moved the film activity flag to a shared source and enabled the upstream synchronisation suite on POSIX.
 
 - 2026-12-01: Shared the generated indirect call, import, hook and exclusive-store diagnostics with the POSIX loader.
+
+- 2026-12-02: The POSIX memory SVCs reserve physical memory in 64 KiB granules, track 4 KiB guest mappings and invalidate write-watch regions when backing changes. The loader and kernel combine permissions at host-page boundaries and retain exact guest permissions for queries.
+
+- 2026-12-02: Enabled the busy-mutex and spin hooks, Switch 2 codec and offline network hooks, and optional Npad readers in the POSIX loader. Shared the watchdog and executable path lookup with the fatal-report service. Enabled portable network, shared-font, logging, fatal and miscellaneous IPC services and adapted the upstream service and kernel tests to POSIX. Windows supplies the Bluetooth amiibo scanner, album PNG encoder and deterministic test-tool RNG.
 
 - 2026-12-01: The Darwin guest allocator walks the Mach VM map for a free alias window and reports failures by region.
 

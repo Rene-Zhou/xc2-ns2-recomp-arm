@@ -10,6 +10,15 @@
 #include <cstring>
 
 namespace xc2 {
+inline void install_rtld_flag_hook(uint64_t rtld_base) {
+    nxrt::hook_add_entry(rtld_base + 0x1470, [](Ctx*, uint64_t site, void*) -> int {
+        const auto flag = site - 0x1470 + 0x3000;
+        if (nxrt::mem::is_mapped(flag, sizeof(uint32_t)) && (nxrt::mem::vm_query(flag).perm & 2))
+            *reinterpret_cast<uint32_t*>(flag) = 1;
+        return 1;
+    });
+}
+
 inline void install_retail_sdk_boot(uint64_t sdk_base, uint32_t main_handle) {
     // The retail SDK compares this boot parameter with the thread handle returned by Horizon.
     // Install after adopting the main guest thread, before its ThreadManager constructor runs.

@@ -6,9 +6,13 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +25,7 @@
 namespace nxrt::mem {
 namespace {
 
+std::atomic<WriteWatchForgetHook> forget_hook{nullptr};
 const uint64_t host_page = static_cast<uint64_t>(getpagesize());
 constexpr int8_t reserved = -1;
 
@@ -36,7 +41,7 @@ std::mutex lock;
 std::map<uint64_t, Region> regions;
 FILE* section = nullptr;
 uint64_t heap_size = 0, default_heap = kHeapMax, kernel_next = kKernelBase;
-uint64_t alias_window = 0;
+uint64_t alias_window = 0, alias_window_size = 0;
 bool alias_guard = false, ready = false;
 uint64_t epoch = 0, granted = 0, charged = 0;
 // bit 0: granted by heap_commit; bit 1: committed at least once
@@ -52,11 +57,38 @@ int access(Prot p) {
     return PROT_NONE;
 }
 
+#ifdef __APPLE__
+bool in_guest_segment(uint64_t addr, uint64_t bytes) {
+    // getsegmentdata returns the slid address in the loaded main executable.
+    // Verify its identity before allowing MAP_FIXED to replace any pages.
+    static unsigned long length = 0;
+    static const auto start = reinterpret_cast<uint64_t>(getsegmentdata(&_mh_execute_header, "__NXRT_GUEST", &length));
+    static const bool owned = length == 0x1000000000ull && start == 0x7000000000ull + _dyld_get_image_vmaddr_slide(0);
+    return owned && addr >= start && bytes <= length && addr - start <= length - bytes;
+}
+
+// Called under lock. Include the host-page tail of a short reservation.
+bool overlaps_region(uint64_t addr, uint64_t bytes) {
+    auto next = regions.lower_bound(addr);
+    if (next != regions.end() && next->first - addr < bytes) return true;
+    if (next == regions.begin()) return false;
+    --next;
+    return addr - next->first < round_up(next->second.size, host_page);
+}
+#endif
+
 void* map_exact(uint64_t addr, uint64_t size, int prot, int flags, int fd, uint64_t offset) {
     // An ordinary address hint cannot overwrite an unrelated mapping, including a
     // mapping another thread installs concurrently. Only accept an exact placement.
     auto* wanted = reinterpret_cast<void*>(addr);
 #ifdef __APPLE__
+    if (in_guest_segment(addr, size)) {
+        if (overlaps_region(addr, size)) {
+            errno = EADDRINUSE;
+            return MAP_FAILED;
+        }
+        return mmap(wanted, size, prot, flags | MAP_FIXED, fd, static_cast<off_t>(offset));
+    }
     if (addr) {
         // Darwin can ignore a free address hint. Claim the range without the
         // overwrite flag before asking mmap to install a file view there.
@@ -142,22 +174,40 @@ bool reserve(uint64_t addr, uint64_t size) {
     return true;
 }
 
+bool release_mapping(uint64_t addr, uint64_t size) {
+    void* base = reinterpret_cast<void*>(addr);
+#ifdef __APPLE__
+    // Keep libmalloc out between releases, including between guest sessions.
+    if (in_guest_segment(addr, size))
+        return mmap(base, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED;
+#endif
+    return munmap(base, size) == 0;
+}
+
 bool release(uint64_t addr) {
     auto it = regions.find(addr);
-    if (it == regions.end() || munmap(reinterpret_cast<void*>(addr), it->second.size)) return false;
+    if (it == regions.end() || !release_mapping(addr, it->second.size)) return false;
     regions.erase(it);
     return true;
 }
 
+bool guard_window(uint64_t addr, uint64_t size) {
+    if (!size || map_exact(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) return false;
+    alias_window = addr;
+    alias_window_size = size;
+    alias_guard = true;
+    return true;
+}
+
 #ifdef __APPLE__
-// Locate an entire free guest window even if libmalloc or dyld has split the
-// usual candidates. The subsequent fixed allocation checks the result again.
-bool reserve_darwin_alias_gap() {
-    constexpr uint64_t limit = kMainBase;
-    uint64_t candidate = 0x0800000000ull;
+// Walk host mappings before claiming the largest eligible gap. vm_allocate
+// without overwrite rechecks the result if a host thread wins the race.
+bool reserve_darwin_alias_gap(uint64_t limit, bool bounded) {
+    constexpr uint64_t headroom = 1ull << 30;
+    uint64_t cursor = 0x0100000000ull;
     uint64_t best_addr = 0, best_size = 0;
-    while (candidate <= limit - kAliasSize) {
-        vm_address_t address = candidate;
+    while (cursor < limit) {
+        vm_address_t address = cursor;
         vm_size_t length = 0;
         vm_region_basic_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -167,67 +217,48 @@ bool reserve_darwin_alias_gap() {
                                         reinterpret_cast<vm_region_info_t>(&info), &count, &object);
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
         if (rc != KERN_SUCCESS && rc != KERN_INVALID_ADDRESS) {
-            std::fprintf(stderr, "nxrt: vm_region_64 at 0x%llx: %s\n",
-                         (unsigned long long)candidate, mach_error_string(rc));
-            break;
+            std::fprintf(stderr, "nxrt: vm_region_64: %s\n", mach_error_string(rc));
+            return false;
         }
         const uint64_t end = rc == KERN_INVALID_ADDRESS ? limit : std::min<uint64_t>(address, limit);
-        if (end > candidate) {
-            const uint64_t gap = end - candidate;
-            if (gap >= kAliasSize &&
-                map_exact(candidate, kAliasSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
-                alias_window = candidate;
-                alias_guard = true;
-                return true;
-            }
-            if (gap > best_size && gap >= kAllocGranularity) {
-                best_addr = candidate;
+        const uint64_t base = round_up(cursor + (bounded ? headroom : 0), kAllocGranularity);
+        if (end > base) {
+            const uint64_t gap = (end - base) & ~(kAllocGranularity - 1);
+            if (!bounded && gap >= kAliasSize && guard_window(base, kAliasSize)) return true;
+            if (bounded && gap > best_size) {
+                best_addr = base;
                 best_size = gap;
             }
         }
         if (rc == KERN_INVALID_ADDRESS || address >= limit || length >= limit - address) break;
-        uint64_t next = round_up(address + length, kAllocGranularity);
-        if (next <= candidate) break;
-        candidate = next;
+        cursor = address + length;
     }
-    if (best_addr && map_exact(best_addr, kAllocGranularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
-        munmap(reinterpret_cast<void*>(best_addr), kAllocGranularity);
-        alias_window = best_addr;
-        return true;
-    }
-    std::fprintf(stderr, "nxrt: largest eligible alias gap at 0x%llx, 0x%llx bytes\n",
-                 (unsigned long long)best_addr, (unsigned long long)best_size);
-    return false;
+    return bounded && guard_window(best_addr, best_size);
 }
 #endif
 
 bool choose_alias_window() {
     if (alias_window) return true;
     for (uint64_t addr : {kAliasBase, kAliasBase + kAliasSize, kAliasBase / 2}) {
-        if (map_exact(addr, kAliasSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
-            alias_window = addr;
-            alias_guard = true;
-            return true;
-        }
+        if (guard_window(addr, kAliasSize)) return true;
     }
 #ifdef __APPLE__
-    if (reserve_darwin_alias_gap()) return true;
-#endif
-    // On macOS libmalloc may already own addresses inside every preferred
-    // 128 GiB span. Keep a logical guest window, and claim each requested
-    // mapping separately; occupied addresses are still never overwritten.
+    return reserve_darwin_alias_gap(kMainBase, false) || reserve_darwin_alias_gap(0x0fc0000000ull, true);
+#else
     for (uint64_t addr : {kAliasBase, kAliasBase + kAliasSize, kAliasBase / 2}) {
         if (map_exact(addr, kAllocGranularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
             munmap(reinterpret_cast<void*>(addr), kAllocGranularity);
             alias_window = addr;
+            alias_window_size = kAliasSize;
             return true;
         }
     }
     return false;
+#endif
 }
 
 void drop_guard() {
-    if (alias_guard && munmap(reinterpret_cast<void*>(alias_window), kAliasSize) == 0) alias_guard = false;
+    if (alias_guard && munmap(reinterpret_cast<void*>(alias_window), alias_window_size) == 0) alias_guard = false;
 }
 
 uint64_t map_section(uint64_t addr, uint64_t offset, uint64_t size, int prot, Kind kind) {
@@ -241,6 +272,11 @@ uint64_t map_section(uint64_t addr, uint64_t offset, uint64_t size, int prot, Ki
 }
 
 }  // namespace
+
+void set_write_watch_forget_hook(WriteWatchForgetHook hook) { forget_hook.store(hook); }
+void notify_write_watch_forget(uint64_t addr, uint64_t size) {
+    if (auto hook = forget_hook.load()) hook(addr, size, false);
+}
 
 uint64_t protection_page_size() { return host_page; }
 
@@ -369,7 +405,12 @@ bool initialised() { std::lock_guard guard(lock); return ready; }
 
 void shutdown() {
     std::lock_guard guard(lock);
-    for (auto& [addr, region] : regions) munmap(reinterpret_cast<void*>(addr), region.size);
+    for (const auto& [addr, region] : regions) {
+        if (!release_mapping(addr, region.size)) {
+            std::perror("nxrt: release guest mapping during shutdown");
+            std::abort();
+        }
+    }
     regions.clear();
     vm_clear();
     if (section) std::fclose(section);
@@ -378,7 +419,7 @@ void shutdown() {
     heap_grants.clear();
     ++epoch;
     drop_guard();
-    alias_window = 0;
+    alias_window = alias_window_size = 0;
     kernel_next = kKernelBase;
     ready = false;
 }
@@ -387,6 +428,12 @@ uint64_t alias_base() {
     std::lock_guard guard(lock);
     choose_alias_window();
     return alias_window;
+}
+
+uint64_t alias_size() {
+    std::lock_guard guard(lock);
+    choose_alias_window();
+    return alias_window_size;
 }
 
 void release_alias_guard() { std::lock_guard guard(lock); drop_guard(); }
@@ -470,13 +517,23 @@ int heap_rw_pages(uint64_t addr, uint64_t size) {
 
 uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
     std::lock_guard guard(lock);
-    if (!size || size % kAllocGranularity || at % kAllocGranularity || offset % kAllocGranularity ||
-        offset > heap_size || size > heap_size - offset || !choose_alias_window()) return 0;
+    if (!section || !size || size % kAllocGranularity || at % kAllocGranularity ||
+        offset % kAllocGranularity || !choose_alias_window()) return 0;
+#ifdef __APPLE__
+    if (alias_window_size < kAliasSize && (size > alias_window_size ||
+        (at && (at < alias_window || at - alias_window > alias_window_size - size)))) {
+        std::fprintf(stderr, "nxrt: heap alias 0x%llx + 0x%llx outside Darwin alias window 0x%llx + 0x%llx\n",
+                     (unsigned long long)at, (unsigned long long)size,
+                     (unsigned long long)alias_window, (unsigned long long)alias_window_size);
+        return 0;
+    }
+#endif
+    if (offset > heap_size || size > heap_size - offset) return 0;
     drop_guard();
     if (at) return map_section(at, offset, size, access(p), Kind::Alias);
     // Skip our existing views in one step. Exact hints also detect mappings
     // owned by other host libraries without overwriting them.
-    for (uint64_t cand = alias_window; cand <= alias_window + kAliasSize - size;) {
+    for (uint64_t cand = alias_window; cand <= alias_window + alias_window_size - size;) {
         auto next = regions.lower_bound(cand);
         if (next != regions.end() && next->first < cand + size) {
             cand = round_up(next->first + next->second.size, kAllocGranularity);

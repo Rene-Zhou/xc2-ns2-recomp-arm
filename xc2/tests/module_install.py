@@ -22,8 +22,7 @@ def make_module(name, sites):
                 address = int(fields[1], 16)
                 if bases[name] <= address < bases[name] + 0x40000000:
                     hooks.append(address - bases[name])
-    # End every hook-rooted function straight away. Align segments to 16 KiB
-    # so the guest protections are representable on both native hosts.
+    # End each hook immediately and retain retail-style 4 KiB segment alignment.
     ret = 0xD65F03C0
     code = bytearray(max([0x100, *hooks]) + 4)
     for pos in hooks:
@@ -38,8 +37,8 @@ def make_module(name, sites):
         words = (ret,)
     struct.pack_into("<II", code, 0, 0x14000002, 0x60)  # b +8; MOD0 offset
     struct.pack_into("<" + "I" * len(words), code, 8, *words)
-    ro_addr = (len(code) + 0x3fff) & ~0x3fff
-    data_addr = ro_addr + 0x4000
+    ro_addr = (len(code) + 0xfff) & ~0xfff
+    data_addr = ro_addr + 0x1000
     struct.pack_into("<4siiii", code, 0x60, b"MOD0", data_addr - 0x60,
                      data_addr + 0x100 - 0x60, data_addr + 0x100 - 0x60, -0x60)
     ro = bytearray(0x100)

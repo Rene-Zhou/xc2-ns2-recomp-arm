@@ -63,7 +63,7 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
             return kernel::kOk;
         case 1: out = kPriorityMaskApp; return kernel::kOk;                   // PriorityMask
         case 2: out = mem::alias_base(); return kernel::kOk;                  // AliasRegionAddress
-        case 3: out = mem::kAliasSize; return kernel::kOk;                    // AliasRegionSize
+        case 3: out = mem::alias_size(); return kernel::kOk;                    // AliasRegionSize
         case 4: out = mem::kHeapBase; return kernel::kOk;                     // HeapRegionAddress
         case 5: out = mem::kHeapMax; return kernel::kOk;                      // HeapRegionSize
         case 6: out = svc_total_memory(); return kernel::kOk;              // TotalMemorySize

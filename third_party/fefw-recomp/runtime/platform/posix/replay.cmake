@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set(nxrt_replay_sources
     "${nxrt_root}/src/gfx/gfx_tuning.cpp"
-    "${nxrt_root}/src/diag/watchdog.cpp"
-    "${nxrt_root}/src/diag/gauge.cpp"
     "${nxrt_root}/platform/posix/write_watch.cpp"
     "${nxrt_root}/src/gfx/nvn/api_device.cpp"
     "${nxrt_root}/src/gfx/nvn/api_dlss.cpp"

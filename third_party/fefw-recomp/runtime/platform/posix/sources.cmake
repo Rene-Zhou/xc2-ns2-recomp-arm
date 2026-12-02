@@ -3,6 +3,7 @@
 set(nxrt_memory_sources
     "${nxrt_root}/platform/posix/memory.cpp"
     "${nxrt_root}/src/mem/vm_map.cpp")
+set(nxrt_darwin_memory_sources "${nxrt_root}/platform/posix/guest_reserve.S")
 set(nxrt_loader_sources
     "${nxrt_root}/src/loader/module.cpp"
     "${nxrt_root}/src/loader/nso.cpp"
@@ -11,6 +12,7 @@ set(nxrt_loader_sources
     "${nxrt_root}/src/core/dispatch.cpp"
     "${nxrt_root}/src/core/guest_calls.cpp"
     "${nxrt_root}/src/core/hooks.cpp"
+    "${nxrt_root}/src/core/switch2.cpp"
     "${nxrt_root}/src/core/switch2_graphics.cpp"
     "${nxrt_root}/src/eh/catch_call.cpp"
     "${nxrt_root}/src/eh/handlers.cpp"
@@ -39,6 +41,14 @@ set(nxrt_loader_sources
     "${nxrt_root}/platform/posix/fs_volume_host.cpp"
     "${nxrt_root}/src/services/fs_volume.cpp"
     "${nxrt_root}/src/services/common.cpp"
+    "${nxrt_root}/src/services/network.cpp"
+    "${nxrt_root}/src/services/pl.cpp"
+    "${nxrt_root}/src/services/logfault.cpp"
+    "${nxrt_root}/src/services/misc.cpp"
+    "${nxrt_root}/src/services/npad_readers.cpp"
+    "${nxrt_root}/src/diag/gauge.cpp"
+    "${nxrt_root}/src/diag/watchdog.cpp"
+    "${nxrt_root}/src/kernel/busy_mutex.cpp"
     "${nxrt_root}/src/services/acc.cpp"
     "${nxrt_root}/src/services/am.cpp"
     "${nxrt_root}/src/services/swkbd_prompt.cpp"
@@ -68,7 +78,6 @@ set(nxrt_audio_sources
     "${nxrt_root}/src/services/audio_wav.cpp")
 set(nxrt_input_sources
     "${nxrt_root}/platform/posix/controller.cpp"
-    "${nxrt_root}/src/services/npad_readers.cpp"
     "${nxrt_root}/src/gfx/play/pad_map.cpp")
 set(nxrt_platform_sources
     "${nxrt_root}/src/gfx/platform.cpp"

@@ -11,12 +11,13 @@
 #include <span>
 #include <thread>
 #include <vector>
-#include <windows.h>
 
 #include "svc_test_util.h"
 
 #include "nxrt/config.h"
+#ifdef _WIN32
 #include "../src/services/amiibo.h"
+#endif
 
 NXTEST_GROUP(svc_misc)
 
@@ -129,9 +130,7 @@ NXTEST(misc_aoc_base_id_and_empty_list) {
 NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
     nxsvc::Env env;
     config_clear();
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_aoc_98_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "nxrt_aoc_98_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
@@ -163,16 +162,16 @@ NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
 NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
     nxsvc::Env env;
     config_clear();
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_aoc_unicode_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "nxrt_aoc_unicode_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
     // Non-ASCII folder name and an unpaired surrogate UTF-16 folder name (issue #25).
-    std::filesystem::create_directories(dir / L"\u4e2d\u6587\u76ee\u5f55", ec);
+    std::filesystem::create_directories(dir / u8"\u4e2d\u6587\u76ee\u5f55", ec);
+#ifdef _WIN32
     const std::wstring bad_utf16 = std::wstring(L"dlc_") + static_cast<wchar_t>(0xD800) + L"_folder";
     std::filesystem::create_directories(dir / bad_utf16, ec);
+#endif
     config_set("process", "program_id", "0x0100E95004038000");
     config_set("aoc", "dir", dir.string().c_str());
     config_set("aoc", "list", "1");
@@ -205,11 +204,10 @@ NXTEST(misc_caps_album_is_empty) {
     CHECK_EQ(list.get<uint64_t>(0), 0u);
 }
 
+#ifdef _WIN32
 NXTEST(misc_caps_su_saves_png) {
     nxsvc::Env env;
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_album_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "nxrt_album_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     config_set("album", "dir", dir.string().c_str());
@@ -231,6 +229,8 @@ NXTEST(misc_caps_su_saves_png) {
     std::filesystem::remove_all(dir, ec);
     config_clear();
 }
+
+#endif
 
 NXTEST(misc_mii_empty_database) {
     nxsvc::Env env;
@@ -291,6 +291,7 @@ NXTEST(misc_nfp_user_no_device) {
     CHECK(det.result != 0u);
 }
 
+#ifdef _WIN32
 namespace {
 
 namespace amiibo = services::amiibo;
@@ -429,6 +430,8 @@ NXTEST(misc_nfp_scan_mount_unmount) {
     REQUIRE(nfp.call(19) == 0);
     CHECK_EQ(nfp.value(), 0u);
 }
+
+#endif
 
 NXTEST(misc_ectx_accepts_context) {
     nxsvc::Env env;

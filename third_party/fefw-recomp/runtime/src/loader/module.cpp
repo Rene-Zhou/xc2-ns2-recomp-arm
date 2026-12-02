@@ -511,29 +511,24 @@ bool LoaderAccess::protect(Module& m) {
         uint64_t first = (align_up(m.relro_start_, mem::kPage) - lo) / mem::kPage, last = (align_down(m.relro_start_ + m.relro_size_, mem::kPage) - lo) / mem::kPage;
         for (uint64_t p = first; p < last && p < pages; p++) perm[p] &= ~static_cast<uint8_t>(PF_W);
     }
-    // A 16 KiB host page may contain four 4 KiB guest pages. Ignore segment
-    // padding when choosing host access, but refuse to silently make rodata
-    // writable when two actual guest segments need different write access.
+    // Host protection covers all present guest pages sharing the hardware page.
+    size_t widened = 0;
     const size_t stride = mem::protection_page_size() / mem::kPage;
     std::vector<mem::Prot> host((pages + stride - 1) / stride, mem::Prot::None);
     for (size_t h = 0; h < host.size(); ++h) {
-        int writable = -1;
+        bool has_readonly = false;
         uint8_t flags = 0;
         for (size_t p = h * stride; p < std::min(pages, (h + 1) * stride); ++p) {
             if (!has[p]) continue;
-            const bool write = (perm[p] & PF_W) != 0;
-            if (writable >= 0 && writable != write) {
-                NXLOG_E(kTag, "%s: incompatible segment protections in host page at 0x%llx",
-                        m.name().c_str(), (unsigned long long)(m.base_ + h * mem::protection_page_size()));
-                return false;
-            }
-            writable = write;
+            if (!(perm[p] & PF_W)) has_readonly = true;
             flags |= perm[p];
         }
+        if (has_readonly && (flags & PF_W)) ++widened;
         if (flags & PF_X) host[h] = (flags & PF_W) ? mem::Prot::RWX : mem::Prot::RX;
         else if (flags & PF_W) host[h] = mem::Prot::RW;
         else if (flags & PF_R) host[h] = mem::Prot::R;
     }
+    if (widened) NXLOG_W(kTag, "%s: widened write access on %zu mixed-permission host pages", m.name().c_str(), widened);
     for (size_t h = 0; h < host.size();) {
         size_t next = h + 1;
         while (next < host.size() && host[next] == host[h]) ++next;

@@ -835,7 +835,8 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     static const bool vamm = config_get_bool("nvn", "pool_mirror_vamm", true);
     const uint64_t b0 = reinterpret_cast<uint64_t>(pg->base);
     const uint64_t ab = mem::alias_base();
-    const bool in_alias = b0 >= ab && b0 + pg->size <= ab + mem::kAliasSize;
+    const uint64_t span = mem::alias_size();
+    const bool in_alias = b0 >= ab && pg->size <= span && b0 - ab <= span - pg->size;
     if (!pg->viewed && !(vamm && in_alias)) return nullptr;
     const uint64_t budget = mirror_cap_bytes();
     if (budget == 0) return nullptr;

@@ -6,6 +6,15 @@ add_library(nxrt_memory STATIC ${nxrt_memory_sources})
 target_compile_features(nxrt_memory PUBLIC cxx_std_20)
 target_include_directories(nxrt_memory PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 
+if(APPLE)
+    target_sources(nxrt_memory PRIVATE ${nxrt_darwin_memory_sources})
+    # Pull the zero-fill section out of the static archive in every executable.
+    target_link_options(nxrt_memory INTERFACE
+        "LINKER:-u,_nxrt_guest_reserve"
+        "LINKER:-segaddr,__NXRT_GUEST,0x7000000000"
+        "LINKER:-segprot,__NXRT_GUEST,rw,-")
+endif()
+
 add_library(nxrt_loader STATIC ${nxrt_loader_sources})
 target_include_directories(nxrt_loader PUBLIC "${NXRECOMP_ROOT}/include")
 target_link_libraries(nxrt_loader PUBLIC nxrt_memory ${CMAKE_DL_LIBS})

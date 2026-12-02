@@ -9,9 +9,6 @@
 #else
 #include <unistd.h>
 #include "posix_thread_sample.h"
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 #include "../../platform/posix/read_mapped.h"
 #endif
 #include <filesystem>
@@ -28,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "executable_path.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -291,23 +289,6 @@ std::string emit_dump(const std::string& report_path, const std::string& header)
     return text;
 }
 
-std::string exe_path() {
-#ifdef _WIN32
-    char b[4096];
-    const DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    return std::string(b, n);
-#elif defined(__APPLE__)
-    uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    std::vector<char> path(size);
-    if (!size || _NSGetExecutablePath(path.data(), &size)) return {};
-    return path.data();
-#else
-    std::error_code ec;
-    return std::filesystem::read_symlink("/proc/self/exe", ec).string();
-#endif
-}
-
 bool take_request(const std::string& path) {
 #ifdef _WIN32
     return DeleteFileA(path.c_str()) != 0;
@@ -424,7 +405,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     if (opt.seconds < 0) return;  // disabled
     const double secs = opt.seconds > 0 ? opt.seconds : config_get_double("diag", "watchdog_seconds", 10.0);
     if (!(secs > 0)) return;      // disabled (also for a NaN value)
-    const std::string exe = exe_path();
+    const std::string exe = detail::executable_path();
     c.threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);

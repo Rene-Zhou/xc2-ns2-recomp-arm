@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-namespace nxrt::services { void register_npad_readers(); }
+namespace nxrt::services {
+void register_npad_readers();
+void install_npad_hle();
+}
 
 namespace nxrt::controller {
 

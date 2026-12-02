@@ -25,12 +25,15 @@ set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
 add_executable(nxrt_service_tests fsp.cpp "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
     "${runtime_tests}/test_svc_vi_nv.cpp" "${runtime_tests}/test_svc_am.cpp" "${runtime_tests}/test_svc_acc.cpp"
+    "${runtime_tests}/test_kernel_busy_mutex.cpp" "${runtime_tests}/test_svc_network.cpp"
+    "${runtime_tests}/test_svc_pl.cpp" "${runtime_tests}/test_svc_logfault.cpp" "${runtime_tests}/test_svc_misc.cpp"
     "${runtime_tests}/test_svc_hid.cpp"
     "${runtime_tests}/test_svc_settings.cpp" "${runtime_tests}/test_svc_power.cpp"
     "${runtime_tests}/test_svc_time.cpp" "${runtime_tests}/test_svc_timezone.cpp"
     "${runtime_tests}/test_kernel_sync.cpp" "${runtime_tests}/test_svc_info.cpp"
     "${runtime_tests}/test_ipc.cpp" "${runtime_tests}/test_svc_fs_romfs.cpp" "${runtime_tests}/test_svc_fs_volume.cpp" "${runtime_tests}/test_eh.cpp"
     "${runtime_tests}/test_eh_abi3.cpp" "${runtime_tests}/test_eh_typeinfo.cpp")
+target_compile_definitions(nxrt_service_tests PRIVATE NXRT_TEST_DATA_DIR="${runtime_tests}/data")
 target_include_directories(nxrt_service_tests PRIVATE "${runtime_tests}")
 target_link_libraries(nxrt_service_tests PRIVATE nxrt_loader)
 add_test(NAME guest_sync COMMAND nxrt_service_tests sync)
@@ -61,7 +64,7 @@ endif()
 add_test(NAME kernel_sync COMMAND nxrt_service_tests kernel_sync)
 set_tests_properties(kernel_sync PROPERTIES TIMEOUT 90)
 
-foreach(group svc_hid svc_vi_nv svc_am svc_acc svc_settings svc_power svc_time svc_timezone ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
+foreach(group kernel_busy_mutex svc_network svc_pl svc_logfault svc_misc svc_hid svc_vi_nv svc_am svc_acc svc_settings svc_power svc_time svc_timezone ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
     add_test(NAME ${group} COMMAND nxrt_service_tests ${group})
     set_tests_properties(${group} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -91,7 +94,8 @@ set_tests_properties(process_svc PROPERTIES TIMEOUT 15)
 add_executable(nxrt_memory_svc_test svc_memory.cpp)
 target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_loader)
 add_test(NAME guest_memory_svc COMMAND nxrt_memory_svc_test)
-set_tests_properties(guest_memory_svc PROPERTIES TIMEOUT 15)
+add_test(NAME guest_physical_memory COMMAND nxrt_memory_svc_test physical)
+set_tests_properties(guest_memory_svc guest_physical_memory PROPERTIES TIMEOUT 15)
 
 if(NXRT_BUILD_INPUT)
     add_executable(nxrt_controller_test controller.cpp)
@@ -105,6 +109,21 @@ add_test(NAME guest_fsp COMMAND nxrt_service_tests guest_fsp)
 set_tests_properties(guest_fsp PROPERTIES ENVIRONMENT "NXRT_FS_ROMFS=${CMAKE_CURRENT_BINARY_DIR}/romfs" TIMEOUT 15)
 
 if(TARGET nxrt_shader_cache)
+    set(game "${runtime_tests}/../games/xc2ns2")
+    add_executable(xc2_boot_test retail_boot.cpp ../../src/xc2_boot_posix.cpp ../../src/x2_opus301.cpp
+        "${game}/xc2ns2_core.cpp" "${game}/xc2ns2_data.cpp")
+    target_include_directories(xc2_boot_test PRIVATE "${game}")
+    target_link_libraries(xc2_boot_test PRIVATE nxrt_nvn)
+    if(NXRT_BUILD_GRAPHICS)
+        target_compile_definitions(xc2_boot_test PRIVATE XC2_NATIVE_GRAPHICS)
+        target_link_libraries(xc2_boot_test PRIVATE nxrt_graphics)
+    endif()
+    foreach(mode defaults ini cli segments)
+        set(dir "${CMAKE_CURRENT_BINARY_DIR}/boot-${mode}")
+        file(MAKE_DIRECTORY "${dir}")
+        add_test(NAME retail_boot_${mode} COMMAND xc2_boot_test ${mode})
+        set_tests_properties(retail_boot_${mode} PROPERTIES WORKING_DIRECTORY "${dir}" TIMEOUT 30)
+    endforeach()
     add_executable(xc2_nvn_api_tests "${runtime_tests}/test_main.cpp"
         "${runtime_tests}/../src/gfx/nvn/nvn_gpu_stub.cpp"
         "${runtime_tests}/gfx/test_nvn_builders.cpp" "${runtime_tests}/gfx/test_nvn_blend_color.cpp"
@@ -125,6 +144,8 @@ if(TARGET nxrt_shader_cache)
 endif()
 
 if(NXRT_BUILD_GRAPHICS)
+    target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_graphics)
+    target_compile_definitions(nxrt_memory_svc_test PRIVATE TEST_WRITE_WATCH)
     add_executable(nxrt_texture_tests "${runtime_tests}/test_main.cpp" texture_codec.cpp
         "${runtime_tests}/gfx/test_nvn_format.cpp" "${runtime_tests}/gfx/test_nvn_texdata.cpp")
     target_include_directories(nxrt_texture_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")

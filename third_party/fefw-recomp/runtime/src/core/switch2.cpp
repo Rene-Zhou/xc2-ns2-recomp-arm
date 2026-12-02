@@ -8,6 +8,7 @@
 #include "nxrt/game.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "nxrt/nxmodule.h"
 #include "nxrt/movie_vdec.h"
 #include "nxrt/video_codec.h"
 #include "nxrt/switch2_graphics.h"
@@ -16,6 +17,7 @@ namespace nxrt {
 
 namespace {
 
+#ifdef _WIN32
 // nn::movie (Switch 2's multimedia library) decodes through nn::codec video decoders, which need the GraphicsSupervisor and the NVDEC of
 // the skipped GPU boot. With [media] video_decoder = host (src/media/video_codec.cpp) they answer on the host and the SDK's own
 // nn::movie::Initialize runs. With it off, nn::movie::Initialize reports failure (a non-zero nn::Result) and the library is never used:
@@ -39,6 +41,8 @@ void movie_open_unavailable(::Ctx* c) {
     c->x[0] = 0x1a4cb;   // stand-in non-zero nn::Result
 }
 
+#endif
+
 // nn::nifm::HandleNetworkRequestErrorResult shows the network connection applet (library applet 0x0F) so the user can fix a failed
 // network request. Library applets do not exist here and the SDK aborts when creating one fails, so the call answers as if the user
 // backed out of the applet: a non-zero nn::Result (nifm, module 110), and the game carries on offline (Mario Kart World: Time Trials).
@@ -56,9 +60,7 @@ namespace services {
 void install_npad_hle();   // hid.cpp: nn::hid::detail::GetNpadStates on the host (NXRT_HID_NPAD_HLE=1)
 }
 
-void install_switch2_hle() {
-    if (game::info().platform != game::Platform::Switch2) return;
-    install_switch2_graphics_hle(extras::hdr_note_layer_luminance);
+void install_switch2_sdk_hle() {
     struct { const char* name; HleFn fn; } const items[] = {
         // nn::codec::video (hardware video decode) opens its IPC session through nn::gsv::GetUserSession(), the GraphicsSupervisor of the
         // skipped GPU boot, and locks a null session object. Mario Kart World only calls Initialize/Finalize (void) from its movie player.
@@ -70,7 +72,17 @@ void install_switch2_hle() {
     for (const auto& it : items) {
         hle_register(it.name, it.fn);
         module_override_symbol(it.name);
+#ifndef _WIN32
+        if (auto addr = nxmodule_find_export(it.name)) fn_register(addr, it.fn);
+#endif
     }
+}
+
+#ifdef _WIN32
+void install_switch2_hle() {
+    if (game::info().platform != game::Platform::Switch2) return;
+    install_switch2_graphics_hle(extras::hdr_note_layer_luminance);
+    install_switch2_sdk_hle();
     if (!media::video_codec_enabled() && !media::movie_decoder_enabled()) {
         const bool at_open = game::info().movie_fail_at_open;
         const char* sym = at_open ? "_ZN2nn5movie14MediaExtractor11SetUriMediaEPKci" : "_ZN2nn5movie10InitializeEv";
@@ -80,5 +92,7 @@ void install_switch2_hle() {
     install_fiber_hle();
     services::install_npad_hle();   // hid.cpp: nn::hid::detail::GetNpadStates on the host (NXRT_HID_NPAD_HLE=1, HANDOVER 86.18)
 }
+
+#endif
 
 }  // namespace nxrt

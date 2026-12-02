@@ -305,7 +305,7 @@ void init_heap_tables(uint64_t size) {
 // First address >= from at which `size` bytes are free in the alias region; 0 when there is none.
 uint64_t find_free_alias(uint64_t from, uint64_t size) {
     const uint64_t base = alias_base();
-    const uint64_t limit = base + kAliasSize;
+    const uint64_t limit = base + alias_size();
     uint64_t cand = std::max(from, base);
     for (;;) {
         if (cand >= limit || size > limit - cand) return 0;
@@ -454,6 +454,8 @@ void release_alias_guard() {
                 static_cast<unsigned long long>(kAliasSize));
     }
 }
+
+uint64_t alias_size() { return kAliasSize; }
 
 uint64_t alias_base() {
     if (const uint64_t cached = g_alias_base.load(std::memory_order_acquire)) return cached;

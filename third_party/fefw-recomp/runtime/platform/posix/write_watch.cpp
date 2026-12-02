@@ -2,6 +2,7 @@
 // The GPU imports the guest's actual pages. Track optional texture and pool caches by
 // comparing armed 4 KiB guest pages, including writes through other mappings of the heap.
 #include "nxrt/write_watch.h"
+#include "nxrt/memory.h"
 #include "read_mapped.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <set>
 
 namespace nxrt::mem::ww {
 namespace {
@@ -18,7 +20,9 @@ struct Sample {
     Bytes bytes;
     bool valid = true;
 };
-std::atomic<uint64_t> failed_reads{0};
+std::atomic<uint64_t> failed_reads{0}, forgotten{0};
+std::mutex regions_mutex;
+std::set<Region*> regions;
 }
 
 struct Region {
@@ -26,15 +30,46 @@ struct Region {
     mutable std::mutex mutex;
     mutable std::map<uint64_t, Sample> armed;
     mutable std::vector<uint64_t> dirty;
+    std::set<uint64_t> banned;
 };
 
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!addr || !size || size - 1 > UINT64_MAX - addr) return nullptr;
     const uint64_t base = addr & ~(page_size - 1);
-    return new(std::nothrow) Region{base, (addr + size - 1 - base) / page_size + 1, {}, {}, {}};
+    auto* r = new(std::nothrow) Region{base, (addr + size - 1 - base) / page_size + 1, {}, {}, {}, {}};
+    if (r) {
+        std::lock_guard lock(regions_mutex);
+        regions.insert(r);
+        set_write_watch_forget_hook(forget);
+    }
+    return r;
 }
 
-void region_destroy(Region* r) { delete r; }
+void region_destroy(Region* r) {
+    std::lock_guard lock(regions_mutex);
+    regions.erase(r);
+    if (regions.empty()) set_write_watch_forget_hook(nullptr);
+    delete r;
+}
+
+void forget(uint64_t addr, uint64_t size, bool ban) {
+    if (!size || size - 1 > UINT64_MAX - addr) return;
+    const uint64_t first = addr / page_size, last = (addr + size - 1) / page_size;
+    std::lock_guard registry_lock(regions_mutex);
+    for (Region* r : regions) {
+        const auto base = r->base / page_size;
+        if (last < base || first >= base + r->pages) continue;
+        const auto begin = std::max(first, base) - base;
+        const auto end = std::min(last - base + 1, r->pages);
+        std::lock_guard lock(r->mutex);
+        for (auto it = r->armed.lower_bound(begin); it != r->armed.end() && it->first < end;) {
+            r->dirty.push_back(it->first);
+            it = r->armed.erase(it);
+            forgotten.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ban) for (auto p = begin; p < end; ++p) r->banned.insert(p);
+    }
+}
 uint64_t region_base(const Region* r) { return r ? r->base : 0; }
 uint64_t region_pages(const Region* r) { return r ? r->pages : 0; }
 
@@ -74,7 +109,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     };
     Bytes now;
     for (uint64_t p = first; p < first + count; ++p) {
-        if (!sample(*r, p, now)) {
+        if (r->banned.contains(p) || !sample(*r, p, now)) {
             abandon();
             return false;
         }
@@ -115,7 +150,11 @@ bool any_valid(const Region* r, uint64_t first, uint64_t count) {
     }
     return false;
 }
-bool page_banned(const Region* r, uint64_t p) { return !in_range(r, p, 1); }
+bool page_banned(const Region* r, uint64_t p) {
+    if (!in_range(r, p, 1)) return true;
+    std::lock_guard lock(r->mutex);
+    return r->banned.contains(p);
+}
 
 void invalidate(Region* r, uint64_t first, uint64_t count) {
     if (!in_range(r, first, count)) return;
@@ -186,7 +225,7 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     }
 }
 void capture_stats(uint64_t* forgot, uint64_t* failures) {
-    if (forgot) *forgot = 0;
+    if (forgot) *forgot = forgotten.exchange(0, std::memory_order_relaxed);
     if (failures) *failures = failed_reads.exchange(0, std::memory_order_relaxed);
 }
 

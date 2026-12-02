@@ -9,12 +9,11 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
 #include "nxrt/services.h"
-#ifdef XC2_NATIVE_INPUT
 #include "nxrt/controller.h"
-#endif
 #ifdef XC2_NATIVE_GRAPHICS
 #include "nxrt/gfx.h"
 #include "nxrt/extras.h"
+#include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/nvn_backend.h"
 #ifdef XC2_NATIVE_MEDIA
@@ -61,6 +60,7 @@ void pump_player_window() {
     window_events();
     if (nxrt::platform::quit_requested()) {
         NXLOG_I("boot", "Window closed by player");
+        nxrt::watchdog_stop();
         nxrt::nvn::backend_flush_caches();
         nxrt::log_flush();
         // Guest and shader workers can still be running. Avoid tearing down their shared state.
@@ -144,6 +144,7 @@ extern "C" void xc2_rt_set_modules(const ModEntry* entries, int count) {
 }
 
 extern "C" int xc2_rt_main(int argc, char** argv) {
+    nxrt_register_game_xc2ns2_core();
     std::filesystem::path exefs, romfs;
 #ifdef XC2_NATIVE_GRAPHICS
     bool windowed = false;
@@ -178,11 +179,23 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         std::fprintf(stderr, "Usage: xc2_boot --exefs DIR [--romfs DIR] [--link host] [--gfx %s] [--log FILE]\n", modes);
         return 2;
     }
+    const char* ini = std::getenv("NXRT_INI");
+    const bool loaded = nxrt::config_load_file(ini && *ini ? ini : "nxrt.ini");
     nxrt::log_init(logging);
-    nxrt_register_game_xc2ns2_core();
-    if (romfs.empty()) romfs = exefs.parent_path() / "romfs";
-    nxrt::config_set("fs", "romfs", std::filesystem::absolute(romfs).string().c_str());
-    nxrt::config_set("fs", "save_dir", std::filesystem::absolute(exefs.parent_path() / "save").string().c_str());
+    NXLOG_I("config", "%s: %s", nxrt::config_file_path().c_str(), loaded ? "loaded" : "using defaults");
+    if (!nxrt::config_has("nvn", "gob_switch1")) nxrt::config_set("nvn", "gob_switch1", "1");
+    if (!nxrt::config_has("process", "program_id")) nxrt::config_set("process", "program_id", "0x0100E95004038000");
+    if (!nxrt::config_has("nvn", "present_interval_hz")) nxrt::config_set("nvn", "present_interval_hz", "30");
+    if (!romfs.empty() || !nxrt::config_has("fs", "romfs")) {
+        if (romfs.empty()) romfs = exefs.parent_path() / "romfs";
+        nxrt::config_set("fs", "romfs", std::filesystem::absolute(romfs).string().c_str());
+    }
+    if (!nxrt::config_has("fs", "save_dir"))
+        nxrt::config_set("fs", "save_dir", std::filesystem::absolute(exefs.parent_path() / "save").string().c_str());
+    if (!nxrt::mem::init()) {
+        NXLOG_E("boot", "Cannot reserve the guest address space");
+        return 1;
+    }
     nxrt::svc_init();
     nxrt::services::register_all();
     for (const auto& mod : modules) {
@@ -200,9 +213,14 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         if (!result.ok()) return 1;
         NXLOG_I("boot", "%s: registered %zu functions", mod.file, result.functions);
     }
+    nxrt::kernel::install_spin_hint();
+    nxrt::kernel::install_busy_mutex_hle();
+    nxrt::install_switch2_sdk_hle();
     nxrt::install_fiber_hle();
 #ifdef XC2_NATIVE_INPUT
     nxrt::services::register_npad_readers();
+#else
+    nxrt::services::install_npad_hle();
 #endif
 #ifdef XC2_NATIVE_AUDIO
     if (std::getenv("XC2_301_AUDIO")) xc2_audio301_install();
@@ -253,6 +271,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
 #endif
     const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
     if (!main_handle) return 1;
+    xc2::install_rtld_flag_hook(rtld->base());
     xc2::install_retail_sdk_boot(nxrt::module_by_name("sdk")->base(), main_handle);
     auto* ctx = nxrt::kernel::current_ctx();
     // Host relocation followed by entry at rtld+0, with the retail boot register state.
@@ -273,6 +292,9 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         nxrt::svc_set_busy_hook(pump);
         nxrt::kernel::set_blocked_hook(nxrt::kernel::current_thread()->host_tid, pump);
     }
+#ifdef XC2_NATIVE_GRAPHICS
+    nxrt::watchdog_start();
+#endif
     nxrt::dispatch_call(ctx, rtld->base());
     const auto status = static_cast<int>(ctx->x[0] & 0xff);
     NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());
@@ -281,6 +303,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         nxrt::svc_set_busy_hook(nullptr);
     }
 #ifdef XC2_NATIVE_GRAPHICS
+    nxrt::watchdog_stop();
     window_events = nullptr;
 #endif
     nxrt::services::stop_hid_sampling();

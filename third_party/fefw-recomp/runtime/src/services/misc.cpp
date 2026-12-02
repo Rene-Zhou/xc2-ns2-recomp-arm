@@ -31,14 +31,21 @@
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
+#ifdef _WIN32
 #include "nxrt/tt.h"
 #include "amiibo.h"
-#include "services_internal.h"
 
 #include <windows.h>
 #include <bcrypt.h>
 
 #pragma comment(lib, "bcrypt")
+#else
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
+#endif
+#include "services_internal.h"
 
 namespace nxrt::services {
 
@@ -113,17 +120,24 @@ std::shared_ptr<Service> make_csrng() {
         s.add_cmd(0, "GenerateRandomBytes", [](Request& req, Response&) -> uint32_t {
             const ipc::Buffer b = req.out_buf(0);
             uint64_t off = 0;
+#ifdef _WIN32
             if (tt::deterministic()) {                       // test tooling: a seeded stream, so replays see the same random numbers
                 tt::rng_fill(buf_mut(b), static_cast<size_t>(b.size));
                 return 0;
             }
+#endif
             while (off < b.size) {
+#ifdef _WIN32
                 const uint64_t n = std::min<uint64_t>(b.size - off, 0x10000000ull);
                 const NTSTATUS st = BCryptGenRandom(nullptr, buf_mut(b) + off, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 if (!BCRYPT_SUCCESS(st)) {
                     NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(st));
                     return kNotSupported;
                 }
+#else
+                const uint64_t n = std::min<uint64_t>(b.size - off, 256);
+                if (getentropy(buf_mut(b) + off, n) != 0) return kNotSupported;
+#endif
                 off += n;
             }
             NXLOG_D("csrng", "GenerateRandomBytes: %llu bytes", static_cast<unsigned long long>(b.size));
@@ -385,6 +399,7 @@ static std::string aoc_romfs_of_id(uint64_t id) {
 }
 
 static std::filesystem::path aoc_path_from_str(const std::string& p) {
+#ifdef _WIN32
     if (p.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.data(), static_cast<int>(p.size()), nullptr, 0);
     UINT cp = CP_UTF8;
@@ -398,6 +413,9 @@ static std::filesystem::path aoc_path_from_str(const std::string& p) {
     std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(cp, flags, p.data(), static_cast<int>(p.size()), w.data(), n);
     return std::filesystem::path(std::move(w));
+#else
+    return std::filesystem::path(p);
+#endif
 }
 
 static bool aoc_is_dir(const std::string& p) {
@@ -485,7 +503,7 @@ static const std::vector<uint32_t>& aoc_indices() {
                 if (ec) { ec.clear(); continue; }
                 std::error_code dec;
                 if (!e.is_directory(dec) || dec) continue;
-                const auto& name = e.path().filename().native();
+                const auto name = e.path().filename().native();
                 if (name.size() != 16) continue;
                 uint64_t id = 0;
                 bool hex = true;
@@ -800,6 +818,7 @@ std::shared_ptr<Service> make_nfc_user() {
     });
 }
 
+#ifdef _WIN32
 constexpr uint64_t kNfpPlayerOne = 1;
 constexpr uint32_t kNfpInvalidArgument = res(115, 65);
 constexpr uint32_t kNfpWrongDeviceState = res(115, 73);
@@ -1025,6 +1044,19 @@ std::shared_ptr<Service> amiibo::make_nfp_user(FindController find, ScanTag scan
 }
 
 namespace {
+#else
+std::shared_ptr<Service> make_nfp_offline() {
+    return make_iface("nn::nfp::detail::IUser", [](Service& s) {
+        s.add_cmd(0, "Initialize", accept("nfp", "Initialize"));
+        s.add_cmd(1, "Finalize", accept("nfp", "Finalize"));
+        s.add_cmd(2, "ListDevices", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<int32_t>(0);
+            return 0;
+        });
+        s.add_cmd(3, "StartDetection", nfp_no_device("nfp", "StartDetection"));
+    });
+}
+#endif
 
 // IUserManager of nfc:user, nfc:mf:u and nfp:user: CreateUserInterface returns the user object for that service. The nfc:mf:u
 // IUser has no command table here (its ids are not in the sources read), so its commands answer kStubService.
@@ -1289,16 +1321,22 @@ void register_misc() {
     add("hwopus", [] { return make_hwopus(); });
     add("aoc:u", [] { return make_aoc(); });
     add("caps:u", [] { return make_album_app(); });
+#ifdef _WIN32
     add("caps:su", [] { return make_screenshot_app(); });
+#endif
     add("mii:u", [] { return make_mii_static(); });
     add("irs", [] { return make_irs(); });
     add("nfc:user", [] { return make_user_manager("nn::nfc::detail::IUserManager", &make_nfc_user); });
     add("nfc:mf:u", [] { return make_user_manager("nn::nfc::mifare::detail::IUserManager", &make_mifare_user); });
+#ifdef _WIN32
     add("nfp:user", [] {
         return make_user_manager("nn::nfp::detail::IUserManager", [] {
             return amiibo::make_nfp_user(amiibo::find_controller, amiibo::scan);
         });
     });
+#else
+    add("nfp:user", [] { return make_user_manager("nn::nfp::detail::IUserManager", make_nfp_offline); });
+#endif
     add("ectx:aw", [] { return make_ectx(); });
     add("pcm", [] { return make_iface("pcm", [](Service&) {}); });
     add("banana", [] { return std::make_shared<BananaService>(); });

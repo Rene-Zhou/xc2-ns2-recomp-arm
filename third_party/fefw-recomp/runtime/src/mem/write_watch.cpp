@@ -500,7 +500,7 @@ void poll_write_watch(Region* r) {
                 (unsigned long long)g_ww_polls.exchange(0), g_ww_poll_us.exchange(0) / 1000.0, (unsigned long long)g_ww_poll_hits.exchange(0));
 }
 
-// [memory] vamm_write_watch (default on): regions may also lie in the alias window [kAliasBase, +kAliasSize), where MapPhysicalMemory
+// [memory] vamm_write_watch (default on): regions may also lie in the alias window reported by GetInfo, where MapPhysicalMemory
 // commits private pages (the nn::os VAMM: XC2 NS2's big vertex/index pools). arm() takes only private pages there (MEM_PRIVATE: a
 // MapSharedMemory / MapTransferMemory view of the heap section in the same window is another view of heap pages and never armed), and
 // svc_memory.cpp forgets the pages of every Map/UnmapPhysicalMemory before it changes them.
@@ -510,7 +510,7 @@ bool vamm_watch_on() {
 }
 bool in_alias_window(uint64_t start, uint64_t end) {
     const uint64_t ab = alias_base();
-    return start >= ab && end <= ab + kAliasSize && start < end;
+    return start >= ab && end <= ab + alias_size() && start < end;
 }
 
 }  // namespace

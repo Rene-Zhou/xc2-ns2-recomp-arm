@@ -69,7 +69,10 @@ NXTEST(info_alias_and_heap_regions) {
     CHECK_EQ(r.x1, nxrt::mem::alias_base());
     r = call(kSvcGetInfo, 3);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::mem::kAliasSize);
+    const auto size = nxrt::mem::alias_size();
+    CHECK_EQ(r.x1, size);
+    CHECK(size > 0 && size <= nxrt::mem::kAliasSize);
+    CHECK(nxrt::mem::alias_base() + size <= (1ull << 39));
     r = call(kSvcGetInfo, 4);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, nxrt::mem::kHeapBase);

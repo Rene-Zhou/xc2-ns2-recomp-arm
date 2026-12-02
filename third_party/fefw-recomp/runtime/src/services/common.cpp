@@ -55,16 +55,14 @@ void register_all() {
     register_settings();
     register_time();
     register_power();
-#ifdef _WIN32
     register_logfault();
-#endif
     register_am();
     register_acc();
     register_hid();
-#ifdef _WIN32
     register_pl();
     register_network();
     register_misc();
+#ifdef _WIN32
     register_audio();
 #endif
     register_vi_nv();
@@ -75,16 +73,14 @@ void reset_all() {
     settings_reset();
     time_reset();
     power_reset();
-#ifdef _WIN32
     logfault_reset();
-#endif
     am_reset();
     acc_reset();
     hid_reset();
-#ifdef _WIN32
     pl_reset();
     network_reset();
     misc_reset();
+#ifdef _WIN32
     audio_reset();
 #endif
     vi_nv_reset();
