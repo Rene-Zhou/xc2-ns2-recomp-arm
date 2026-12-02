@@ -12,6 +12,7 @@
 #include "nxrt/services.h"
 #include "nxrt/controller.h"
 #ifdef XC2_NATIVE_GRAPHICS
+#include "xc2_play_posix.h"
 #include "nxrt/gfx.h"
 #include "nxrt/extras.h"
 #include "nxrt/diag.h"
@@ -71,7 +72,7 @@ void pump_player_window() {
 
 class PlayerGraphics {
 public:
-    nxrt::FrameLimiter* limiter() { return &limiter_; }
+    nxrt::FrameLimiter* limiter() { return play_started_ ? nxrt::play::limiter() : &limiter_; }
 
     PlayerGraphics() {
         instance_ = this;
@@ -79,18 +80,26 @@ public:
     }
 
     bool open_window() {
+        xc2::play_posix::load();
         if (!nxrt::platform::init({.gamepads = true, .video = true})) return false;
         active_ = true;
         if (!nxrt::platform::create_window({.title = "Xenoblade Chronicles 2"})) return false;
         if (!create_device(false)) return false;
         std::string error;
         renderer_ = nxrt::gfx::Renderer::create(*device_, {}, &error);
-        if (!renderer_) NXLOG_E("boot", "Cannot start Vulkan presentation: %s", error.c_str());
-        return renderer_ != nullptr;
+        if (!renderer_) {
+            NXLOG_E("boot", "Cannot start Vulkan presentation: %s", error.c_str());
+            return false;
+        }
+        play_started_ = play_session_.start(*device_, *renderer_);
+        if (!play_started_) NXLOG_E("boot", "Cannot start POSIX play session");
+        return play_started_;
     }
 
     ~PlayerGraphics() {
         nxrt::nvn::set_device_initializer(nullptr);
+        play_session_.stop();
+        play_started_ = false;
         if (backend_) nxrt::nvn::shutdown_backend();
         renderer_.reset();
         device_.reset();
@@ -117,7 +126,7 @@ private:
         nxrt::nvn::BackendDesc desc;
         desc.device = player.device_.get();
         desc.renderer = player.renderer_.get();
-        desc.limiter = &player.limiter_;
+        desc.limiter = player.limiter();
         desc.keep_aspect = true;
         desc.register_entry_points = false;
 #ifdef XC2_NATIVE_MEDIA
@@ -133,9 +142,11 @@ private:
     std::mutex mutex_;
     bool active_ = false;
     bool backend_ = false;
+    bool play_started_ = false;
     nxrt::FrameLimiter limiter_;
     std::unique_ptr<nxrt::gfx::Device> device_;
     std::unique_ptr<nxrt::gfx::Renderer> renderer_;
+    xc2::play_posix::Session play_session_;
 };
 #endif
 }
@@ -281,25 +292,27 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         xc2::install_retail_sdk_boot(sdk->base(), main_handle);
     if (const auto* main_module = nxrt::module_by_name("main")) {
         nxrt::FrameLimiter* limiter = nullptr;
+        void (*on_boundary)() = nullptr;
 #ifdef XC2_NATIVE_GRAPHICS
         limiter = graphics.limiter();
+        if (windowed) on_boundary = xc2::play_posix::Session::frame_boundary_tick;
 #endif
-        xc2::install_retail_main_hooks(main_module->base(), limiter);
+        xc2::install_retail_main_hooks(main_module->base(), limiter, on_boundary);
     }
     auto* ctx = nxrt::kernel::current_ctx();
     // Host relocation followed by entry at rtld+0, with the retail boot register state.
     ctx->x[0] = ctx->x[1] = ctx->x[2] = ctx->x[3] = ctx->x[30] = 0;
     NXLOG_I("boot", "Entering rtld at %#llx", static_cast<unsigned long long>(rtld->base()));
     void (*pump)() = nullptr;
-#ifdef XC2_NATIVE_INPUT
-    nxrt::controller::Session controllers;
-    if (controllers.open()) pump = nxrt::controller::pump;
-#endif
 #ifdef XC2_NATIVE_GRAPHICS
     if (windowed) {
-        window_events = pump ? pump : +[] { nxrt::platform::pump_events(false); };
+        window_events = xc2::play_posix::Session::pump;
         pump = pump_player_window;
     }
+#endif
+#ifdef XC2_NATIVE_INPUT
+    nxrt::controller::Session controllers;
+    if (!pump && controllers.open()) pump = nxrt::controller::pump;
 #endif
     if (pump) {
         nxrt::svc_set_busy_hook(pump);
