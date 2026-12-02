@@ -6,6 +6,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#ifndef _WIN32
+#include <string>
+#endif
 #include <utility>
 #include <vector>
 
@@ -42,6 +45,9 @@ enum class Prot { None, R, RW, RX, RWX };
 struct Config {
     uint64_t heap_reserve = 0;        // bytes of section; 0 = [memory] heap_gb from the config (default 6 GiB)
     bool reserve_regions = true;      // reserve the stack and kernel regions (heap view is made by heap_create)
+#ifndef _WIN32
+    std::string heap_section = "auto"; // 0/off/false selects private anonymous memory
+#endif
 };
 
 bool init(const Config& cfg = {});    // idempotent; reserves stack + kernel regions, creates nothing else

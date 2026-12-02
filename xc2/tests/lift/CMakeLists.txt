@@ -22,6 +22,11 @@ enable_testing()
 add_test(NAME lifted_guest COMMAND run_lifted_guest "${guest}")
 set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 
+add_executable(nxrt_heap_backing_test heap_backing.cpp)
+target_link_libraries(nxrt_heap_backing_test PRIVATE nxrt_memory)
+add_test(NAME heap_backing COMMAND nxrt_heap_backing_test)
+set_tests_properties(heap_backing PROPERTIES TIMEOUT 15)
+
 set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
 add_executable(nxrt_service_tests fsp.cpp "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
     "${runtime_tests}/test_svc_vi_nv.cpp" "${runtime_tests}/test_svc_am.cpp" "${runtime_tests}/test_svc_acc.cpp"

@@ -3,12 +3,16 @@
 #include "../../src/mem/vm_map.h"
 
 #include <sys/mman.h>
+#include <strings.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#else
+#include <fcntl.h>
 #endif
 
 #include <algorithm>
@@ -39,7 +43,10 @@ struct Region {
 
 std::mutex lock;
 std::map<uint64_t, Region> regions;
-FILE* section = nullptr;
+bool section_enabled = true;
+#ifndef __APPLE__
+int section_fd = -1;
+#endif
 uint64_t heap_size = 0, default_heap = kHeapMax, kernel_next = kKernelBase;
 uint64_t alias_window = 0, alias_window_size = 0;
 bool alias_guard = false, ready = false;
@@ -163,13 +170,14 @@ bool change(uint64_t addr, uint64_t size, Prot prot, Change op) {
     return true;
 }
 
-bool reserve(uint64_t addr, uint64_t size) {
+bool reserve(uint64_t addr, uint64_t size, Kind kind = Kind::Fixed, int fd = -1) {
     if (!addr || addr % kAllocGranularity || !size || size > UINT64_MAX - addr ||
         size > UINT64_MAX - host_page) return false;
     size = round_up(size, kPage);
     const uint64_t bytes = round_up(size, host_page);
-    Region r{size, std::vector<int8_t>(bytes / host_page, reserved)};
-    if (map_exact(addr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) return false;
+    Region r{size, std::vector<int8_t>(bytes / host_page, reserved), kind};
+    const int flags = fd < 0 ? MAP_PRIVATE | MAP_ANON : MAP_SHARED;
+    if (map_exact(addr, bytes, PROT_NONE, flags, fd, 0) == MAP_FAILED) return false;
     regions.emplace(addr, std::move(r));
     return true;
 }
@@ -261,13 +269,54 @@ void drop_guard() {
     if (alias_guard && munmap(reinterpret_cast<void*>(alias_window), alias_window_size) == 0) alias_guard = false;
 }
 
+#ifndef __APPLE__
+int create_section_fd() {
+#ifdef __linux__
+    int fd = memfd_create("nxrt_heap", MFD_CLOEXEC);
+    if (fd >= 0 || errno != ENOSYS) return fd;
+#endif
+    FILE* file = std::tmpfile();
+    if (!file) return -1;
+    const int result = fcntl(fileno(file), F_DUPFD_CLOEXEC, 0);
+    std::fclose(file);
+    return result;
+}
+#endif
+
 uint64_t map_section(uint64_t addr, uint64_t offset, uint64_t size, int prot, Kind kind) {
-    if (!section || !size || offset % host_page || offset > heap_size || size > heap_size - offset) return 0;
-    void* got = map_exact(addr, size, prot, MAP_SHARED, fileno(section), offset);
+    if (!section_enabled || !size || offset % host_page || offset > heap_size || size > heap_size - offset) return 0;
+#ifdef __APPLE__
+    int flags = addr ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE;
+    if (addr && in_guest_segment(addr, size)) {
+        if (overlaps_region(addr, size)) {
+            errno = EADDRINUSE;
+            return 0;
+        }
+        flags |= VM_FLAGS_OVERWRITE;
+    }
+    mach_vm_address_t target = addr;
+    vm_prot_t current, maximum;
+    const auto task = mach_task_self();
+    const auto rc = mach_vm_remap(task, &target, size, 0, flags, task, kHeapBase + offset,
+                                  FALSE, &current, &maximum, VM_INHERIT_NONE);
+    if (rc != KERN_SUCCESS) {
+        errno = rc == KERN_NO_SPACE ? EADDRINUSE : ENOMEM;
+        return 0;
+    }
+    // A remap inherits the source's current protections, which can vary by page.
+    // Set access on the new view only, even if the primary is decommitted.
+    if (mprotect(reinterpret_cast<void*>(target), size, prot) != 0) {
+        if (!release_mapping(target, size)) std::abort();
+        return 0;
+    }
+    addr = target;
+#else
+    void* got = map_exact(addr, size, prot, MAP_SHARED, section_fd, offset);
     if (got == MAP_FAILED) return 0;
     addr = reinterpret_cast<uint64_t>(got);
+#endif
     regions.emplace(addr, Region{size, std::vector<int8_t>(round_up(size, host_page) / host_page,
-                    static_cast<int8_t>(kind == Kind::Heap ? reserved : prot)), kind, offset});
+                    static_cast<int8_t>(prot)), kind, offset});
     return addr;
 }
 
@@ -397,6 +446,9 @@ bool init(const Config& cfg) {
         }
     }
     default_heap = cfg.heap_reserve ? cfg.heap_reserve : kHeapMax;
+    const char* mode = std::getenv("NXRT_MEMORY_HEAP_SECTION");
+    if (!mode) mode = cfg.heap_section.c_str();
+    section_enabled = std::strcmp(mode, "0") != 0 && strcasecmp(mode, "off") != 0 && strcasecmp(mode, "false") != 0;
     ready = true;
     return true;
 }
@@ -413,8 +465,10 @@ void shutdown() {
     }
     regions.clear();
     vm_clear();
-    if (section) std::fclose(section);
-    section = nullptr;
+#ifndef __APPLE__
+    if (section_fd >= 0) close(section_fd);
+    section_fd = -1;
+#endif
     heap_size = granted = charged = 0;
     heap_grants.clear();
     ++epoch;
@@ -455,27 +509,36 @@ uint64_t alloc_kernel(uint64_t size, uint64_t align) {
 bool heap_create(uint64_t bytes) {
     if (!init()) return false;
     std::lock_guard guard(lock);
-    if (section) return true;
+    if (heap_size) return true;
     if (!bytes) bytes = default_heap;
     if (bytes > kHeapMax) return false;
-    heap_size = round_up(bytes, kAllocGranularity);
-    // Anonymous temporary file. All views use the same inode; closing the final
-    // view/file drops its contents. ftruncate reserves the sparse logical size.
-    section = std::tmpfile();
-    if (!section || ftruncate(fileno(section), static_cast<off_t>(heap_size)) != 0 ||
-        !map_section(kHeapBase, 0, heap_size, PROT_NONE, Kind::Heap)) {
+    bytes = round_up(bytes, kAllocGranularity);
+    int fd = -1;
+#ifndef __APPLE__
+    if (section_enabled) {
+        fd = create_section_fd();
+        if (fd < 0 || ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+            std::perror("nxrt: create heap section");
+            if (fd >= 0) close(fd);
+            return false;
+        }
+    }
+#endif
+    if (!reserve(kHeapBase, bytes, Kind::Heap, fd)) {
         std::perror("nxrt: create primary heap at 0x7800000000");
-        if (section) std::fclose(section);
-        section = nullptr;
-        heap_size = 0;
+        if (fd >= 0) close(fd);
         return false;
     }
+#ifndef __APPLE__
+    section_fd = fd;
+#endif
+    heap_size = bytes;
     heap_grants.assign(heap_size / kPage, 0);
     return true;
 }
 
-bool heap_exists() { std::lock_guard guard(lock); return section != nullptr; }
-bool heap_has_section() { return heap_exists(); }
+bool heap_exists() { std::lock_guard guard(lock); return heap_size != 0; }
+bool heap_has_section() { std::lock_guard guard(lock); return heap_size && section_enabled; }
 uint64_t heap_reserved() { std::lock_guard guard(lock); return heap_size; }
 uint64_t heap_committed() { std::lock_guard guard(lock); return charged; }
 uint64_t heap_granted() { std::lock_guard guard(lock); return granted; }
@@ -483,7 +546,7 @@ uint64_t heap_epoch() { std::lock_guard guard(lock); return epoch; }
 
 static bool set_heap_grant(uint64_t offset, uint64_t size, bool enable) {
     std::lock_guard guard(lock);
-    if (!section || offset > heap_size || size > heap_size - offset) return false;
+    if (!heap_size || offset > heap_size || size > heap_size - offset) return false;
     if (!size) return true;
     if (!change(kHeapBase + offset, size, enable ? Prot::RW : Prot::None,
                 enable ? Change::Commit : Change::Decommit)) return false;
@@ -517,7 +580,7 @@ int heap_rw_pages(uint64_t addr, uint64_t size) {
 
 uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
     std::lock_guard guard(lock);
-    if (!section || !size || size % kAllocGranularity || at % kAllocGranularity ||
+    if (!heap_size || !section_enabled || !size || size % kAllocGranularity || at % kAllocGranularity ||
         offset % kAllocGranularity || !choose_alias_window()) return 0;
 #ifdef __APPLE__
     if (alias_window_size < kAliasSize && (size > alias_window_size ||

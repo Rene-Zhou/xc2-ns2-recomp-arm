@@ -192,7 +192,9 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     }
     if (!nxrt::config_has("fs", "save_dir"))
         nxrt::config_set("fs", "save_dir", std::filesystem::absolute(exefs.parent_path() / "save").string().c_str());
-    if (!nxrt::mem::init()) {
+    nxrt::mem::Config memory_config;
+    memory_config.heap_section = nxrt::config_get_str("memory", "heap_section", "auto");
+    if (!nxrt::mem::init(memory_config)) {
         NXLOG_E("boot", "Cannot reserve the guest address space");
         return 1;
     }
