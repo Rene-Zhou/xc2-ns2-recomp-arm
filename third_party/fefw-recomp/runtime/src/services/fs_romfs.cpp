@@ -33,6 +33,16 @@
 #include "nxrt/write_watch.h"
 
 namespace nxrt::services::fs {
+#ifndef _WIN32
+namespace romfs_detail {
+// POSIX file APIs accept the UTF-8 bytes used for guest names directly.
+bool to_utf8(const std::filesystem::path::string_type& path, std::string& out) {
+    out = path;
+    return true;
+}
+}  // namespace romfs_detail
+#endif
+
 namespace {
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;     // "no entry" in every link field
@@ -105,8 +115,7 @@ NativePath long_path(NativePath p) {
     return L"\\\\?\\" + p;
 }
 #else
-// POSIX file APIs accept the UTF-8 bytes used for guest names directly.
-bool to_utf8(const NativePath& path, std::string& out) { out = path; return !out.empty(); }
+using romfs_detail::to_utf8;
 bool from_utf8(const std::string& text, NativePath& out) { out = text; return !out.empty(); }
 NativePath long_path(NativePath path) { return path; }
 #endif

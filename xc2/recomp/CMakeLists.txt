@@ -6,6 +6,17 @@ set(XC2_EXEFS "" CACHE PATH "Directory containing the seven retail 3.0.1 NSO fil
 if(NOT IS_DIRECTORY "${XC2_EXEFS}")
     message(FATAL_ERROR "Set XC2_EXEFS to the absolute path of your extracted 3.0.1 ExeFS.")
 endif()
+set(XC2_LIFT_JOBS "0" CACHE STRING "Maximum lifter workers per module (0 uses the host logical CPU count)")
+if(NOT XC2_LIFT_JOBS MATCHES "^(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "XC2_LIFT_JOBS must be 0 (automatic) or a positive integer")
+endif()
+set(lift_jobs "${XC2_LIFT_JOBS}")
+if(lift_jobs EQUAL 0)
+    cmake_host_system_information(RESULT lift_jobs QUERY NUMBER_OF_LOGICAL_CORES)
+    if(NOT lift_jobs)
+        set(lift_jobs 1)
+    endif()
+endif()
 include(cmake/Xc2Lifter.cmake)
 configure_file("${NXRECOMP_ROOT}/requirements.txt" lifter-requirements.txt COPYONLY)
 
@@ -39,11 +50,17 @@ foreach(module IN LISTS modules)
     if(EXISTS "${sites}")
         set(site_arg SITES "${sites}")
     endif()
-    # Keep a large retail main or sdk from becoming one enormous translation unit.
+    # On-disk bytes (including compressed segments) are a sizing heuristic. nxrecomp
+    # distributes all discovered functions across exactly this many translation units.
+    # Tiny NSOs get one shard, even when their sparse text expands substantially.
     file(SIZE "${input}" bytes)
     math(EXPR shards "1 + ${bytes} / 65536")
+    set(jobs "${lift_jobs}")
+    if(jobs GREATER shards)
+        set(jobs "${shards}")
+    endif()
     nxrecomp_add_module(xc2_mod_${name} INPUT "${input}" NAME "${name}" BASE "${base}"
-        INDEX "${index}" GAME xc2ns2 KIND "${kind}" SHARDS "${shards}" JOBS 1 ${site_arg})
+        INDEX "${index}" GAME xc2ns2 KIND "${kind}" SHARDS "${shards}" JOBS "${jobs}" ${site_arg})
     add_dependencies(xc2_modules xc2_mod_${name})
     math(EXPR index "${index} + 1")
 endforeach()

@@ -32,6 +32,18 @@
 
 NXTEST_GROUP(svc_fs_romfs)
 
+#ifndef _WIN32
+namespace nxrt::services::fs::romfs_detail {
+bool to_utf8(const std::filesystem::path::string_type& path, std::string& out);
+}
+
+NXTEST(romfs_posix_empty_name_conversion) {
+    std::string name = "previous name";
+    CHECK(nxrt::services::fs::romfs_detail::to_utf8({}, name));
+    CHECK(name.empty());
+}
+#endif
+
 namespace {
 
 using nxrt::services::fs::RomfsImage;
@@ -471,6 +483,10 @@ NXTEST(romfs_missing_folder_is_error) {
     TempTree t;
     RomfsImage img;
     std::string err;
+    CHECK(!img.build("", &err));
+    CHECK(!img.built());
+    CHECK(!err.empty());
+    err.clear();
     CHECK(!img.build(utf8(t.root / "does_not_exist"), &err));
     CHECK(!img.built());
     CHECK(!err.empty());
