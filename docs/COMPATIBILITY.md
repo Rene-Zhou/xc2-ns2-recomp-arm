@@ -47,3 +47,18 @@ Retail 3.0.1 at revision `7439de5`, with a warm cache, 1920×1080 scene and swap
 | Goldmouth Return Port | 212–222 | 566 | 56.64 | 19.64 | 22.01 |
 
 The first fight uses normal GPU visibility queries. A separate run at the same resolution measured 59.93 FPS and an 18.24 ms P99 for that fight. The route advances with A every three seconds from 12 s, skips the opening at 100 s and later cutscenes at 168 and 190 s, then moves Rex at the port from 204 s.
+
+### Layered cube rendering on M5
+
+Revision `169b125` completed the same 225-second route with a warm cache, native 1920×1080 scene and HDR10 swapchain, immediate presentation and a 60 FPS target. The production build ran without validation or per-pass GPU probes. Screen captures fell outside the four timing windows. Rex and King Crustip were visible in combat, and Rex reached Goldmouth Return Port.
+
+| Scene | Time (s) | Intervals | Mean FPS | P95 (ms) | P99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Title cloud sea | 12–26 | 547 | 39.11 | 31.47 | 35.88 |
+| Opening cutscene | 40–58 | 669 | 37.25 | 33.25 | 35.57 |
+| Rex and King Crustip | 125–145 | 1,095 | 54.81 | 26.90 | 43.95 |
+| Goldmouth Return Port | 212–222 | 475 | 47.55 | 28.05 | 39.54 |
+
+An earlier 62-second run with cube grouping enabled, before the final sampler-alias guard, averaged 53.29 FPS in the title and 53.86 FPS in the opening. Desktop workload varied independently of the benchmark. During the 225-second route macOS showed the battle window as a thumbnail while the renderer continued at 1920×1080. The source of the whole-frame difference remains unresolved.
+
+In a separate retail run, GPU timestamps covered the same 36 cube-array draws, including attachment loads and writeback, with the original and grouped paths alternating every 20 submissions. The grouped path kept the first draw in its original pass and rendered the remaining 35 in one pass. Mean GPU time for the group fell from 0.359 to 0.224 ms in the title and from 0.530 to 0.130 ms in the opening. Opening P95 fell from 2.716 to 0.283 ms. All four production timing windows exceeded the 16.67 ms budget at P99.
