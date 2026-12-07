@@ -8,6 +8,7 @@
 #include "nxrt/play.h"
 #include "pad_map.h"
 #include "play_events.h"
+#include "xc2_press_posix.h"
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -197,20 +198,24 @@ inline bool load() {
 // readers copy a coherent snapshot via ManualInputSource::poll.
 class LiveInput final : public nxrt::hid::ManualInputSource {
 public:
-    void update(const nxrt::play::Settings& settings) {
+    explicit LiveInput(const char* spec = nullptr, bool live_enabled = true) : script_(spec), live_enabled_(live_enabled) {}
+    void stop() { script_.stop(); }
+
+    void update(const nxrt::play::Settings& settings,
+                bool focused = !nxrt::platform::has_window() || nxrt::platform::focused()) {
         using namespace nxrt;
         const bool window = platform::has_window();
-        const bool focused = !window || platform::focused();
         const bool blocked = play::overlay_blocks_game();
-        const bool camera = focused && !blocked && mouse_enabled_ && settings.mouse.camera_capture;
+        const bool camera = live_enabled_ && focused && !blocked && mouse_enabled_ && settings.mouse.camera_capture;
         if (window && platform::relative_mouse() != camera) {
             platform::set_relative_mouse(camera);
             input::mouse_delta_take();
         }
         play::set_external_mouse_capture(camera);
         const auto delta = input::mouse_delta_take();
-        hid::NpadInput pad = read_pads(settings.pad);
-        if (focused && !blocked) {
+        hid::NpadInput pad;
+        if (live_enabled_) pad = read_pads(settings.pad);
+        if (live_enabled_ && focused && !blocked) {
             uint64_t keys = 0;
             float lx = 0, ly = 0, rx = 0, ry = 0;
             play::binding_output(FrameLimiter::now_ns(), &keys, &lx, &ly, &rx, &ry);
@@ -230,6 +235,7 @@ public:
         } else {
             mouse_x_ = mouse_y_ = 0;
         }
+        script_.merge(pad);
         const auto mask = play::note_external_pad(pad.buttons, pad.left.x, pad.left.y, pad.right.x, pad.right.y);
         if (blocked || play::overlay_blocks_game()) pad = {};
         pad.buttons &= ~mask;
@@ -278,6 +284,8 @@ private:
         return result;
     }
 
+    ScriptedInput script_;
+    const bool live_enabled_;
     double mouse_x_ = 0, mouse_y_ = 0;
     const bool mouse_enabled_ = nxrt::config_get_bool("xc2", "mouse_capture", true);
     const bool invert_mouse_ = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
@@ -292,6 +300,11 @@ public:
     ~Session() { stop(); }
 
     bool start(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer) {
+        const char* no_input = std::getenv("XC2_NO_INPUT");
+        return start(device, renderer, std::getenv("XC2_PRESS"), !(no_input && std::string_view(no_input) == "1"));
+    }
+
+    bool start(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer, const char* spec, bool live_enabled = true) {
         if (input_) return true;
         nxrt::play::StartOptions options;
         options.device = &device;
@@ -299,7 +312,18 @@ public:
         options.window = nxrt::platform::has_window();
         options.external_frame_boundary = true;
         if (!nxrt::play::start(options)) return false;
-        input_ = std::make_shared<LiveInput>();
+        // SDL sends physical key and mouse events directly to the overlay, outside LiveInput.
+        // Disable device-generated events during a script-only run. SDL_PushEvent still queues scripted F1.
+        if (!live_enabled) {
+            for (auto event : {SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_INPUT, SDL_EVENT_MOUSE_MOTION,
+                               SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_WHEEL}) {
+                if (SDL_EventEnabled(event)) {
+                    disabled_events_.push_back(event);
+                    SDL_SetEventEnabled(event, false);
+                }
+            }
+        }
+        input_ = std::make_shared<LiveInput>(spec, live_enabled);
         nxrt::hid::set_input_source(input_);
         nxrt::play::set_external_input_update([input = input_](const auto& settings) { input->update(settings); });
         return true;
@@ -311,13 +335,17 @@ public:
 
     void stop() {
         if (!input_) return;
+        input_->stop();
         if (nxrt::hid::input_source() == input_) nxrt::hid::set_input_source(nullptr);
         nxrt::play::set_external_mouse_capture(false);
         nxrt::play::stop();
         input_.reset();
+        for (auto event : disabled_events_) SDL_SetEventEnabled(event, true);
+        disabled_events_.clear();
     }
 
 private:
     std::shared_ptr<LiveInput> input_;
+    std::vector<SDL_EventType> disabled_events_;
 };
 }  // namespace xc2::play_posix

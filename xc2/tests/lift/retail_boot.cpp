@@ -4,6 +4,7 @@
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/hooks.h"
+#include "nxrt/kernel.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/svc.h"
@@ -18,8 +19,59 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <signal.h>
+#ifdef XC2_NATIVE_GRAPHICS
+#include "nxrt/platform.h"
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_rect.h>
+namespace xc2 {
+SDL_Point initial_window_size(SDL_Point configured, SDL_Point saved, SDL_Rect bounds, SDL_Rect usable, float density);
+}
+#endif
 
 extern "C" int xc2_rt_main(int argc, char** argv);
+
+bool check_render_intent() {
+    for (const char* var : {"NXRT_XC2_NATIVE_RES", "NXRT_XC2_NATIVE_W", "NXRT_XC2_NATIVE_H", "NXRT_XC2_RES_CLASS",
+                            "NXRT_XC2_ULTRAWIDE", "NXRT_AM_RESOLUTION", "NXRT_UPSCALE_RENDER_QUALITY",
+                            "NXRT_UPSCALE_LOCK_RENDER_SIZE", "NXRT_GFX_RENDER_SCALE", "NXRT_GFX_OUTPUT_SCALE",
+                            "XC2_RENDER_SIZE_PIN"}) {
+        unsetenv(var);
+    }
+    struct Entry { const char* s; const char* k; const char* v; };
+    auto expect = [](std::initializer_list<Entry> cfg, int win_w, int win_h, int64_t mode, int64_t rcls,
+                     int32_t w, int32_t h, int32_t aw, int32_t ah, bool from_q) {
+        nxrt::config_clear();
+        for (const auto& e : cfg) nxrt::config_set(e.s, e.k, e.v);
+        const auto got = xc2::retail_301::resolve_xc2_render_intent(win_w, win_h);
+        if (got.mode != mode || got.rcls != rcls || got.w != w || got.h != h ||
+            got.adaptive_w != aw || got.adaptive_h != ah || got.from_quality != from_q) {
+            std::fprintf(stderr,
+                         "render-intent(%dx%d): got mode=%lld rcls=%lld %dx%d adaptive=%dx%d fq=%d, "
+                         "expected mode=%lld rcls=%lld %dx%d adaptive=%dx%d fq=%d\n",
+                         win_w, win_h, static_cast<long long>(got.mode), static_cast<long long>(got.rcls),
+                         got.w, got.h, got.adaptive_w, got.adaptive_h, got.from_quality ? 1 : 0,
+                         static_cast<long long>(mode), static_cast<long long>(rcls),
+                         w, h, aw, ah, from_q ? 1 : 0);
+            return false;
+        }
+        return true;
+    };
+    return expect({}, 0, 0, 0, 0, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}}, 960, 540, 2, 3, 1920, 1080, 0, 0, false)
+        && expect({}, 2560, 1440, 2, 2, 2560, 1440, 0, 0, false)
+        && expect({}, 1920, 1080, 2, 3, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}, {"upscale", "render_quality", "quality"}},
+                  1920, 1080, 2, 3, 1280, 720, 0, 0, true)
+        && expect({{"am", "resolution", "1920x1080"}, {"upscale", "render_quality", "console"}},
+                  1920, 1080, 0, 3, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}, {"xc2", "native_res", "0"}},
+                  1920, 1080, 0, 3, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}, {"xc2", "res_class", "0"}},
+                  1920, 1080, 0, 0, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "3840x2160"}}, 3840, 2160, 0, 0, 3840, 2160, 0, 0, false)
+        && expect({}, 3440, 1440, 2, 2, 3440, 1440, 3440, 1440, false);
+}
 
 namespace {
 namespace fs = std::filesystem;
@@ -30,6 +82,38 @@ std::string_view mode;
 unsigned teardown_calls, boundary_calls;
 void teardown(Ctx*) { ++teardown_calls; }
 void boundary() { ++boundary_calls; }
+
+#ifdef XC2_NATIVE_GRAPHICS
+bool check_window_sizes() {
+    struct Case {
+        SDL_Point configured, saved;
+        SDL_Rect bounds, usable;
+        float density;
+        SDL_Point expected;
+    };
+    const SDL_Rect desktop{0, 0, 2560, 1440}, usable{0, 24, 2560, 1360};
+    const Case cases[] = {
+        {{}, {}, {0, 0, 3840, 2160}, {0, 30, 3840, 2070}, 1, {2560, 1440}},
+        {{}, {}, desktop, usable, 2, {1280, 720}},
+        {{}, {}, desktop, usable, 1.5f, {1706, 960}},
+        {{}, {}, {0, 0, 5120, 2160}, {0, 24, 5120, 2050}, 2, {1706, 720}},
+        {{}, {}, {0, 0, 800, 600}, {0, 24, 800, 560}, 1, {704, 528}},
+        {{}, {}, desktop, {0, 0, 1536, 1440}, 1, {1536, 864}},
+        {{300, 200}, {1600, 900}, desktop, usable, 2, {300, 200}},
+        {{1920, 0}, {2000, 1200}, desktop, usable, 2, {2000, 1200}},
+        {{}, {320, 239}, desktop, usable, 2, {1280, 720}},
+        {{}, {}, {}, {}, 0, {1280, 720}},
+    };
+    for (const auto& c : cases) {
+        const auto size = xc2::initial_window_size(c.configured, c.saved, c.bounds, c.usable, c.density);
+        if (size.x != c.expected.x || size.y != c.expected.y) {
+            std::fprintf(stderr, "window %dx%d, expected %dx%d\n", size.x, size.y, c.expected.x, c.expected.y);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 bool check_main_hooks() {
     const bool ini = mode == "ini";
@@ -118,6 +202,29 @@ bool check_page(Ctx* c, uint64_t addr, uint32_t state, uint32_t perm) {
 
 void guest_entry(Ctx* c) {
     namespace mem = nxrt::mem;
+    if (mode.starts_with("signal-")) {
+#ifdef XC2_NATIVE_GRAPHICS
+        if (mode == "signal-headless" && !SDL_InitSubSystem(SDL_INIT_AUDIO)) std::_Exit(1);
+        if (mode == "signal-sigint") {
+            int width, height;
+            nxrt::platform::pixel_size(&width, &height);
+            if (width <= 0 || height <= 0 || height > 1440) {
+                std::fprintf(stderr, "unexpected automatic drawable size %dx%d\n", width, height);
+                std::_Exit(1);
+            }
+        }
+#endif
+        if (mode == "signal-ignored") {
+            struct sigaction action{};
+            if (sigaction(SIGINT, nullptr, &action) || action.sa_handler != SIG_IGN) std::_Exit(1);
+        }
+        std::puts("signal fixture ready");
+        std::fflush(stdout);
+        // Exercise the window thread's blocked-wait pump, without a guest frame.
+        nxrt::kernel::sleep_ns(5'000'000'000);
+        std::fprintf(stderr, "guest sleep finished without signal termination\n");
+        std::_Exit(1);
+    }
     const bool defaults = mode == "defaults";
     auto path = [&](const char* key, const char* value) {
         return nxrt::config_get_str("fs", key) == fs::absolute(value).string();
@@ -175,6 +282,10 @@ void write_nso(const fs::path& path, bool gameplay = false) {
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
     mode = argv[1];
+    if (mode == "render-intent") return check_render_intent() ? 0 : 1;
+#ifdef XC2_NATIVE_GRAPHICS
+    if (mode == "window-size") return check_window_sizes() ? 0 : 1;
+#endif
     fs::create_directories("exefs");
     write_nso("exefs/rtld");
     if (mode == "segments") {
@@ -208,7 +319,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     setenv("NXRT_HID_NPAD_HLE", "1", 1);
-    if (mode != "defaults") {
+    const bool signal_test = mode.starts_with("signal-");
+    if (mode != "defaults" && !signal_test) {
         write_nso("exefs/sdk");
         write_nso("exefs/main", true);
         setenv("NXRT_INI", "custom.ini", 1);
@@ -230,7 +342,13 @@ int main(int argc, char** argv) {
     const NxModule game{.name="main", .index=2, .base=main_base, .text_end=main_base + 0x822604, .fns=ticks, .nfns=3};
     const ModEntry modules[] = {{"rtld", &linker, &nxrt::kAbiVersion}, {"sdk", &library, &nxrt::kAbiVersion},
                                 {"main", &game, &nxrt::kAbiVersion}};
-    xc2_rt_set_modules(modules, mode == "defaults" ? 1 : 3);
+    xc2_rt_set_modules(modules, mode == "defaults" || signal_test ? 1 : 3);
+    if (signal_test) {
+        char program[] = "xc2_boot", exefs[] = "--exefs", folder[] = "exefs", gfx[] = "--gfx";
+        char headless[] = "headless", window[] = "window";
+        char* args[] = {program, exefs, folder, gfx, mode == "signal-headless" ? headless : window, nullptr};
+        return xc2_rt_main(5, args);
+    }
     char program[] = "xc2_boot", exefs[] = "--exefs", folder[] = "exefs", romfs[] = "--romfs", cli[] = "cli-romfs";
     char* args[] = {program, exefs, folder, romfs, cli, nullptr};
     return xc2_rt_main(mode == "cli" ? 5 : 3, args) == ok ? 0 : 1;

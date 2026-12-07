@@ -30,7 +30,7 @@ Nothing derived from the game is ever committed or packaged:
 <your dlc dir>/        optional add-on content      (NXRT_AOC_DIR)
 ```
 
-If your dump is packaged as a `.nup`, inspect and extract it with `tools/analysis/nup_extract.py` (`--list`, `--verify`, `--pkg N --part exefs|romfs --out DIR`; compressed packages require `pip install zstandard`).
+If your dump is packaged as a `.nup`, inspect and extract it with `tools/analysis/nup_extract.py` (pass `--nup FILE` with `--list`, `--verify`, or `--pkg N --part exefs|romfs --out DIR`). Python 3.14+ uses the built-in `compression.zstd` to verify or extract compressed files. On Python 3.13 and earlier, install `zstandard` with `python3 -m pip install zstandard`.
 
 ---
 

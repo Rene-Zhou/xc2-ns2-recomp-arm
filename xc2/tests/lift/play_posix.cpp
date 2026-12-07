@@ -6,6 +6,7 @@
 #include "nxrt/dispatch.h"
 #include "../../../third_party/fefw-recomp/runtime/src/services/hid_shm.h"
 #include <SDL3/SDL.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +14,7 @@
 using namespace nxrt;
 namespace {
 using xc2::play_posix::Session;
+using namespace std::chrono_literals;
 using services::hidshm::NpadCommonState;
 
 int fail(const char* message) {
@@ -62,6 +64,76 @@ bool read_pad(NpadCommonState& state, uint32_t player = 0) {
     return !ctx.x[0] && count == 1 && state.attributes;
 }
 
+bool parser_cases() {
+    using xc2::play_posix::press::parse;
+    const auto edges = parse(" , quit#90;\n ls@.25+.5\tF1#60;  a#0 ");
+    if (edges.size() != 6 || edges[0].at != 0s || edges[0].control->button != hid::btn(hid::kBtnA) ||
+        !edges[1].release || edges[1].id != edges[0].id || edges[1].at != 120ms ||
+        edges[2].control->button != hid::btn(hid::kBtnStickL) || edges[2].at != 250ms ||
+        !edges[3].release || edges[3].at != 750ms || edges[3].id != edges[2].id ||
+        edges[4].control->event != SDL_EVENT_KEY_DOWN || edges[4].at != 1s ||
+        edges[5].control->event != SDL_EVENT_QUIT || edges[5].at != 1500ms) return false;
+
+    // The first sixteen tokens are in HID bit order, followed by the short aliases.
+    const auto buttons = parse("A@0 B@0 X@0 Y@0 LsTiCk@0 Rstick@0 L@0 R@0 ZL@0 ZR@0 PLUS@0 MINUS@0 "
+                               "DPL@0 DPU@0 DPR@0 DPD@0 ls@0 rS@0");
+    if (buttons.size() != 36) return false;
+    for (unsigned i = 0; i < 18; ++i) {
+        const auto mask = i < 16 ? 1ull << i : hid::btn(i == 16 ? hid::kBtnStickL : hid::kBtnStickR);
+        if (buttons[i].release || buttons[i].control->button != mask ||
+            !buttons[i + 18].release || buttons[i + 18].id != buttons[i].id) return false;
+    }
+
+    const auto sticks = parse("LSU@0 LSD@0 LSL@0 LSR@0 rsu@0 rsd@0 rsl@0 rsr@0");
+    if (sticks.size() != 16) return false;
+    constexpr hid::StickValue directions[] = {{0, 32767}, {0, -32767}, {-32767, 0}, {32767, 0}};
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto& c = *sticks[i].control;
+        const auto axis = i < 4 ? c.left : c.right;
+        const auto other = i < 4 ? c.right : c.left;
+        if (axis.x != directions[i % 4].x || axis.y != directions[i % 4].y || other.x || other.y) return false;
+    }
+    return parse("x unknown@0 A@ A@oops B#-1 B@1xx F1@nan quit@inf LS@1e999 "
+                 "LS@1e80 LS@0+NAN A@0+ B@@2 B@0+-1 B@0+.2x X@1+2+3").empty();
+}
+
+template<class Predicate>
+bool wait_for(Predicate ready) {
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    do {
+        pump();
+        if (ready()) return true;
+    } while (std::chrono::steady_clock::now() < until);
+    return false;
+}
+
+bool both_pads(uint64_t buttons, int ly = 0, int rx = 0) {
+    for (uint32_t slot : {0u, hid::kNpadHandheld}) {
+        NpadCommonState state{};
+        if (!read_pad(state, slot) || state.buttons != (buttons | hid::stick_buttons({0, ly}, {rx, 0})) ||
+            state.lx || state.ly != ly || state.rx != rx || state.ry) return false;
+    }
+    return true;
+}
+
+bool unfocused_press() {
+    // The offscreen renderer has no window. Supply the focus state that the window thread would sample.
+    xc2::play_posix::LiveInput input("Y@0+.25,LSU@0+.25,RSR@0+.25", true);
+    play::Settings settings;
+    auto matches = [&](int value) {
+        input.update(settings, false);
+        const auto snap = input.get();
+        for (auto slot : {0u, hid::kNpadSlotHandheld}) {
+            const auto& pad = snap.npad[slot];
+            if (!pad.connected || pad.style != (slot ? hid::NpadStyle::Handheld : hid::NpadStyle::FullKey) ||
+                pad.buttons != (value ? hid::btn(hid::kBtnY) : 0) || pad.left.x || pad.left.y != value ||
+                pad.right.x != value || pad.right.y) return false;
+        }
+        return true;
+    };
+    return wait_for([&] { return matches(32767); }) && wait_for([&] { return matches(0); });
+}
+
 bool draw_overlay(gfx::Renderer& renderer) {
     // The green rectangle uses ImGui's white atlas texel. Read it back from
     // the Vulkan attachment to check dynamic rendering, font upload and submit.
@@ -93,9 +165,50 @@ bool draw_overlay(gfx::Renderer& renderer) {
     return pixel[0] < 4 && pixel[1] > 250 && pixel[2] < 4;
 }
 
+int exercise_script(gfx::Device& device, gfx::Renderer& renderer, SDL_Joystick* joystick) {
+    Session session;
+    const bool key_was_enabled = SDL_EventEnabled(SDL_EVENT_KEY_DOWN);
+    const bool mouse_was_enabled = SDL_EventEnabled(SDL_EVENT_MOUSE_BUTTON_DOWN);
+    if (!session.start(device, renderer, "MINUS@0+60 PLUS@0+60 QUIT@.4", false)) return fail("script start failed");
+    if (SDL_EventEnabled(SDL_EVENT_KEY_DOWN) || SDL_EventEnabled(SDL_EVENT_MOUSE_BUTTON_DOWN))
+        return fail("live SDL events can still reach the overlay");
+    if (!wait_for([] { return play::overlay_blocks_game() && both_pads(0); }))
+        return fail("scripted pad chord did not reach the overlay");
+    const auto before_stop = std::chrono::steady_clock::now();
+    session.stop();
+    if (std::chrono::steady_clock::now() - before_stop >= 2s || hid::input_source())
+        return fail("stop did not interrupt pending script");
+    if (SDL_EventEnabled(SDL_EVENT_KEY_DOWN) != key_was_enabled ||
+        SDL_EventEnabled(SDL_EVENT_MOUSE_BUTTON_DOWN) != mouse_was_enabled)
+        return fail("stop did not restore live SDL events");
+
+    // A long hold outlives a second press of the same button and an opposing deflection on the same axis.
+    if (!session.start(device, renderer, "X@0+.65 LSU@0+.65 RSR@0+.65 X@0+.22 LSD@0+.22", false))
+        return fail("disabled-live-input start failed");
+    if (!key(SDL_SCANCODE_E, true) || !key(SDL_SCANCODE_W, true) ||
+        !SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_START, true)) return fail(SDL_GetError());
+    input::mouse_delta_add(14, -9);
+    const auto x = hid::btn(hid::kBtnX);
+    if (!wait_for([&] { return both_pads(x, -32767, 32767); })) return fail("live input leaked into script");
+    if (!wait_for([&] { return both_pads(x, 32767, 32767); })) return fail("overlapping release cleared active holds");
+    if (!wait_for([] { return both_pads(0); })) return fail("scripted button or stick did not release");
+    if (platform::quit_requested()) return fail("cancelled QUIT fired in the next session");
+    session.stop();
+
+    if (!session.start(device, renderer, "F1@0 RSR@0+60 F1@.45 QUIT@.55", false))
+        return fail("scripted overlay start failed");
+    if (!wait_for([] { return play::overlay_blocks_game() && both_pads(0); }))
+        return fail("scripted F1 did not open and block game input");
+    if (!draw_overlay(renderer)) return fail("scripted F1 overlay did not render");
+    if (!wait_for([] { return !play::overlay_blocks_game() && both_pads(0, 0, 32767); }))
+        return fail("scripted F1 did not close and restore game input");
+    if (!wait_for([] { return platform::quit_requested(); })) return fail("scripted QUIT did not reach platform");
+    return 0;
+}
+
 int exercise(gfx::Device& device, gfx::Renderer& renderer) {
     Session session;
-    if (!session.start(device, renderer)) return fail("play start failed");
+    if (!session.start(device, renderer, nullptr)) return fail("play start failed");
     services::register_npad_readers();
     if (!key(SDL_SCANCODE_W, true) || !key(SDL_SCANCODE_E, true)) return fail(SDL_GetError());
     input::mouse_delta_add(6, -2);
@@ -106,6 +219,7 @@ int exercise(gfx::Device& device, gfx::Renderer& renderer) {
         if (!read_pad(state, slot) || !(state.buttons & hid::btn(hid::kBtnA)) ||
             state.ly != 32767 || state.rx <= 0 || state.ry <= 0) return fail("keyboard/mouse did not reach NpadFullKeyState");
     }
+    if (!unfocused_press()) return fail("unfocused scripted input did not press and release on both slots");
     SDL_VirtualJoystickDesc virtual_pad;
     SDL_INIT_INTERFACE(&virtual_pad);
     virtual_pad.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -130,8 +244,7 @@ int exercise(gfx::Device& device, gfx::Renderer& renderer) {
     pump();
     NpadCommonState state{};
     if (!read_pad(state) || state.buttons || state.lx || state.ly || state.rx || state.ry) return fail("F1 leaked inputs");
-    joystick.reset();
-    if (!SDL_DetachVirtualJoystick(id)) return fail(SDL_GetError());
+    if (!SDL_SetJoystickVirtualButton(joystick.get(), SDL_GAMEPAD_BUTTON_START, false)) return fail(SDL_GetError());
     if (!key(SDL_SCANCODE_F1, false) || !key(SDL_SCANCODE_F1, true)) return fail(SDL_GetError());
     pump();
     if (play::overlay_blocks_game() || !read_pad(state) || state.buttons || state.rx || state.ry)
@@ -141,16 +254,21 @@ int exercise(gfx::Device& device, gfx::Renderer& renderer) {
     if (!read_pad(state) || !(state.buttons & hid::btn(hid::kBtnB))) return fail("game input did not resume");
     session.stop();
     if (hid::input_source()) return fail("HID source outlived play mode");
-    return 0;
+    const int result = exercise_script(device, renderer, joystick.get());
+    joystick.reset();
+    if (!SDL_DetachVirtualJoystick(id)) return fail(SDL_GetError());
+    return result;
 }
 }
 
 int main() {
+    if (!parser_cases()) return fail("XC2_PRESS parser cases failed");
     char dir[] = "play-posix-XXXXXX";
     if (!mkdtemp(dir)) return fail("cannot create test directory");
     ControlsDir controls{std::filesystem::absolute(dir)};
     const auto path = (controls.path / "controls.ini").string();
     config_set("play", "controls", path.c_str());
+    config_set("play", "quit_on_close", "0");  // Observe the quit flag and validate teardown in this process.
     if (!xc2::play_posix::load() || !settings_roundtrip(path)) return fail("controls.ini defaults or round-trip failed");
 
     gfx::DeviceDesc desc;
