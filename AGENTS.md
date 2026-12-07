@@ -4,7 +4,7 @@ Guidance for human developers and coding agents working on this Arm64-only fork 
 
 ## What this repository is
 
-This fork (`Rene-Zhou/xc2-ns2-recomp-arm`, branch `port/arm64`) statically recompiles the Switch 2 Edition 3.0.1 NSO modules to run natively on **Apple Silicon (macOS)** and **Linux Arm64** over Vulkan 1.3 / MoltenVK. It is not an emulator: [nxrecomp](https://github.com/drakolordx7/nxrecomp) lifts the seven ARM64 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) ahead of time into C++, and the POSIX/Arm64 runtime in `third_party/fefw-recomp/` replays Horizon OS calls and NVN/NVN2 command buffers on Vulkan.
+This fork (`Rene-Zhou/xc2-ns2-recomp-arm`, branch `main`) statically recompiles the Switch 2 Edition 3.0.1 NSO modules to run natively on **Apple Silicon (macOS)** and **Linux Arm64** over Vulkan 1.3 / MoltenVK. It is not an emulator: [nxrecomp](https://github.com/drakolordx7/nxrecomp) lifts the seven ARM64 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) ahead of time into C++, and the POSIX/Arm64 runtime in `third_party/fefw-recomp/` replays Horizon OS calls and NVN/NVN2 command buffers on Vulkan.
 
 Legacy Windows reference files (`xc2/src/xc2_boot.cpp`, `launcher/`, `tools/build/`, `tools/run/*.cmd`, `xc2/release/`) remain temporarily in-tree only as a hook/behavior reference during retail 3.0.1 Arm64 bring-up. New features, fixes, CI, and documentation target **Apple Silicon** and **Linux Arm64** exclusively.
 
@@ -47,7 +47,7 @@ cmake --build "$out/lift" --parallel
 ctest --test-dir "$out/lift" --output-on-failure
 ```
 
-On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the three Vulkan rendering tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`) run with Khronos validation enabled. See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
+On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the Vulkan/NVN rendering and pool tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`, `nvn_pool_import`, `nvn_staged_pool`, `nvn_refused_pool_import`, `nvn_disjoint_pool_copy`, `nvn_capture_frame_batch`, `nvn_bind_plan`, and `play_posix`) run with Khronos validation enabled (**74/74** tests with `NXRT_BUILD_GRAPHICS=ON`, or **34/34** media-only headless). See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
 ## Before committing or opening a PR
 

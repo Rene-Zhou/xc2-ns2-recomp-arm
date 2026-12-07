@@ -4,12 +4,12 @@
 
 **Static recompilation targeting Apple Silicon (macOS) and Linux Arm64**
 
-[![Arm64 CI](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml/badge.svg?branch=port%2Farm64)](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64)
+[![Arm64 CI](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Amain)
 [![Platform: macOS & Linux Arm64](https://img.shields.io/badge/Platform-macOS%20%26%20Linux%20Arm64-2b7fff?style=flat-square)](#build-and-test-from-source)
 [![Graphics: Vulkan 1.3 / MoltenVK](https://img.shields.io/badge/Graphics-Vulkan%201.3%20%2F%20MoltenVK-AC162C?style=flat-square)](#architecture)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
 
-[Arm64 Guide](docs/ARM64.md) · [Arm64 CI Artifacts](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64) · [Architecture](docs/ARCHITECTURE.md) · [Mods](docs/MODS.md) · [Issues](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/issues)
+[Arm64 Guide](docs/ARM64.md) · [Arm64 CI Artifacts](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Amain) · [Architecture](docs/ARCHITECTURE.md) · [Mods](docs/MODS.md) · [Issues](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/issues)
 
 </div>
 
@@ -29,9 +29,9 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 |---|---|---|
 | **M1 · Lift & Host ABI** | Synthetic AArch64 lifting, compilation, NEON/exclusive memory ops, and host ABI checks pass on both `macos-arm64` and `linux-arm64` | — |
 | **M2 · POSIX Runtime & Memory** | ELF/NSO loading on 4 KiB guest / 16 KiB macOS host pages, guest fibers/threads/TLS, sync primitives, RomFS/save volumes, and anonymous alias heaps pass CI | — |
-| **M3 · Retail 7-Module Boot Chain** | 7-module synthetic ABI/relocation/boot smoke tests, POSIX `svcMapPhysicalMemory`/`UnmapPhysicalMemory`, retail SDK boot param & VAMM window-clamping hooks, and 3.0.1 frame-rate/resolution/16:10 camera hooks pass | First retail **3.0.1** on-hardware bring-up (`rtld` → `main` → title screen) |
-| **M4 · Graphics, Audio, Media & Input** | NVN → Vulkan 1.3 / MoltenVK replay with chunked VAMM pool import & RO SSBO fallback (**65/65** graphics & **53/53** headless CTest passing locally on Apple Silicon with MoltenVK & Khronos validation, including ImGui pixel readback, 16:10/ultrawide hook, and media EOS tests); SDL3 audio/controllers, keyboard/mouse `controls.ini`, and F1 ImGui overlay wired into `xc2_boot` | Retail command stream, MoltenVK rendering fidelity, hardware audio/controller/overlay playtesting |
-| **M5 · Arm64 Toolkit & Packaging** | Self-contained `xc2-arm64-tools` tarballs, SHA-256 verification, empty-dir install, and append-only SPIR-V cache reuse pass CI on both hosts | Full **12,137**-shader prefill and second-boot validation on a real 3.0.1 dump |
+| **M3 · Retail 7-Module Boot Chain** | 7-module synthetic ABI/relocation/boot smoke tests, POSIX `svcMapPhysicalMemory`/`UnmapPhysicalMemory`, retail SDK boot param & Option 1 VAMM window-clamping hooks (`xc2_sdk_boot.h`), and 3.0.1 frame-rate/resolution/16:10+ultrawide hooks pass; verified on Apple M5 retail **3.0.1** (`rtld` → `main` → opening cutscene, `0` live-pool escapes) | On-hardware **Linux Arm64** retail 3.0.1 boot verification |
+| **M4 · Graphics, Audio, Media & Input** | NVN → Vulkan 1.3 / MoltenVK replay with chunked VAMM pool import & RO SSBO fallback (**74/74** graphics & **34/34** media-only headless CTest passing locally on Apple Silicon with MoltenVK & Khronos validation, **0** validation errors); Apple M5 retail 3.0.1 title cloud sea (**51.80 FPS**) & opening cutscene (**47.96 FPS**) verified with `controls.ini`, F1 ImGui overlay, `XC2_PRESS`, and `0` audio underruns | Later gameplay/boss encounters, locked 60 FPS GPU headroom at 1080p on Apple M5, and on-hardware **Linux Arm64** GPU playtesting |
+| **M5 · Arm64 Toolkit & Packaging** | Self-contained `xc2-arm64-tools` tarballs, SHA-256 verification, empty-dir install, and append-only SPIR-V cache reuse pass CI on both hosts; full **12,137**-shader prefill & second-boot verified on Apple M5 retail 3.0.1 | On-hardware **Linux Arm64** retail 3.0.1 cache verification |
 
 ---
 
@@ -59,7 +59,7 @@ fefw-recomp POSIX/Arm64 runtime (kernel, HIPC, fs, audio, hid, NVN → Vulkan 1.
 
 * **Recompilation**: `nxrecomp` lifts all 7 Switch 2 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) into C++ static libraries linked directly into the native `xc2_boot` executable ([`xc2/recomp/CMakeLists.txt`](xc2/recomp/CMakeLists.txt)).
 * **Memory & Virtual Address Layout**: POSIX heaps use anonymous shared views (`mach_vm_remap` on macOS, `memfd_create` on Linux) and track 4 KiB guest permissions cleanly on 16 KiB Apple Silicon host pages. On Apple Silicon, Option 1 reserves `[0x7000000000, 0x8000000000)` via the Mach-O `__NXRT_GUEST` zero-fill segment (falling back to runtime `vm_allocate` when rejected by older toolchains) and reports the usable alias span through `nxrt::mem::alias_size()`. See [docs/ARM64.md](docs/ARM64.md) for the full VA layout decision and retail acceptance criteria.
-* **Graphics & Shaders**: NVN/NVN2 command lists replay onto Vulkan 1.3 (native Vulkan on Linux Arm64, MoltenVK on macOS) using sparse-chunked MurmurHash3 POSIX write-watching, hardware ASTC or `astcenc` + C++ `bc7e` transcoding, and a coherent mapped shadow-buffer fallback when `VK_EXT_external_memory_host` is unavailable or refused. Shaders are translated offline by the bundled `.NET` `spirv_harness` into an **append-only** SPIR-V cache.
+* **Graphics & Shaders**: NVN/NVN2 command lists replay onto Vulkan 1.3 (native Vulkan on Linux Arm64, MoltenVK on macOS) using sparse-chunked **XXH3-128** POSIX write-watching with per-submission bind reuse, Apple GPU automatic frame-level submission batching (`submit_batch = frame`), hardware ASTC or `astcenc` + C++ `bc7e` transcoding, and a coherent mapped shadow-buffer fallback when `VK_EXT_external_memory_host` is unavailable or refused. Shaders are translated offline by the bundled `.NET` `spirv_harness` into an **append-only** SPIR-V cache.
 * **Audio & Cutscenes**: Retail software Opus and `nn::audio` output streams run over SDL3 stereo/6-channel playback; 4K AV1 + Vorbis cutscenes decode via `dav1d`, `libvorbis`, and `libogg`.
 * **Input & UI**: SDL3 controller sampling (`xc2-play`), `controls.ini` keyboard/mouse remapping, and the Vulkan **F1** Dear ImGui settings/HUD overlay are wired into `xc2_boot` via [`xc2/src/xc2_play_posix.h`](xc2/src/xc2_play_posix.h).
 * **Retail 3.0.1 Hooks & VAMM Clamping**: Portable 60 fps cadence, render resolution / docked mode, adaptive 16:10 & ultrawide Hor+ camera aspect, frame-boundary pacing ([`xc2/src/xc2_hooks_301.h`](xc2/src/xc2_hooks_301.h)), and automatic Apple Silicon VAMM window sizing ([`xc2/src/xc2_sdk_boot.h`](xc2/src/xc2_sdk_boot.h)) are integrated and tested on synthetic guest modules.
@@ -68,7 +68,7 @@ fefw-recomp POSIX/Arm64 runtime (kernel, HIPC, fs, audio, hid, NVN → Vulkan 1.
 
 ## Quick Start (Arm64 Toolkit)
 
-Download the matching `xc2-arm64-tools-macos-arm64` or `xc2-arm64-tools-linux-arm64` artifact from a green run on the [branch CI workflow](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64), verify the SHA-256 digest, and extract it:
+Download the matching `xc2-arm64-tools-macos-arm64` or `xc2-arm64-tools-linux-arm64` artifact from a green run on the [branch CI workflow](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Amain), verify the SHA-256 digest, and extract it:
 
 ```bash
 shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256
@@ -179,7 +179,7 @@ cmake --install "$out/recomp" --prefix "$XC2_INSTALL"
 * **Ryujinx** (MIT) — Shader translator behind `spirv_harness`
 * **[@capibawa](https://github.com/capibawa)** — [`nxnative` (`xc2-ns2-profile`)](https://github.com/capibawa/nxnative/tree/xc2-ns2-profile) launch switches & host media patterns
 * **[AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp)** & **[Lichii](https://github.com/zortos293/Lichii)** — Address & reference findings
-* **Vendored Libraries** — SDL3, Vulkan-Headers, VMA, `astc-encoder`, `bc7enc_rdo`, `dav1d`, `libvorbis`, `libogg`, `zstd`, Dear ImGui ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+* **Vendored Libraries** — SDL3, Vulkan-Headers, VMA, `astc-encoder`, `bc7enc_rdo`, `dav1d`, `libvorbis`, `libogg`, `zstd`, `xxHash`, Dear ImGui ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 **Licence:** Project code is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). Third-party dependencies retain their respective licences. **No licence here grants any rights to Nintendo's copyrighted game code or assets; lifted user binaries remain the property of their respective rights holders.**
 

@@ -16,7 +16,7 @@ Full build reference for **Apple Silicon (`macos-arm64`)** and **Linux Arm64 (`l
 | Vulkan 1.3 + Validation | macOS: Homebrew `molten-vk`, `vulkan-loader`, `vulkan-validationlayers`; Linux: `libvulkan1`, GPU Vulkan 1.3 ICD (CI tests `mesa-vulkan-drivers` `lavapipe`) |
 | .NET 10 SDK *(optional)* | Only needed when building `spirv_harness` from source (`tools/shader`); prebuilt in the `xc2-arm64-tools` CI tarball |
 
-Pinned external dependencies (`nxrecomp`, `sdl3`, `vulkan_headers`, `volk`, `vma`, `imgui`, `zstd`, `astc-encoder`, `ryubing`, `bc7enc_rdo`) are declared with SHA-256 verification in [tools/setup/deps.lock.json](../tools/setup/deps.lock.json) and fetched automatically at configure time (no manual git clone of `nxrecomp` is required or supported, as upstream history moved).
+Pinned external dependencies (`nxrecomp`, `sdl3`, `vulkan_headers`, `volk`, `vma`, `imgui`, `zstd`, `xxhash`, `astc-encoder`, `ryubing`, `bc7enc_rdo`) are declared with SHA-256 verification in [tools/setup/deps.lock.json](../tools/setup/deps.lock.json) and fetched automatically at configure time (no manual git clone of `nxrecomp` is required or supported, as upstream history moved).
 
 ---
 
