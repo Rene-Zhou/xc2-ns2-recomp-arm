@@ -329,8 +329,8 @@ NXTEST(single_and_multi_draw_occlusion_results) {
     bind_guest(&guest, prog);
     auto cb = app.make_cmdbuf();
     REQUIRE(cb);
-    auto reports = app.make_buffer(48);
-    std::memset(reports.ptr, 0xff, 48);
+    auto reports = app.make_buffer(64);
+    std::memset(reports.ptr, 0xff, 64);
     auto tex = app.make_texture_2d(NVN_FORMAT_RGBA8, 16, 16, 0, 1, false);
     REQUIRE(tex);
     const NVNtexture* target = tex->obj.get();
@@ -345,6 +345,46 @@ NXTEST(single_and_multi_draw_occlusion_results) {
     api.nvnPolygonStateSetDefaults(&polygon);
     api.nvnPolygonStateSetCullFace(&polygon, NVN_FACE_NONE);
     api.nvnCommandBufferBindPolygonState(c, &polygon);
+    auto depth = app.make_texture_2d(NVN_FORMAT_DEPTH32F, 16, 16);
+    REQUIRE(depth);
+    api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, depth->obj.get(), nullptr);
+    NVNdepthStencilState ds{};
+    api.nvnDepthStencilStateSetDefaults(&ds);
+    api.nvnDepthStencilStateSetDepthTestEnable(&ds, true);
+    api.nvnDepthStencilStateSetDepthWriteEnable(&ds, true);
+    api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_ALWAYS);
+    api.nvnCommandBufferBindDepthStencilState(c, &ds);
+    api.nvnCommandBufferClearDepthStencil(c, 1.0f, 1, 0, 0);
+    api.nvnCommandBufferSetDepthRange(c, 0.25f, 0.25f);
+    api.nvnCommandBufferSetScissor(c, 0, 0, 8, 16);
+    const uint16_t idx[] = {0, 0, 0, 0, 1, 2, 0, 0, 0};
+    auto ib = app.make_buffer(sizeof idx, idx);
+    NVNvertexStreamState stream{};
+    api.nvnVertexStreamStateSetDefaults(&stream);
+    api.nvnVertexStreamStateSetStride(&stream, 12);
+    auto bind = [&] {
+        api.nvnCommandBufferBindVertexBuffer(c, 0, ib.address, ib.size);
+        api.nvnCommandBufferBindVertexStreamState(c, 1, &stream);
+    };
+    auto indexed = [&](unsigned first) {
+        api.nvnCommandBufferDrawElements(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT,
+                                         3, ib.address + first * sizeof(uint16_t));
+    };
+    const uint64_t merged = gpu::counters().merged_indexed_draws.load();
+    bind();
+    indexed(0);          // degenerate
+    bind();
+    indexed(3);          // consecutive: rasterizes the left half after the first three indices
+    api.nvnCommandBufferSetScissor(c, 8, 0, 8, 16);
+    indexed(6);          // state boundary, also degenerate
+    api.nvnDepthStencilStateSetDepthWriteEnable(&ds, false);
+    api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_EQUAL);
+    api.nvnCommandBufferBindDepthStencilState(c, &ds);
+    api.nvnCommandBufferSetScissor(c, 0, 0, 16, 16);
+    api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + 48);
+    api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
     for (unsigned i = 0; i < 3; ++i) {
         api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
         if (i == 2) api.nvnCommandBufferSetScissor(c, 0, 0, 0, 0);
@@ -355,6 +395,8 @@ NXTEST(single_and_multi_draw_occlusion_results) {
     app.end_and_submit(*cb);
     app.finish();
     const auto* words = reinterpret_cast<const uint64_t*>(reports.ptr);
+    CHECK_EQ(gpu::counters().merged_indexed_draws.load() - merged, 1ull);
+    if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[6], 8u * 16u);
     CHECK(words[0] > 0 && words[0] != UINT64_MAX);
     CHECK(words[2] > 0 && words[2] != UINT64_MAX);
     if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[2], 2 * words[0]);
@@ -478,6 +520,7 @@ NXTEST(readonly_depth_specialization_follows_the_fragment_shader_words) {
     shader.stage = ShaderStage::Fragment;
     shader.set_spirv(pure);
     REQUIRE(shader.readonly_depth_mode == 15u);
+    CHECK(shader.merge_indexed_draws);
     // Exercise the classifier's exclusions by injecting individual SPIR-V
     // instructions. A reload must also clear the previous positive result.
     auto rejects = [&](std::initializer_list<uint32_t> insn) {
@@ -485,9 +528,12 @@ NXTEST(readonly_depth_specialization_follows_the_fragment_shader_words) {
         words.insert(words.begin() + 18, insn);
         shader.set_spirv(std::move(words));
         CHECK_EQ(shader.readonly_depth_mode, 0u);
+        CHECK(!shader.merge_indexed_draws);
     };
     rejects({0x30010, 3, 12});          // DepthReplacing
     rejects({0x30010, 3, 9});           // already EarlyFragmentTests
+    rejects({0x40047, 4, 11, 7});       // PrimitiveId resets at a draw boundary
+    rejects({0x40047, 4, 11, 4426});    // DrawIndex
     rejects({0x40047, 4, 11, 23});      // HelperInvocation builtin
     rejects({0x50048, 4, 0, 11, 20});   // SampleMask in an interface block
     rejects({0x30047, 4, 3});           // BufferBlock (legacy SSBO)
@@ -503,9 +549,11 @@ NXTEST(readonly_depth_specialization_follows_the_fragment_shader_words) {
     words[words.size() - 2] = 0x100fd;   // OpReturn instead of discard
     shader.set_spirv(std::move(words));
     CHECK_EQ(shader.readonly_depth_mode, 0u);
+    CHECK(shader.merge_indexed_draws); // no discard needed to join ordinary triangles
     shader.set_spirv(pure);
     CHECK_EQ(shader.readonly_depth_mode, 15u);
     shader.set_spirv({});
+    CHECK(!shader.merge_indexed_draws);
     CHECK_EQ(shader.readonly_depth_mode, 0u);
 }
 

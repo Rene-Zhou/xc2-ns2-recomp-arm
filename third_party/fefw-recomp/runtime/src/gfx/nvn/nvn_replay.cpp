@@ -6206,7 +6206,10 @@ static int trace_attr_components(const uint8_t* p, int fmt, double out[4], const
     }
 }
 
-void do_draw_elements(const P_DrawElements& p) {
+static uint32_t adjacent_index_count(RecordReader& reader, const P_DrawElements& first, const BufRef& indices, uint32_t index_size);
+
+void do_draw_elements(RecordReader& reader) {
+    const auto& p = reader.payload<P_DrawElements>();
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
     if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo)) { counters().draws_skipped.fetch_add(1); return; }
@@ -6284,6 +6287,7 @@ void do_draw_elements(const P_DrawElements& p) {
     }
     const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
+    uint32_t submitted_indices = p.count;
     if (conv != PrimConversion::None || isz == 1) {
         const uint8_t* src = host_ptr(p.index_address);
         if (!src) return;
@@ -6300,9 +6304,10 @@ void do_draw_elements(const P_DrawElements& p) {
         earlyz_mask_rebuild();   // [nvn] earlyz_mask: the registration mask, derived from what the list just got
     } else {
         BufRef br = resolve_read(p.index_address, static_cast<uint64_t>(p.count) * isz, kReadIndex);
+        submitted_indices = adjacent_index_count(reader, p, br, isz);
         bind_index_buffer_cached(br.buffer, br.offset, vk_index_type(static_cast<int>(p.type)));
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, p.count, inst, 0, p.base_vertex, p.base_instance); };
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, submitted_indices, inst, 0, p.base_vertex, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
@@ -6313,7 +6318,7 @@ void do_draw_elements(const P_DrawElements& p) {
     rs_mark(kRsCall);
     ++g_sub_draws;
     g_pass_draws++;
-    g_pass_verts += static_cast<uint64_t>(p.count) * std::max<uint32_t>(1, p.instance_count);
+    g_pass_verts += static_cast<uint64_t>(submitted_indices) * std::max<uint32_t>(1, p.instance_count);
     trace_snap_after_draw();
 }
 
@@ -7465,6 +7470,63 @@ bool bind_is_same(const RecordReader& r) {
     }
 }
 
+// Look ahead only across vertex-state records that would be discarded as
+// identical. Leave the reader at the last accepted draw, so a changed bind,
+// query, predicate, nested list or any other command executes in normal order.
+static uint32_t adjacent_index_count(RecordReader& reader, const P_DrawElements& first, const BufRef& indices, uint32_t index_size) {
+    if (first.mode != NVN_DRAW_PRIMITIVE_TRIANGLES || !first.count || first.count % 3 || first.instance_count != 1 ||
+        !indices.ok || !same_binds_on() || g_dirty || S.prim_restart || S.rasterizer_discard ||
+        !S.stage[kVertex]->merge_indexed_draws || !S.stage[kFragment] || !S.stage[kFragment]->merge_indexed_draws ||
+        S.stage[kGeometry] || S.stage[kTessCtl] || S.stage[kTessEval] || g_prog_writes || g_xfb_active ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0 ||
+        g_earlyz_pending || g_earlyz_mask_ready || !g_fb_use.empty() || g_color_feedback || g_color_general ||
+        !g_pending_reports.empty() || out_any() || g_trace || g_docc_on || !g_skip_fs.empty()) return first.count;
+    uint32_t count = first.count;
+    uint32_t draws = 1, binds = 0;
+    RecordReader look = reader;
+    while (look.next()) {
+        if (look.op() == Op::BindBuffers && look.payload<P_BindBuffers>().kind == kBufVertex && bind_is_same(look)) {
+            ++binds;
+            continue;
+        }
+        if (look.op() == Op::BindVertexStreams) {
+            const uint32_t n = look.payload<P_BindVertexStreams>().count;
+            if (n != g_raw_stream_n || n > 16 || std::memcmp(g_raw_stream, look.blob<P_BindVertexStreams>(), n * sizeof(g_raw_stream[0]))) break;
+            ++binds;
+            continue;
+        }
+        if (look.op() != Op::DrawElements) break;
+        const auto& next = look.payload<P_DrawElements>();
+        const uint64_t offset = static_cast<uint64_t>(count) * index_size;
+        if (next.mode != first.mode || next.type != first.type || next.instance_count != 1 ||
+            next.base_vertex != first.base_vertex || next.base_instance != first.base_instance ||
+            !next.count || next.count % 3 || next.count > UINT32_MAX - count ||
+            next.index_address < first.index_address || next.index_address - first.index_address != offset) break;
+        const uint64_t bytes = static_cast<uint64_t>(next.count) * index_size;
+        if (offset + bytes > indices.avail) break;
+        // A continuous guest range may cross an upload, mirror chunk or pool.
+        // Resolve each original range and join only physically consecutive bytes.
+        const BufRef br = resolve_read(next.index_address, bytes, kReadIndex);
+        if (!br.ok || br.avail < bytes || br.buffer != indices.buffer || br.offset != indices.offset + offset) break;
+        count += next.count;
+        ++draws;
+        reader = look;
+        count_primitives(next.mode, next.count, 1);
+        draw_log(next.count, 1, true);
+        g_rs.binds += binds;
+        g_rs.binds_same += binds;
+        binds = 0;
+    }
+    if (draws > 1) {
+        if (counters().merged_indexed_draws.fetch_add(draws - 1, std::memory_order_relaxed) == 0)
+            NXLOG_I(kTag, "joined %u adjacent indexed draws into %u triangle-list indices", draws, count);
+        g_sub_draws += draws - 1;   // backend statistics still count the guest draws
+    }
+    g_draw_idx += draws - 1;
+    g_split_since += draws - 1;
+    return count;
+}
+
 bool is_bind_op(Op op) {
     switch (op) {
         case Op::BindProgram: case Op::BindBuffers: case Op::BindTextures: case Op::BindImages: case Op::SetTexturePool: case Op::SetSamplerPool:
@@ -7947,7 +8009,7 @@ void run_list(const CmdList& list, int depth) {
                 break;
             }
             case Op::DrawArrays: do_draw_arrays(r.payload<P_DrawArrays>()); break;
-            case Op::DrawElements: do_draw_elements(r.payload<P_DrawElements>()); break;
+            case Op::DrawElements: do_draw_elements(r); break;
             case Op::DrawIndirect: do_draw_indirect(r.payload<P_DrawIndirect>()); break;
             case Op::DrawXfb: do_draw_xfb(r.payload<P_DrawXfb>()); break;
             case Op::PushDebugGroup: {

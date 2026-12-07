@@ -941,7 +941,14 @@ bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::str
 // A color-only fragment shader may discard after an expensive calculation.
 // Rejecting occluded invocations first is equivalent when the draw cannot
 // update depth, stencil or queries and invocation membership is unobservable.
-static uint32_t readonly_depth_mode_offset(const std::vector<uint32_t>& in) {
+// The same purity checks also identify ordinary vertex/fragment shaders whose
+// triangle lists can be joined without exposing different primitive numbers,
+// subgroup membership or memory side effects.
+static uint32_t inspect_draw_boundaries(const std::vector<uint32_t>& in, ShaderStage stage, bool& can_merge) {
+    can_merge = false;
+    const bool fragment = stage == ShaderStage::Fragment;
+    if (!fragment && stage != ShaderStage::Vertex) return 0;
+    bool can_early_test = fragment;
     enum : uint32_t {
         Extension = 10, ExtInstImport = 11, MemoryModel = 14, Load = 61, Store = 62,
         CopyMemory = 63, CopyMemorySized = 64, ImageWrite = 99, ControlBarrier = 224,
@@ -963,11 +970,11 @@ static uint32_t readonly_depth_mode_offset(const std::vector<uint32_t>& in) {
         }
         if (op == ExtInstImport && (len != 6 || std::memcmp(w + 2, "GLSL.std.450", 13) != 0)) return 0;
         if (op == OpEntryPoint) {
-            if (len < 4 || w[1] != kExecutionModelFragment || entry) return 0;
+            if (len < 4 || w[1] != (fragment ? kExecutionModelFragment : kExecutionModelVertex) || entry) return 0;
             entry = w[2];
         }
         if (op == OpExecutionMode) {
-            if (len != 3 || !entry || w[1] != entry || w[2] != 7 || mode) return 0;  // OriginUpperLeft only
+            if (!fragment || len != 3 || !entry || w[1] != entry || w[2] != 7 || mode) return 0;  // OriginUpperLeft only
             mode = static_cast<uint32_t>(i);
         }
         if (op == OpVariable || op == OpTypePointer) {
@@ -984,13 +991,22 @@ static uint32_t readonly_depth_mode_offset(const std::vector<uint32_t>& in) {
             if (w[index] == DecBuiltIn) {
                 if (len <= index + 1) return 0;
                 const uint32_t builtin = w[index + 1];
-                if (builtin != 15 && builtin != 16 && builtin != 17) return 0;  // FragCoord, PointCoord, FrontFacing
+                switch (builtin) {
+                    case 15: case 16: case 17: break;  // FragCoord, PointCoord, FrontFacing
+                    case 0: case 1: case 3: case 4:   // Position, PointSize, ClipDistance, CullDistance
+                    case 5: case 6: case 42: case 43: // VertexId, InstanceId, VertexIndex, InstanceIndex
+                    case 22:                          // FragDepth
+                        can_early_test = false;
+                        break;
+                    default: return 0;
+                }
             }
         }
         if (op == Kill) discard = true;
         i += len;
     }
-    return logical_glsl && discard ? mode : 0;
+    can_merge = logical_glsl && entry;
+    return can_merge && can_early_test && discard ? mode : 0;
 }
 
 // Restrict the variant to the same side-effect-free, invocation-insensitive
@@ -1126,7 +1142,7 @@ static uint64_t rg_sample_bindings(const std::vector<uint32_t>& words, const Sha
 }
 
 void ShaderInfo::set_spirv(std::vector<uint32_t> words) {
-    readonly_depth_mode = stage == ShaderStage::Fragment ? readonly_depth_mode_offset(words) : 0;
+    readonly_depth_mode = inspect_draw_boundaries(words, stage, merge_indexed_draws);
     lod_zero_constant = 0;
     single_mip_bindings = readonly_depth_mode ? loop_sampler_bindings(words, refl, lod_zero_constant) : 0;
     rg_sample_bindings = stage == ShaderStage::Fragment ? be::rg_sample_bindings(words, refl) : 0;

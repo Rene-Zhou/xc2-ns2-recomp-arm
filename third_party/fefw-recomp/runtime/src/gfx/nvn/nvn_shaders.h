@@ -257,6 +257,7 @@ struct ShaderInfo {
     std::string hash;
     ShaderStage stage = ShaderStage::Unknown;  // from the SPIR-V execution model
     std::vector<uint32_t> spirv;
+    bool merge_indexed_draws = false;   // adjacent triangle lists cannot observe their original draw boundaries
     uint32_t readonly_depth_mode = 0;   // optional EarlyFragmentTests insertion point in these exact SPIR-V words
     uint64_t single_mip_bindings = 0;   // all sampler bindings a looped fragment shader needs checked before selecting explicit LOD 0
     uint32_t lod_zero_constant = 0;
