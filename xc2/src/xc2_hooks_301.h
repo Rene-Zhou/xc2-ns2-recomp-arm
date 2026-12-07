@@ -321,8 +321,13 @@ inline Xc2RenderIntent resolve_xc2_render_intent(int window_w, int window_h) {
         }
         return false;
     }();
+    const bool has_explicit_mode = nxrt::config_has("xc2", "native_res");
+    const bool has_explicit_rcls = nxrt::config_has("xc2", "res_class");
+    const std::string q_key = nxrt::config_get_str("upscale", "render_quality", "");
+    const bool explicit_console_quality = q_key == "console";
+    const bool custom_nvn_scale = nxrt::config_has("gfx", "render_scale") || nxrt::config_has("gfx", "output_scale");
     int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
-    const int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+    int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
     const double aspect = window_h > 0 ? static_cast<double>(window_w) / window_h : 0.0;
     if (window_w >= 1280 && window_h >= 720 && (aspect > 1.85 || aspect < 1.72) &&
         nxrt::config_get_bool("xc2", "ultrawide", true)) {
@@ -330,15 +335,21 @@ inline Xc2RenderIntent resolve_xc2_render_intent(int window_w, int window_h) {
         r.adaptive_w = std::clamp((static_cast<int>(std::lround(window_w * scale)) + 8) & ~15, 640, 3840);
         r.adaptive_h = std::clamp((static_cast<int>(std::lround(window_h * scale)) + 4) & ~7, 360, 2160);
         if (explicit_mode <= 0) explicit_mode = 2;
+    } else if (!has_explicit_rcls && (have_am_res || (window_w >= 1280 && window_h >= 720))) {
+        const int32_t out_w = have_am_res ? am_w : window_w;
+        const int32_t out_h = have_am_res ? am_h : window_h;
+        if (out_w <= 1920 && out_h <= 1080) explicit_rcls = 3;
+        else if (out_w <= 2560 && out_h <= 1440) explicit_rcls = 2;
+        if (explicit_rcls > 0 && !has_explicit_mode && !explicit_console_quality && !custom_nvn_scale)
+            explicit_mode = 2;
     }
     if (explicit_mode > 0) {
         r.mode = explicit_mode;
         r.rcls = r.adaptive_w ? 2 : explicit_rcls;
-        const int32_t def_w = r.adaptive_w ? r.adaptive_w : (have_am_res ? am_w : 2560);
-        const int32_t def_h = r.adaptive_h ? r.adaptive_h : (have_am_res ? am_h : 1440);
+        const int32_t def_w = r.adaptive_w ? r.adaptive_w : have_am_res ? am_w : (r.rcls == 3 ? 1920 : 2560);
+        const int32_t def_h = r.adaptive_h ? r.adaptive_h : have_am_res ? am_h : (r.rcls == 3 ? 1080 : 1440);
         const int64_t cw = nxrt::config_get_int("xc2", "native_w", 0);
         const int64_t ch = nxrt::config_get_int("xc2", "native_h", 0);
-        const std::string q_key = nxrt::config_get_str("upscale", "render_quality", "");
         const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(q_key.c_str());
         if (cw <= 0 && ch <= 0 && explicit_mode == 2 && rq && rq->share > 0.0) {
             // Honor [upscale] render_quality % when native_res=2 has no explicit native_w/native_h override (issue #94).

@@ -31,6 +31,48 @@ SDL_Point initial_window_size(SDL_Point configured, SDL_Point saved, SDL_Rect bo
 
 extern "C" int xc2_rt_main(int argc, char** argv);
 
+bool check_render_intent() {
+    for (const char* var : {"NXRT_XC2_NATIVE_RES", "NXRT_XC2_NATIVE_W", "NXRT_XC2_NATIVE_H", "NXRT_XC2_RES_CLASS",
+                            "NXRT_XC2_ULTRAWIDE", "NXRT_AM_RESOLUTION", "NXRT_UPSCALE_RENDER_QUALITY",
+                            "NXRT_UPSCALE_LOCK_RENDER_SIZE", "NXRT_GFX_RENDER_SCALE", "NXRT_GFX_OUTPUT_SCALE",
+                            "XC2_RENDER_SIZE_PIN"}) {
+        unsetenv(var);
+    }
+    struct Entry { const char* s; const char* k; const char* v; };
+    auto expect = [](std::initializer_list<Entry> cfg, int win_w, int win_h, int64_t mode, int64_t rcls,
+                     int32_t w, int32_t h, int32_t aw, int32_t ah, bool from_q) {
+        nxrt::config_clear();
+        for (const auto& e : cfg) nxrt::config_set(e.s, e.k, e.v);
+        const auto got = xc2::retail_301::resolve_xc2_render_intent(win_w, win_h);
+        if (got.mode != mode || got.rcls != rcls || got.w != w || got.h != h ||
+            got.adaptive_w != aw || got.adaptive_h != ah || got.from_quality != from_q) {
+            std::fprintf(stderr,
+                         "render-intent(%dx%d): got mode=%lld rcls=%lld %dx%d adaptive=%dx%d fq=%d, "
+                         "expected mode=%lld rcls=%lld %dx%d adaptive=%dx%d fq=%d\n",
+                         win_w, win_h, static_cast<long long>(got.mode), static_cast<long long>(got.rcls),
+                         got.w, got.h, got.adaptive_w, got.adaptive_h, got.from_quality ? 1 : 0,
+                         static_cast<long long>(mode), static_cast<long long>(rcls),
+                         w, h, aw, ah, from_q ? 1 : 0);
+            return false;
+        }
+        return true;
+    };
+    return expect({}, 0, 0, 0, 0, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}}, 960, 540, 2, 3, 1920, 1080, 0, 0, false)
+        && expect({}, 2560, 1440, 2, 2, 2560, 1440, 0, 0, false)
+        && expect({}, 1920, 1080, 2, 3, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}, {"upscale", "render_quality", "quality"}},
+                  1920, 1080, 2, 3, 1280, 720, 0, 0, true)
+        && expect({{"am", "resolution", "1920x1080"}, {"upscale", "render_quality", "console"}},
+                  1920, 1080, 0, 3, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}, {"xc2", "native_res", "0"}},
+                  1920, 1080, 0, 3, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "1920x1080"}, {"xc2", "res_class", "0"}},
+                  1920, 1080, 0, 0, 1920, 1080, 0, 0, false)
+        && expect({{"am", "resolution", "3840x2160"}}, 3840, 2160, 0, 0, 3840, 2160, 0, 0, false)
+        && expect({}, 3440, 1440, 2, 2, 3440, 1440, 3440, 1440, false);
+}
+
 namespace {
 namespace fs = std::filesystem;
 constexpr uint64_t rtld = 0x7700000000, sdk = 0x7500000000;
@@ -240,6 +282,7 @@ void write_nso(const fs::path& path, bool gameplay = false) {
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
     mode = argv[1];
+    if (mode == "render-intent") return check_render_intent() ? 0 : 1;
 #ifdef XC2_NATIVE_GRAPHICS
     if (mode == "window-size") return check_window_sizes() ? 0 : 1;
 #endif
