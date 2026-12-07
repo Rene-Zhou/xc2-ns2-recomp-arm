@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Use the source and destination image transitions to synchronize the pre-UI scene copy, avoiding an additional global GPU barrier.
+
 - 2026-12-07: Rank GPU pass timings by cost and split long reports into numbered lines so small and large rendering passes both survive the logger's length limit.
 
 - 2026-12-07: Reuse immutable GPU buffers for subdivided quad meshes with matching corner data and vertex layout. The bounded cache retains the same subdivision on temporary uploads and releases its buffers at device teardown.

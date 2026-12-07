@@ -130,7 +130,8 @@ void hudless_capture(Frame& f, Texture* t) {
     r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.extent = e;
     vkCmdCopyImage(f.cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
-    memory_barrier(f.cb);
+    // The next source write transitions out of TRANSFER_SRC. hudless_view()
+    // transitions the copy from TRANSFER_DST before sampling it.
     s.captured = t;
     ++s.captures;
 }
