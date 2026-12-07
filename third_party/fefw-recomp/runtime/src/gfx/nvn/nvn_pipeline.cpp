@@ -939,8 +939,16 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     const bool want_prune = !key.no_out && key.color_count > 0 && !key.dual_src &&
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
+    uint32_t uint_outputs = 0;
+    if (!want_int_out && !key.no_out && !key.dual_src) {
+        for (const ShaderIo& o : fs->refl.outputs) {
+            if (o.type != ScalarType::Float || o.location >= key.color_count || o.location >= 8) continue;
+            const auto format = static_cast<VkFormat>(key.color_format[o.location]);
+            if (vk_format_is_integer(format) && !vk_format_is_signed_int(format)) uint_outputs |= 1u << o.location;
+        }
+    }
 
-    if (!want_prune && !want_uint_smp) {
+    if (!want_prune && !want_uint_smp && !uint_outputs) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -954,6 +962,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                            (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
+    if (uint_outputs) id.push_back(0x60000000u | uint_outputs);
     if (want_uint_smp) {
         for (uint32_t i = 0; i < 64 && i < fs->refl.bindings.size(); ++i) {
             if (!((key.uint_samplers >> i) & 1ull)) continue;
@@ -982,6 +991,9 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     } else if (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536) {
         if (extras::hdr_tonemap_variant(cur, fs->hash, tmp)) { cur = std::move(tmp); changed = true; }
     }
+    // NVN stores the register bits. Retype only the outputs bound to unsigned
+    // integer views, preserving the other outputs of the same draw.
+    if (uint_outputs && spirv_outputs_to_uint(cur, tmp, uint_outputs)) { cur = std::move(tmp); changed = true; }
     if (!slots.empty()) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }
     }
@@ -993,12 +1005,22 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
 
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
     *out = StageModules{};
+#ifdef __APPLE__
+    // MoltenVK links the vertex/tessellation output directly to the fragment
+    // input on devices without geometryShader. Keep the same executable stages
+    // for linkable programs and reject a missing varying before calling Metal.
+    const bool omit_geometry = key.stage[2] && !key.xfb && !device().features().geometry_shader;
+    if (omit_geometry && !missing_outputs(key.tess[1] ? key.tess[1] : key.stage[0], key.stage[1]).empty())
+        return false;
+#else
+    constexpr bool omit_geometry = false;
+#endif
     // the stage that feeds the fragment shader gets outputs for the varyings the fragment shader reads and it does not write
     // (geometry, else tessellation evaluation, else vertex)
     const int feeder = key.stage[2] ? 2 : key.tess[1] ? 4 : 0;
     const std::vector<SpvIntSlot> int_slots = key_int_slots(key);
     for (int i = 0; i < 3; ++i) {
-        if (!key.stage[i]) continue;
+        if (!key.stage[i] || (i == 2 && omit_geometry)) continue;
         if (key.xfb && i != 0) continue;     // stream-out draws run the vertex stage only
         if (key.xfb) {
             VkShaderModule m = xfb_variant(key.stage[0], int_slots).first;

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 
 namespace ww = nxrt::mem::ww;
@@ -164,6 +165,49 @@ void lifecycle() {
     CHECK(munmap(data, size) == 0);
 }
 
+void capture_versions() {
+    namespace mem = nxrt::mem;
+    constexpr uint64_t size = 128 * page_size;
+    CHECK(mem::heap_create(size) && mem::heap_commit(0, size));
+    auto* data = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    for (unsigned p = 0; p < 128; ++p) std::memset(data + p * page_size, p, page_size);
+    auto* r = ww::region_create(mem::kHeapBase, size);
+    // Cross both a 64-page tracker chunk and a 64 KiB VAMM granule.
+    std::vector<uint8_t> snapshot(20 * page_size);
+    CHECK(ww::arm_copy(r, 61, 20, snapshot.data()));
+    CHECK(!std::memcmp(snapshot.data(), data + 61 * page_size, snapshot.size()));
+    CHECK(ww::capture_valid(r, 61, 20) && !ww::capture_valid(r, 61, 21));
+    CHECK(!ww::capture_valid(r, 0, 80) && !ww::capture_valid(r, 127, 2));
+
+    auto alias = mem::heap_alias(0, size, 0, mem::Prot::RW);
+    CHECK(alias);
+    std::thread writer([alias] {
+        reinterpret_cast<uint8_t*>(alias)[64 * page_size] = 0xcc;
+    });
+    writer.join();
+    CHECK(ww::capture_valid(r, 61, 20) && snapshot[3 * page_size] == 64);
+    CHECK(take(r) == Pages{64});
+    CHECK(!ww::capture_valid(r, 61, 20));
+    CHECK(ww::arm_copy(r, 64, 1, snapshot.data()) && snapshot.front() == 0xcc);
+
+    ww::invalidate(r, 62, 1);
+    CHECK(!ww::capture_valid(r, 61, 3) && ww::capture_valid(r, 63, 18));
+    ww::release_written(r, 63);
+    CHECK(!ww::capture_valid(r, 63, 1));
+    mem::notify_write_watch_forget(mem::kHeapBase + 64 * page_size, page_size);
+    CHECK(!ww::capture_valid(r, 64, 1));
+    CHECK(mem::heap_decommit(64 * page_size, mem::protection_page_size()));
+    CHECK(!ww::arm_copy(r, 64, 1, snapshot.data()));
+    CHECK(mem::heap_commit(64 * page_size, mem::protection_page_size()));
+    data[64 * page_size] = 0x77;
+    CHECK(ww::arm_copy(r, 64, 1, snapshot.data()) && snapshot.front() == 0x77);
+    CHECK(ww::capture_valid(r, 64, 1));
+    ww::forget(mem::kHeapBase + 64 * page_size, 1, true);
+    CHECK(!ww::capture_valid(r, 64, 1) && !ww::arm_copy(r, 64, 1, snapshot.data()));
+    ww::region_destroy(r);
+    CHECK(mem::heap_alias_unmap(alias));
+    mem::shutdown();
+}
 void mapping_hole(bool capture) {
     const long host_page = sysconf(_SC_PAGESIZE);
     CHECK(host_page >= long(page_size) && host_page % page_size == 0);
@@ -213,5 +257,6 @@ int main() {
     lifecycle();
     mapping_hole(false);
     mapping_hole(true);
+    capture_versions();
     return 0;
 }

@@ -3,12 +3,15 @@
 // comparing armed 4 KiB guest pages, including writes through other mappings of the heap.
 #include "nxrt/write_watch.h"
 #include "nxrt/memory.h"
+#include "memory_copy.h"
 #include "read_mapped.h"
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -26,34 +29,9 @@ struct Digest {
 };
 static_assert(sizeof(Digest) == 16);
 
-// MurmurHash3 x64 128-bit, specialized for complete 4096-byte pages (no tail).
-uint64_t finalize(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    return x ^ (x >> 33);
-}
-
 Digest page_digest(const unsigned char* bytes) {
-    constexpr uint64_t c1 = 0x87c37b91114253d5ULL, c2 = 0x4cf5ad432745937fULL;
-    uint64_t h1 = 0, h2 = 0;
-    for (size_t i = 0; i < page_size; i += 16) {
-        uint64_t a, b;
-        std::memcpy(&a, bytes + i, sizeof(a));
-        std::memcpy(&b, bytes + i + 8, sizeof(b));
-        h1 ^= std::rotl(a * c1, 31) * c2;
-        h1 = (std::rotl(h1, 27) + h2) * 5 + 0x52dce729;
-        h2 ^= std::rotl(b * c2, 33) * c1;
-        h2 = (std::rotl(h2, 31) + h1) * 5 + 0x38495ab5;
-    }
-    h1 ^= page_size;
-    h2 ^= page_size;
-    h1 += h2;
-    h2 += h1;
-    h2 = finalize(h2);
-    h1 = finalize(h1) + h2;
-    return {h1, h1 + h2};
+    const auto hash = XXH3_128bits(bytes, page_size);
+    return {hash.low64, hash.high64};
 }
 
 struct Chunk {
@@ -140,19 +118,37 @@ void drop_armed(const Region& r, uint64_t base, Chunk& chunk, uint64_t mask) {
     chunk.disarm(mask);
 }
 
-// Caller holds the region mutex. Read each contiguous run in one kernel call.
+// VAMM reservations are 64 KiB. The POSIX memory registry checks permissions
+// and copies under its mapping lock, including while another thread unmaps.
+// Host-owned buffers have no registry entry. Read their remaining run via the OS.
+bool read_pages(unsigned char* dst, uint64_t addr, size_t size) {
+    while (size) {
+        const size_t n = std::min<size_t>(size, kAllocGranularity - addr % kAllocGranularity);
+        if (!copy_from_guest(dst, addr, n))
+            return read_mapped(dst, reinterpret_cast<const void*>(addr), size);
+        dst += n;
+        addr += n;
+        size -= n;
+    }
+    return true;
+}
+
+// Caller holds the region mutex. A capture can supply its own destination so
+// the uploaded bytes and their baseline digest come from the very same read.
 // A partial copy is unusable as a batch. Retry pages individually, respecting
 // early exits so speculative reads never change dirty records or failure counts.
 template<class Visitor>
-bool sample_pages(const Region& r, uint64_t base, uint64_t mask, Visitor visit) {
+bool sample_pages(const Region& r, uint64_t base, uint64_t mask, Visitor visit, unsigned char* copy = nullptr) {
+    const unsigned start = std::countr_zero(mask);
     while (mask) {
         const unsigned first = std::countr_zero(mask);
         const unsigned count = std::countr_one(mask >> first);
         const uint64_t addr = r.base + (base + first) * page_size;
-        const bool batch = read_mapped(scratch, reinterpret_cast<const void*>(addr), count * page_size);
+        auto* dest = copy ? copy + (first - start) * page_size : scratch;
+        const bool batch = read_pages(dest, addr, count * page_size);
         for (unsigned i = 0; i < count; ++i) {
-            auto* bytes = scratch + i * page_size;
-            if (batch || (count > 1 && read_mapped(bytes, reinterpret_cast<const void*>(addr + i * page_size), page_size))) {
+            auto* bytes = dest + i * page_size;
+            if (batch || (count > 1 && read_pages(bytes, addr + i * page_size, page_size))) {
                 const Digest digest = page_digest(bytes);
                 if (!visit(first + i, &digest)) return false;
             } else {
@@ -199,7 +195,7 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
     }
 }
 
-bool arm(Region* r, uint64_t first, uint64_t count) {
+bool arm_copy(Region* r, uint64_t first, uint64_t count, void* dst) {
     if (!in_range(r, first, count)) return false;
     std::lock_guard lock(r->mutex);
     const uint64_t end = first + count;
@@ -209,6 +205,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
         const auto mask = range_mask(base, first, end);
         const auto banned = mask & chunk.banned;
         const auto prefix = mask & low_bits(std::countr_zero(banned));
+        auto* copy = dst ? static_cast<unsigned char*>(dst) + (std::max(base, first) - first) * page_size : nullptr;
         bool ok = sample_pages(*r, base, prefix, [&](unsigned slot, const Digest* now) {
             if (!now) return false;
             if (!chunk.digests) chunk.digests = std::make_unique_for_overwrite<std::array<Digest, chunk_pages>>();
@@ -219,7 +216,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
             chunk.armed |= bit;
             chunk.valid |= bit;
             return true;
-        });
+        }, copy);
         if (!ok || banned) {
             visit_chunks(*r, first, end, [&](auto start, Chunk& c, auto requested) {
                 drop_armed(*r, start, c, requested);
@@ -227,6 +224,25 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
             });
             return false;
         }
+    }
+    return true;
+}
+
+bool arm(Region* r, uint64_t first, uint64_t count) {
+    return arm_copy(r, first, count, nullptr);
+}
+
+bool capture_valid(const Region* r, uint64_t first, uint64_t count) {
+    if (!in_range(r, first, count)) return false;
+    std::lock_guard lock(r->mutex);
+    const uint64_t end = first + count;
+    auto it = r->chunks.lower_bound(chunk_base(first));
+    for (uint64_t p = first; p < end;) {
+        const uint64_t base = chunk_base(p);
+        const auto mask = range_mask(base, p, end);
+        if (it == r->chunks.end() || it->first != base || (it->second.valid & mask) != mask) return false;
+        ++it;
+        p = base + chunk_pages;
     }
     return true;
 }

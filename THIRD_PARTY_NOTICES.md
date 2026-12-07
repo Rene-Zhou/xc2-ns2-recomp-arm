@@ -73,6 +73,7 @@ The tools under `third_party/fefw-recomp/tools/` keep their licence copies next 
 | VulkanMemoryAllocator | idem | MIT |
 | Dear ImGui | idem | MIT |
 | zstd | idem | BSD-3-Clause |
+| xxHash (XXH3 page digests) | `runtime/platform/posix/CMakeLists.txt` | BSD-2-Clause |
 | astc-encoder / bc7enc_rdo | texture transcoder step | Apache-2.0 / MIT |
 | Ryujinx packages | `third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1` | MIT |
 

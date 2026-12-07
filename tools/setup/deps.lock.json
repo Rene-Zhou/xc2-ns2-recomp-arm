@@ -79,6 +79,14 @@
       "used_by": "runtime/cmake/gfx_deps.cmake (FetchContent, hash checked)"
     },
     {
+      "name": "xxhash",
+      "kind": "archive",
+      "url": "https://codeload.github.com/Cyan4973/xxHash/tar.gz/refs/tags/v0.8.3",
+      "sha256": "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80",
+      "license": "BSD-2-Clause",
+      "used_by": "runtime/platform/posix/write_watch.cpp (XXH3-128)"
+    },
+    {
       "name": "ryubing",
       "kind": "archive",
       "url": "https://git.ryujinx.app/projects/Ryubing/archive/a82350bb774f70fcbd41c9987bf67a3775409963.tar.gz",

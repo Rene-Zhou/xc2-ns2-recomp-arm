@@ -1463,11 +1463,31 @@ void cap_log() {
     for (int64_t& e : g_cap_esc) e = 0;
 }
 
+// The copy belongs to this submission. Re-reading a guest page during a bind
+// can pick up a later frame and overwrite bytes already used by earlier draws.
+bool cap_valid(const Mirror& m, uint64_t first, uint64_t count) {
+#ifdef _WIN32
+    return range_valid(m, first, count);
+#else
+    return g_cur_frame ? mem::ww::capture_valid(m.ww, first, count) : range_valid(m, first, count);
+#endif
+}
+
+bool cap_arm_copy(Mirror& m, uint64_t first, uint64_t count, void* dst) {
+#ifdef _WIN32
+    if (!arm_timed(m.ww, first, count)) return false;
+    std::memcpy(dst, m.pg->base + first * kPageBytes, count * kPageBytes);
+    return true;
+#else
+    return mem::ww::arm_copy(m.ww, first, count, dst);
+#endif
+}
+
 // Render thread: pages [first, last] of m current in the copy. Pages not tracked yet are armed first (a CPU write from then on is seen by
-// the next poll), then read now and copied in the part's prologue, which runs before every command of the part.
+// the next poll). First copies go into the prologue. Refills follow earlier uses of those bytes.
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last);
 bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
-    if (range_valid(m, first, last - first + 1)) return true;
+    if (cap_valid(m, first, last - first + 1)) return true;
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = cap_ensure_slow(m, first, last);
     g_cap_ensure_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1476,17 +1496,23 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
     bool any_copied = false;
-    for (uint64_t p = first; p <= last;) {
-        if (page_valid(m, p)) { ++p; continue; }
+    uint64_t p = first;
+    while (p <= last) {
+        if (cap_valid(m, p, 1)) { ++p; continue; }
         uint64_t q = p + 1;
-        while (q <= last && !page_valid(m, q)) ++q;
-        if (mem::ww::page_banned(m.ww, p) || !arm_timed(m.ww, p, q - p)) { g_cap_esc[kEscUntracked]++; return false; }
+        while (q <= last && !cap_valid(m, q, 1)) ++q;
+        if (mem::ww::page_banned(m.ww, p)) { g_cap_esc[kEscUntracked]++; break; }
         const uint64_t len = (q - p) * kPageBytes;
         UploadAlloc u = g_cur_frame->upload(len, 256);
-        VkCommandBuffer pc = u ? g_cur_frame->prologue() : VK_NULL_HANDLE;
-        if (!pc) { mem::ww::invalidate(m.ww, p, q - p); g_cap_esc[kEscUpload]++; return false; }
-        std::memcpy(u.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
-        if (pc != g_cap_pc) { memory_barrier(pc); g_cap_pc = pc; }   // earlier work on the copy (previous parts) first
+        // A mapping change can rearm a page while this submission is being
+        // recorded. A replacement copy in the prologue would also change
+        // draws recorded before the remap. Refill such ranges in command order.
+        bool refill = false;
+        for (uint64_t i = p; i < q && !refill; ++i) refill = bit_get(m.used, i);
+        const VkCommandBuffer pc = u && !refill ? g_cur_frame->prologue() : VK_NULL_HANDLE;
+        if (!u || (!refill && !pc)) { mem::ww::invalidate(m.ww, p, q - p); g_cap_esc[kEscUpload]++; break; }
+        if (!cap_arm_copy(m, p, q - p, u.ptr)) { g_cap_esc[kEscUntracked]++; break; }
+        if (pc && pc != g_cap_pc) { memory_barrier(pc); g_cap_pc = pc; }   // earlier work on the copy (previous parts) first
         const uint64_t copy_lo = p * kPageBytes, copy_hi = q * kPageBytes;
         for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
             if (!m.chunks[ci].buffer) continue;
@@ -1495,9 +1521,10 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
             if (c_hi <= copy_lo || c_lo >= copy_hi) continue;
             const uint64_t sub_lo = std::max(copy_lo, c_lo), sub_hi = std::min(copy_hi, c_hi);
             const VkBufferCopy c{u.offset + (sub_lo - copy_lo), sub_lo - c_lo, sub_hi - sub_lo};
-            vkCmdCopyBuffer(pc, u.buffer, m.chunks[ci].buffer, 1, &c);
+            if (refill) replay_copy_alias(*g_cur_frame, u.buffer, m.chunks[ci].buffer, c);
+            else vkCmdCopyBuffer(pc, u.buffer, m.chunks[ci].buffer, 1, &c);
         }
-        any_copied = true;
+        any_copied |= pc != VK_NULL_HANDLE;
         g_cap_first += static_cast<int64_t>(len);
         for (uint64_t i = p; i < q; ++i) {   // diag: [nvn] mirror_capture reuses `used` as "was in the copy once", st_* as page counts
             if (bit_get(m.used, i)) { g_cap_again += static_cast<int64_t>(kPageBytes); ++m.st_copied; }
@@ -1506,7 +1533,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         p = q;
     }
     if (any_copied && g_cap_pc) memory_barrier(g_cap_pc);         // one barrier covering all copied runs before the part's commands
-    return true;
+    return p > last;
 }
 
 bool cap_note_write(Mirror* m, uint64_t lo, uint64_t hi) {
@@ -1696,7 +1723,7 @@ void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void*
     if (!out.ok || !pg || pg->has_shadow || !pg->mirror) return;
     Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
-    if (last >= m.npages || !range_valid(m, first, last - first + 1)) return;   // not in the copy: its first use reads the pool
+    if (last >= m.npages || !cap_valid(m, first, last - first + 1)) return;   // not in the copy: its first use reads the pool
     const uint64_t end_off = poff + size;
     bool any = false;
     for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
@@ -1907,36 +1934,35 @@ void mirror_capture_begin(Frame& f) {
         const bool vamm = mem::ww::region_is_vamm(m.ww);
         if (vamm && cap_at_submit()) continue;
         pages.clear();
-        const bool any_chunk = mirror_has_any_chunk(m);
-        if (vamm) {
-            mem::ww::capture_poll(m.ww, pages);
-        } else {   // heap pools: a written page faulted and lost its arm; armed again here before its bytes are read
-            mem::ww::take_written(m.ww, pages);
-            size_t n = 0;
-            for (uint64_t p : pages)
-                if (any_chunk && arm_timed(m.ww, p, 1)) pages[n++] = p;
-            pages.resize(n);
-        }
-        if (pages.empty() || !any_chunk) continue;
+        if (vamm) mem::ww::capture_poll(m.ww, pages);
+        else mem::ww::take_written(m.ww, pages);
+        if (pages.empty() || !mirror_has_any_chunk(m)) continue;
         std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
         excl_for(mp, done_now, excl);
+        // Keep scratch bounded even when a whole pool changes. Failed reads
+        // split a run, so neither a hole nor an unmap drops readable neighbours.
+        constexpr size_t batch_pages = 64;
+        alignas(64) static uint8_t captured[batch_pages * kPageBytes];
         for (size_t i = 0; i < pages.size();) {
-            size_t j = i + 1;
-            while (j < pages.size() && pages[j] == pages[j - 1] + 1) ++j;
-            const uint64_t lo = pages[i] * kPageBytes, hi = (pages[j - 1] + 1) * kPageBytes;
-            UploadAlloc u = f.upload(hi - lo, 256);
-            if (!u) {   // no room: these pages are not current in the copy any more; their next use copies them again
-                for (size_t k = i; k < j; ++k) mem::ww::release_written(m.ww, pages[k]);
-                i = j;
+            const uint64_t first = pages[i];
+            size_t count = 0;
+            do {
+                const uint64_t page = pages[i++];
+                if (!vamm && !cap_arm_copy(m, page, 1, captured + count * kPageBytes)) break;
+                ++count;
+            } while (i < pages.size() && pages[i] == first + count && (vamm || count < batch_pages));
+            if (!count) continue;
+            const uint64_t lo = first * kPageBytes, bytes = count * kPageBytes;
+            UploadAlloc u = f.upload(bytes, 256);
+            if (!u) {
+                for (uint64_t p = first; p < first + count; ++p) mem::ww::release_written(m.ww, p);
                 continue;
             }
-            std::memcpy(u.ptr, m.pg->base + lo, static_cast<size_t>(hi - lo));
-            if (track_cpu_wr) {
-                for (size_t k = i; k < j; ++k) m.cpu_wr_at[static_cast<size_t>(pages[k])] = cpu_stamp;
-            }
-            g_cap_poll += static_cast<int64_t>(hi - lo);
-            cap_put(f.cb, barrier, m, u.buffer, u.offset, lo, hi, excl);
-            i = j;
+            std::memcpy(u.ptr, vamm ? m.pg->base + lo : captured, bytes);
+            if (track_cpu_wr) std::fill_n(m.cpu_wr_at.begin() + first, count, cpu_stamp);
+            g_cap_poll += static_cast<int64_t>(bytes);
+            cap_put(f.cb, barrier, m, u.buffer, u.offset, lo, lo + bytes, excl);
         }
     }
     if (barrier) memory_barrier(f.cb);
