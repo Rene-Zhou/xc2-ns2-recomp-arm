@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Batch independent full color clears and preserve read-only depth tiles while stencil is written. Reevaluate depth layout on dynamic state changes and keep partial clears, aliases and stencil sampling ordered.
+
 - 2026-12-07: Describe both permitted UNORM/sRGB views when querying and allocating mutable RGBA8/BGRA8 textures. MoltenVK can omit Metal pixel-format-view usage while retaining both views and shader writes.
 
 - 2026-12-07: Avoid preparing depth and motion images the built-in temporal reconstruction does not use. Preserve motion readback for captures and the missing-view fallback.

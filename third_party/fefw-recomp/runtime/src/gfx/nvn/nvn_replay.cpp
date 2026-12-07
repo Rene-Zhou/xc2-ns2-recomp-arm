@@ -141,7 +141,7 @@ struct Pass {
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
     bool has_stencil = false;
     bool depth_ro = false;      // the depth attachment is in DEPTH_STENCIL_READ_ONLY_OPTIMAL (it is also sampled by the draws of this pass)
-    bool depth_general = false; // ... and the pass also writes its stencil: GENERAL, the only layout that is both (see depth_pass_layout)
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
     uint32_t samples = 1;
@@ -417,22 +417,12 @@ bool occ_ready() {
 }
 
 uint8_t g_key_dummy_binding = 0;      // 1 + the binding that feeds the defaults of unset vertex attributes (0: none)
-bool g_want_depth_ro = false;         // some texture this draw samples is the current depth attachment
-bool g_depth_general = false;         // ... and the draw writes that attachment's stencil too, so it needs GENERAL
+VkImageAspectFlags g_depth_samples = 0;  // aspects sampled through explicit bindings on the current depth attachment
 uint32_t g_color_general = 0;         // bit i: colour attachment i is also a storage image of this draw (image load/store to a render target)
 uint32_t g_color_feedback = 0;        // bit i: colour attachment i is sampled in-place via VK_EXT_attachment_feedback_loop_layout
 std::vector<Texture*> g_storage_bound;   // the storage images prepare_textures moved to GENERAL for this draw
 std::vector<Texture*> g_storage_unscale; // of those, the ones that must be unscaled ([gfx] render_scale: written, or bound to compute)
 
-// The layout the depth-stencil attachment has for a pass. A pass that only samples it can leave it read-only; one that
-// samples it AND writes its stencil cannot, because Vulkan has no "sampled and writable" depth layout - the descriptor
-// would say DEPTH_STENCIL_READ_ONLY_OPTIMAL while the attachment is DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-// (VUID-vkCmdDrawIndexed-imageLayout-00344). GENERAL is the one layout valid for both uses.
-VkImageLayout depth_pass_layout(bool depth_ro, bool depth_general) {
-    return depth_ro      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-           : depth_general ? VK_IMAGE_LAYOUT_GENERAL
-                           : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-}
 bool g_vb_bound_in_cb = false;        // vkCmdBindVertexBuffers2 was called in this command buffer (dynamic strides need one)
 
 // [nvn] trace_frame = N (NXRT_NVN_TRACE_FRAME): every draw, clear, copy and dispatch of the frame that is presented as number N is logged
@@ -971,7 +961,7 @@ bool end_pass(bool to_pass = false) {
                                          ? VK_IMAGE_LAYOUT_GENERAL
                                          : ((P.color_feedback >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                          : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
-        if (!P.depth_ro) remember(P.depth, depth_pass_layout(P.depth_ro, P.depth_general));
+        if (!P.depth_ro) remember(P.depth, P.depth_layout);
     } else {
         memory_barrier(F->cb);
         g_pending.clear();
@@ -993,7 +983,8 @@ bool end_pass(bool to_pass = false) {
 // consumers in scope and keep the source global, including earlier submissions.
 bool end_fragment_ordered_pass(uint32_t bits) {
     constexpr uint32_t order = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT;
-    if (!g_tracked || g_pass_unsafe || P.color_general || P.depth_general || P.color_feedback ||
+    if (!g_tracked || g_pass_unsafe || P.color_general || P.depth_layout == VK_IMAGE_LAYOUT_GENERAL ||
+        P.depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL || P.color_feedback ||
         !(bits & order) || (bits & ~(order | NVN_BARRIER_INVALIDATE_TEXTURE_BIT))) return false;
 
     end_pass(true);
@@ -1152,17 +1143,20 @@ VkClearRect full_rect();
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
-bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool writes = false, bool depth_general = false,
-                 uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false) {
+bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, bool writes = false,
+                 uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false,
+                 const VkClearValue* full_color_clears = nullptr) {
+    const bool depth_ro = depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const bool mixed = depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
     if (P.open && P.discard_only && !discard_draw) end_pass(true);
     const bool want_int_out = int_outputs_wanted();
-    if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
+    if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_layout == depth_layout &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
         (!writes || S.ncolor || S.depth_tex))
         return true;
     const VkExtent2D bare = writes && !S.ncolor && !S.depth_tex ? viewport_extent() : VkExtent2D{0, 0};
     const bool matched = P.open && targets_match();
-    if (matched && P.depth_ro == depth_ro && P.depth_general == depth_general && P.color_general == color_general &&
+    if (matched && P.depth_layout == depth_layout && P.color_general == color_general &&
         (P.color_feedback & color_feedback) == color_feedback &&
         bare.width <= P.extent.width && bare.height <= P.extent.height) {
         P.targets_clean = true;
@@ -1180,13 +1174,14 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
             conflict = pending_conflict(target_subresources(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]), want_cl);
         }
         if (!conflict && S.depth_tex)
-            conflict = pending_conflict(target_subresources(S.depth_tex.get(), S.depth_view, S.depth_has_view), depth_pass_layout(depth_ro, depth_general));
+            conflict = pending_conflict(target_subresources(S.depth_tex.get(), S.depth_view, S.depth_has_view), depth_layout);
         if (conflict) {
             VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
             mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            if (mixed) mb.dstStageMask |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
             mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -1203,7 +1198,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
     const float pass_scale = attach_targets(true);
     P = Pass();
     P.depth_ro = depth_ro;
-    P.depth_general = depth_general;
+    P.depth_layout = depth_layout;
     P.color_general = color_general;
     P.color_feedback = cf;
     P.scale = pass_scale;
@@ -1240,6 +1235,10 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
             TRACE("    pass begin: color %u t%u load %s fresh %d fmt %u level %u layer %u draws since the last pass %d", i, t->id,
                   fresh ? "CLEAR" : "LOAD", fresh ? 1 : 0, static_cast<unsigned>(P.color[i].view_format), P.color[i].level, P.color[i].layer, g_pass_draws);
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (full_color_clears) {
+            colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            colors[i].clearValue = full_color_clears[i];
+        }
         P.color_fmt[i] = tex_attachment_format(t, P.color[i].view_format, int_outputs_wanted());
         if (g_trace)
             TRACE("    pass color %u t%u requested %u resolved %u (image %u) mutable %d", i, t->id, static_cast<unsigned>(P.color[i].view_format),
@@ -1254,17 +1253,21 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
     bool have_depth = false;
     if (dt && tex_gpu(dt)) {
         const bool fresh = tex_layout(dt) == VK_IMAGE_LAYOUT_UNDEFINED;
-        const VkImageLayout dlayout = depth_pass_layout(depth_ro, depth_general);
-        tex_transition(dt, *F, dlayout);
+        tex_transition(dt, *F, depth_layout);
         if (!depth_ro) tex_mark_gpu_written(dt);
         VkImageView v = tex_attachment_view(dt, P.depth.level, P.depth.layer, P.depth.layers, P.depth.view_format);
         if (v) {
             depth.imageView = stencil.imageView = v;
-            depth.imageLayout = stencil.imageLayout = dlayout;
+            depth.imageLayout = stencil.imageLayout = depth_layout;
             depth.loadOp = stencil.loadOp = (fresh && !depth_ro) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             // A read-only depth/stencil attachment keeps its backing contents.
             // STORE_OP_NONE avoids a tile write-back when it was only tested.
-            depth.storeOp = stencil.storeOp = depth_ro && !depth_general ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+            if (mixed) {
+                static bool reported = false;
+                if (!reported) { reported = true; NXLOG_I(kTag, "sampling read-only depth while the pass writes stencil"); }
+            }
+            depth.storeOp = (depth_ro || mixed) ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+            stencil.storeOp = depth_ro ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
             depth.clearValue.depthStencil = {1.0f, 0};
             stencil.clearValue.depthStencil = {1.0f, 0};
             P.depth_fmt = tex_vk_format(dt);
@@ -1336,7 +1339,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
     // but avoid loading and storing the preceding draw's G-buffer on tile GPUs.
     // A fresh attachment still needs the implicit clear above. The window may
     // receive an aspect-ratio clear independently of the guest draw.
-    if (discard_draw && !cf && !color_general && !depth_general && !depth_ro && P.samples == 1 &&
+    if (discard_draw && !cf && !color_general && depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && P.samples == 1 &&
         !(S.color_tex[0] && S.color_tex[0]->is_display) && (!have_depth || depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) &&
         std::none_of(colors, colors + S.ncolor, [](const auto& a) { return a.imageView && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; })) {
         P.discard_only = true;
@@ -1704,7 +1707,7 @@ uint32_t read_handle_word(int stage, int bank, int word) {
     return v;
 }
 
-// [nvn] resolve_memo (default on): within one draw or dispatch each texture and image binding is resolved once. samples_depth_target,
+// [nvn] resolve_memo (default on): within one draw or dispatch each texture and image binding is resolved once. sampled_depth_aspects,
 // vol3d_prepare, prepare_textures, feedback_prepare, support_for_draw and build_set each resolved every binding again, each time under the
 // pool locks (notes/rt.md). Nothing between those calls changes what a binding resolves to: no op runs inside a draw's setup.
 bool memo_on() {
@@ -1900,16 +1903,24 @@ bool shares_image(Texture* a, const Texture* b) {
     return a->gpu != nullptr && a->gpu == b->gpu;
 }
 
-// True when a texture the program samples is the depth attachment of the current target set: the draw then runs in a pass whose depth
-// attachment is read-only (DEPTH_STENCIL_READ_ONLY_OPTIMAL serves as attachment and as sampled layout).
-bool samples_depth_target(const ProgLayout& pl) {
-    if (!S.depth_tex || pl.sampler_binding_idx.empty()) return false;
+// A combined depth/stencil image can be bound through multiple NVN aliases.
+// Only select a depth-only sampling layout when every matching view is known
+// to select depth. Integer, ambiguous and bindless reads retain GENERAL when
+// a draw writes stencil.
+VkImageAspectFlags sampled_depth_aspects(const ProgLayout& pl) {
+    if (!S.depth_tex) return 0;
+    VkImageAspectFlags aspects = 0;
     for (uint32_t bi : pl.sampler_binding_idx) {
         const BindingDesc& d = pl.bindings[bi];
         TexResolved tmp;
-        if (shares_image(resolve_texture_ref(d, tmp).tex, S.depth_tex.get())) return true;
+        const auto& r = resolve_texture_ref(d, tmp);
+        if (!shares_image(r.tex, S.depth_tex.get())) continue;
+        aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        const auto& request = make_request(d.shader->refl.bindings[d.index], r);
+        if (pl.has_set[kPoolSet] || request.component != 1 || !(request.depth_aspect || request.depth_compare))
+            return aspects | VK_IMAGE_ASPECT_STENCIL_BIT;
     }
-    return false;
+    return aspects;
 }
 
 // A colour attachment cannot be sampled in the pass that renders to it (no feedback loops): the binding gets the dummy view.
@@ -3450,8 +3461,10 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 VkImageView v = tex_sampled_view(r.tex, vr);
                 if (v) {
                     ii.imageView = v;
-                    ii.imageLayout = hw_fb_loop ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-                                                : (tex_layout(r.tex) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : tex_sampled_layout(r.tex));
+                    const VkImageLayout layout = tex_layout(r.tex);
+                    if (hw_fb_loop) ii.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+                    else if (layout == VK_IMAGE_LAYOUT_GENERAL || layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ii.imageLayout = layout;
+                    else ii.imageLayout = tex_sampled_layout(r.tex);
                     if (!hw_fb_loop && r.tex == r_ref.tex && uses_sampled_rg(d, r)) {
                         if (VkImageView narrow = tex_rg_copy_view(r.tex, vr)) {
                             ii.imageView = narrow;
@@ -4952,17 +4965,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.draws_desc;
         g_prog_writes = pl->has_storage_writes;
         attach_targets(false);
-        // Keep the depth-stencil attachment read-write when this draw writes stencil, even though it samples the depth:
-        // XC2 samples the depth plane and writes the stencil plane in one pass and the console's GPU keeps them apart
-        // (HANDOVER 20). With the attachment read-only the stencil write mask below is zeroed and every stencil mark the
-        // deferred lighting's class mask reads back is lost, which is what rendered those objects black.
-        static const bool stencil_under_ro = nxrt::config_get_bool("nvn", "stencil_under_ro", true);
-        const bool stencil_writes = stencil_under_ro && S.ds.stencil_test && (S.stencil_wmask[0] || S.stencil_wmask[1]);
-        const bool samples_depth = samples_depth_target(*pl);
-        g_want_depth_ro = samples_depth && !stencil_writes;
-        // sampled and stencil-written in the same pass: the attachment has to be GENERAL, or the sampler's layout and the
-        // attachment's disagree (VUID-vkCmdDrawIndexed-imageLayout-00344). The stencil write itself is unaffected.
-        g_depth_general = samples_depth && stencil_writes;
+        g_depth_samples = sampled_depth_aspects(*pl);
         rs_mark(kRsPrepAttach);
         prepare_textures(*pl);
         // A colour attachment that this draw also writes through a storage image (image load/store to a render
@@ -5042,12 +5045,31 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     rs_mark(kRsFb);
     const bool discard_draw = S.rasterizer_discard && !S.stage[kFragment] && g_prog_writes && !g_xfb_active;
-    // A later draw can drop the depth sampler yet keep testing that same
-    // attachment. Leave its tiles read-only until a draw or clear needs writes.
-    const bool keep_depth_ro = !g_depth_general && !S.ds.stencil_test && !(S.ds.depth_test && S.ds.depth_write) &&
-                               tex_layout(S.depth_tex.get()) == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
-                               !fs_list_matches("depth_write_fs");
-    if (!ensure_pass(nullptr, g_want_depth_ro || keep_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback, discard_draw)) {
+    // Depth and stencil state can change between draws with identical descriptors.
+    // Choose the attachment layout from this draw's dynamic state each time.
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (g_depth_samples) {
+        static const bool stencil_under_ro = nxrt::config_get_bool("nvn", "stencil_under_ro", true);
+        bool stencil_writes = false;
+        if (stencil_under_ro && S.ds.stencil_test) {
+            for (unsigned face = 0; face < 2; ++face) {
+                stencil_writes |= (S.stencil_wmask[face] & 0xff) &&
+                    (vk_stencil_op(S.ds.stencil_fail[face]) != VK_STENCIL_OP_KEEP ||
+                     vk_stencil_op(S.ds.depth_fail[face]) != VK_STENCIL_OP_KEEP || vk_stencil_op(S.ds.depth_pass[face]) != VK_STENCIL_OP_KEEP);
+            }
+        }
+        const bool force_depth_write = fs_list_matches("depth_write_fs");
+        if (!stencil_writes && !force_depth_write) depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        else if (g_depth_samples == VK_IMAGE_ASPECT_DEPTH_BIT && !force_depth_write && !(S.ds.depth_test && S.ds.depth_write) &&
+                 !pl->has_storage_writes && tex_layout(S.depth_tex.get()) != VK_IMAGE_LAYOUT_UNDEFINED &&
+                 tex_aspect(S.depth_tex.get()) == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            depth_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+        } else depth_layout = VK_IMAGE_LAYOUT_GENERAL;
+    } else if (!S.ds.stencil_test && !(S.ds.depth_test && S.ds.depth_write) && !fs_list_matches("depth_write_fs") &&
+               tex_layout(S.depth_tex.get()) == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+        depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    }
+    if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -6808,6 +6830,84 @@ VkClearRect full_rect() {
     return r;
 }
 
+// Consecutive full clears of independent targets can initialize several tile
+// attachments in one pass. Only inspect state-only records within this list.
+// The normal replay still applies every target/viewport/scissor binding.
+uint32_t clear_color_batch(RecordReader look) {
+    if (!S.render_enable || S.ncolor != 1 || S.depth_tex || g_trace || g_xfb_active ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return 0;
+    TargetRef binding{S.color_tex[0].get(), S.color_view[0], S.color_has_view[0]};
+    const int32_t* sc = S.nsc ? S.sc[0] : nullptr;
+    TargetRef targets[4];
+    VkClearValue values[4];
+    uint32_t count = 0;
+    do {
+        if (look.op() == Op::SetRenderTargets) {
+            const auto& set = look.payload<P_RenderTargets>();
+            // The guest can temporarily unbind every attachment between two
+            // clears. Only the binding in effect at the clear is observed.
+            binding = set.count == 1 && !set.depth.tex ? set.color[0] : TargetRef{};
+            continue;
+        }
+        if (look.op() == Op::SetScissors) {
+            const auto& rect = look.payload<P_Rects>();
+            if (rect.first != 0 || !rect.count) break;
+            sc = reinterpret_cast<const int32_t*>(look.blob<P_Rects>());
+            continue;
+        }
+        if (look.op() == Op::SetViewports || look.op() == Op::SetDepthRanges || look.op() == Op::Nop) continue;
+        if (look.op() != Op::ClearColor) break;
+        const auto& clear = look.payload<P_ClearColor>();
+        Texture* t = binding.tex;
+        if (clear.target || clear.mask != 0xf || !t || !t->gpu || !t->fmt || t->b.target != NVN_TEXTURE_TARGET_2D ||
+            t->levels != 1 || t->layers != 1 || t->b.samples > 1 || t->is_display || t->vpool || !t->mem ||
+            t->fmt->aspect != kAspectColor || t->fmt->compressed || t->fmt->bytes > 8 || t->fmt->vk != tex_vk_format(t) ||
+            tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED || tex_scale(t) != 1.0f || tex_scale_wanted(t) != 1.0f) break;
+        const VkExtent3D extent = tex_image_extent(t, 0);
+        if (extent.width != static_cast<uint32_t>(t->b.width) || extent.height != static_cast<uint32_t>(t->b.height) ||
+            (sc && (sc[0] != 0 || sc[1] != 0 || sc[2] < t->b.width || sc[3] < t->b.height))) break;
+        const Target target = make_target(t, binding.view, binding.has_view);
+        if (target.level || target.layer || target.layers != 1 || !tex_attachment_view(t, 0, 0, 1, target.view_format, int_outputs_wanted())) break;
+        // Writable VkImages must be distinct. Also exclude overlapping guest
+        // storage and separate guest pools (which may be aliases of one heap).
+        if (count && (t->b.width != targets[0].tex->b.width || t->b.height != targets[0].tex->b.height ||
+                      t->b.pool != targets[0].tex->b.pool)) break;
+        const uintptr_t start = reinterpret_cast<uintptr_t>(t->mem);
+        if (std::any_of(targets, targets + count, [&](const TargetRef& old) {
+                const uintptr_t other = reinterpret_cast<uintptr_t>(old.tex->mem);
+                return t->gpu == old.tex->gpu || (start < other + old.tex->storage_size && other < start + t->storage_size);
+            })) break;
+        targets[count] = binding;
+        std::memcpy(values[count].color.uint32, clear.value, sizeof clear.value);
+        ++count;
+    } while (count < std::size(targets) && look.next());
+    if (count < 2) return 0;
+
+    end_pass(true);
+    S.ncolor = count;
+    for (uint32_t i = 1; i < count; ++i) {
+        S.color_tex[i] = Ref<Texture>::share(targets[i].tex);
+        S.color_view[i] = targets[i].view;
+        S.color_has_view[i] = targets[i].has_view;
+    }
+    const bool cleared = ensure_pass(nullptr, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, 0, 0, false, values);
+    end_pass(true);
+    S.ncolor = 1;
+    for (uint32_t i = 1; i < count; ++i) {
+        S.color_tex[i] = {};
+        S.color_has_view[i] = false;
+    }
+    if (cleared) {
+        counters().clears.fetch_add(count, std::memory_order_relaxed);
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            NXLOG_I("nvn.replay", "combined %u independent color clears into one %dx%d render pass (first)", count, targets[0].tex->b.width, targets[0].tex->b.height);
+        }
+    }
+    return cleared ? count : 0;
+}
+
 void do_clear_color(const P_ClearColor& p) {
     if (g_trace) {   // the value (as floats for kind 0, else as words) and the rectangle the clear covers (the scissor when one is set)
         char a[96], v[96];
@@ -7405,6 +7505,7 @@ void run_list(const CmdList& list, int depth) {
     ++g_sub_lists;
     const bool sb_on = same_binds_on();
     const bool check_same = sb_on || rs_on();
+    uint32_t batched_clears = 0;
     for (RecordReader r(list); r.next();) {
         const Op op = r.op();
         if (op >= Op::DrawArrays) {
@@ -7806,7 +7907,12 @@ void run_list(const CmdList& list, int depth) {
                 if (g_dbg_depth > 0 && vkCmdEndDebugUtilsLabelEXT) { vkCmdEndDebugUtilsLabelEXT(F->cb); --g_dbg_depth; }   // a pop whose push was in an earlier submission has nothing to close
                 break;
             case Op::DrawTexture: note_unsupported("DrawTexture"); break;
-            case Op::ClearColor: g_fb_valid.clear(); do_clear_color(r.payload<P_ClearColor>()); break;
+            case Op::ClearColor:
+                g_fb_valid.clear();
+                if (!batched_clears) batched_clears = clear_color_batch(r);
+                if (batched_clears) --batched_clears;
+                else do_clear_color(r.payload<P_ClearColor>());
+                break;
             case Op::ClearDepthStencil: do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
             case Op::ClearTexture: g_fb_valid.clear(); do_clear_texture(r.payload<P_ClearTexture>()); break;
             case Op::ClearBuffer: {
@@ -8147,7 +8253,7 @@ void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region
     vkCmdCopyBuffer(f.cb, src, dst, 1, &region);
     memory_barrier(f.cb);
     if (rendering) {
-        ensure_pass(nullptr, P.depth_ro, true, P.depth_general, P.color_general, P.color_feedback, P.discard_only);
+        ensure_pass(nullptr, P.depth_layout, true, P.color_general, P.color_feedback, P.discard_only);
         if (feedback) {
             const VkDeviceSize off = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
             vkCmdBeginTransformFeedbackEXT(f.cb, 0, 1, &g_xfb_counter.buffer, &off);
@@ -8333,8 +8439,7 @@ void replay_begin_submit(Frame& f) {
     g_topo = g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     g_restart_valid = false;
     g_vb_bound_in_cb = false;
-    g_want_depth_ro = false;
-    g_depth_general = false;
+    g_depth_samples = 0;
     g_color_general = 0;
     g_color_feedback = 0;
     g_fb_use.clear();

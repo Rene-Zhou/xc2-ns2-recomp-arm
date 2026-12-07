@@ -44,6 +44,74 @@ NXTEST(clear_color_reaches_the_screen) {
     app.shutdown();
 }
 
+NXTEST(consecutive_color_clears_share_a_pass_and_keep_each_value) {
+    App app;
+    REQUIRE(app.init());
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb);
+    auto* c = cb->obj.get();
+    std::unique_ptr<Tex> targets[4];
+    App::Buf reads[4];
+    const float values[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+    for (unsigned i = 0; i < 4; ++i) {
+        targets[i] = app.make_texture_2d(NVN_FORMAT_RGBA8, 16, 16);
+        REQUIRE(targets[i]);
+        reads[i] = app.make_buffer(16 * 16 * 4);
+    }
+    auto clear = [&](const NVNtexture* t, const float* value, int width) {
+        app.api.nvnCommandBufferSetRenderTargets(c, 1, &t, nullptr, nullptr, nullptr);
+        app.api.nvnCommandBufferSetScissor(c, 0, 0, width, 16);
+        app.api.nvnCommandBufferClearColor(c, 0, value, NVN_CLEAR_COLOR_MASK_RGBA);
+    };
+    for (unsigned round = 0; round < 2; ++round) {
+        const auto before = nxrt::nvn::backend_stats();
+        app.api.nvnCommandBufferBeginRecording(c);
+        for (unsigned i = 0; i < 4; ++i) {
+            app.api.nvnCommandBufferSetRenderTargets(c, 0, nullptr, nullptr, nullptr, nullptr);
+            clear(targets[i]->obj.get(), values[round ? i : 3], 16);
+        }
+        app.end_and_submit(*cb);
+        app.finish();
+        const auto after = nxrt::nvn::backend_stats();
+        CHECK_EQ(after.clears - before.clears, 4ull);
+        CHECK_EQ(after.passes - before.passes, round ? 1ull : 4ull);
+    }
+    // Two objects over the same storage must remain ordered after the alias
+    // has acquired its shared image. A narrow scissor must preserve the rest.
+    NVNtextureBuilder builder{};
+    app.api.nvnTextureBuilderSetDevice(&builder, app.device.get());
+    app.api.nvnTextureBuilderSetDefaults(&builder);
+    app.api.nvnTextureBuilderSetTarget(&builder, NVN_TEXTURE_TARGET_2D);
+    app.api.nvnTextureBuilderSetSize2D(&builder, 16, 16);
+    app.api.nvnTextureBuilderSetFormat(&builder, NVN_FORMAT_RGBA8);
+    app.api.nvnTextureBuilderSetStorage(&builder, app.pool_main->obj.get(), targets[0]->offset);
+    NVNtexture alias{};
+    REQUIRE(app.api.nvnTextureInitialize(&alias, &builder));
+    app.api.nvnCommandBufferBeginRecording(c);
+    clear(&alias, values[2], 16);
+    clear(targets[0]->obj.get(), values[3], 16);
+    clear(&alias, values[0], 16);
+    clear(targets[3]->obj.get(), values[3], 16);
+    clear(targets[3]->obj.get(), values[2], 8);
+    for (unsigned i = 0; i < 4; ++i)
+        app.api.nvnCommandBufferCopyTextureToBuffer(c, targets[i]->obj.get(), nullptr, nullptr, reads[i].address, 0);
+    app.end_and_submit(*cb);
+    app.finish();
+    size_t wrong = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned pixel = 0; pixel < 16 * 16; ++pixel) {
+            const auto* expected = values[i == 3 && pixel % 16 < 8 ? 2 : i];
+            for (unsigned channel = 0; channel < 4; ++channel)
+                if (reads[i].ptr[4 * pixel + channel] != expected[channel] * 255) ++wrong;
+        }
+        app.api.nvnTextureFinalize(targets[i]->obj.get());
+    }
+    app.api.nvnTextureFinalize(&alias);
+    CHECK_EQ(wrong, 0u);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
+}
+
 NXTEST(scissored_clear_at_pass_start_preserves_other_pixels) {
     App app;
     App::Opts o;
@@ -525,4 +593,155 @@ NXTEST(single_mip_lod_requires_plain_sampling_and_matching_filters) {
     sampler.mag_filter = NVN_MAG_FILTER_LINEAR;
     sampler.min_filter = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
     CHECK(!gpu::single_mip_sampler(sampler));
+}
+
+NXTEST(sampled_depth_preserves_stencil_and_follows_dynamic_write_state) {
+    using namespace nxrt::nvn::be;
+    ShaderInfo vs, fs;
+    vs.stage = ShaderStage::Vertex;
+    vs.hash = "unit-fullscreen-vertex";
+    vs.set_spirv({std::begin(kPresentVert), std::end(kPresentVert)});
+    fs.stage = ShaderStage::Fragment;
+    fs.hash = "unit-mirrored-depth";
+    // Synthetic fragment shader: col = vec4(textureLod(s, vec2(1 - uv.x, uv.y), 0).r);
+    // set 2 binding 0, location 0 input and output. The mirror keeps sampling and depth
+    // writes on opposite sides of the image when both are enabled in the same draw.
+    fs.set_spirv({
+        0x7230203, 0x10600, 0x8000b, 33, 0, 0x20011, 1, 0x6000b, 1, 0x4c534c47,
+        0x6474732e, 0x3035342e, 0, 0x3000e, 0, 1, 0x8000f, 4, 4, 0x6e69616d,
+        0, 9, 13, 18, 0x30010, 4, 7, 0x40047, 9, 30,
+        0, 0x40047, 13, 33, 0, 0x40047, 13, 34, 2, 0x40047,
+        18, 30, 0, 0x20013, 2, 0x30021, 3, 2, 0x30016, 6,
+        32, 0x40017, 7, 6, 4, 0x40020, 8, 3, 7, 0x4003b,
+        8, 9, 3, 0x90019, 10, 6, 1, 0, 0, 0,
+        1, 0, 0x3001b, 11, 10, 0x40020, 12, 0, 11, 0x4003b,
+        12, 13, 0, 0x4002b, 6, 15, 0x3f800000, 0x40017, 16, 6,
+        2, 0x40020, 17, 1, 16, 0x4003b, 17, 18, 1, 0x40015,
+        19, 32, 0, 0x4002b, 19, 20, 0, 0x40020, 21, 1,
+        6, 0x4002b, 19, 25, 1, 0x4002b, 6, 29, 0, 0x50036,
+        2, 4, 0, 3, 0x200f8, 5, 0x4003d, 11, 14, 13,
+        0x50041, 21, 22, 18, 20, 0x4003d, 6, 23, 22, 0x50083,
+        6, 24, 15, 23, 0x50041, 21, 26, 18, 25, 0x4003d,
+        6, 27, 26, 0x50050, 16, 28, 24, 27, 0x70058, 7,
+        30, 14, 28, 2, 29, 0x50051, 6, 31, 30, 0,
+        0x70050, 7, 32, 31, 31, 31, 31, 0x3003e, 9, 32,
+        0x100fd, 0x10038,
+    });
+    REQUIRE(reflect_spirv(vs.spirv.data(), vs.spirv.size(), vs.refl));
+    REQUIRE(reflect_spirv(fs.spirv.data(), fs.spirv.size(), fs.refl));
+    REQUIRE(fs.refl.bindings.size() == 1);
+    fs.refl.bindings.front().nvn.source = NvnSource::SamplerBinding;
+    fs.refl.bindings.front().nvn.index = 0;
+
+    App app;
+    REQUIRE(app.init());
+    NVNprogram guest{};
+    auto* prog = new Program;
+    prog->stage[0] = &vs;
+    prog->stage[1] = &fs;
+    prog->linked = true;
+    bind_guest(&guest, prog);
+    constexpr int w = 16, h = 8;
+    auto color = app.make_texture_2d(NVN_FORMAT_RGBA8, w, h, 0, 1, false);
+    auto ds = app.make_texture_2d(NVN_FORMAT_DEPTH32F_STENCIL8, w, h);
+    auto cb = app.make_cmdbuf();
+    REQUIRE(color && ds && cb);
+    auto pixels = app.make_buffer(w * h * 4);
+    auto& api = app.api;
+    auto* c = cb->obj.get();
+    const NVNtexture* target = color->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, ds->obj.get(), nullptr);
+    api.nvnCommandBufferSetViewport(c, 0, 0, w, h);
+    api.nvnCommandBufferSetScissor(c, 0, 0, w, h);
+    api.nvnCommandBufferSetDepthRange(c, 0.25f, 0.25f);
+    const float black[4] = {};
+    api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+    api.nvnCommandBufferClearDepthStencil(c, 0.75f, 1, 3, 0xff);
+    api.nvnCommandBufferSetTexturePool(c, app.tex_pool.get());
+    api.nvnCommandBufferSetSamplerPool(c, app.smp_pool.get());
+    api.nvnCommandBufferBindTexture(c, NVN_SHADER_STAGE_FRAGMENT, 0, app.texture_handle(ds->id, app.make_nearest_sampler()));
+    api.nvnCommandBufferBindProgram(c, &guest, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    NVNpolygonState polygon{};
+    api.nvnPolygonStateSetDefaults(&polygon);
+    api.nvnPolygonStateSetCullFace(&polygon, NVN_FACE_NONE);
+    api.nvnCommandBufferBindPolygonState(c, &polygon);
+
+    const auto faces = NVN_FACE_FRONT_AND_BACK;
+    NVNdepthStencilState state{};
+    api.nvnDepthStencilStateSetDefaults(&state);
+    api.nvnDepthStencilStateSetDepthTestEnable(&state, 1);
+    api.nvnDepthStencilStateSetDepthFunc(&state, NVN_DEPTH_FUNC_ALWAYS);
+    api.nvnDepthStencilStateSetDepthWriteEnable(&state, 0);
+    api.nvnDepthStencilStateSetStencilTestEnable(&state, 1);
+    api.nvnDepthStencilStateSetStencilFunc(&state, faces, NVN_STENCIL_FUNC_ALWAYS);
+    api.nvnDepthStencilStateSetStencilOp(&state, faces, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE);
+    api.nvnCommandBufferBindDepthStencilState(c, &state);
+    api.nvnCommandBufferSetStencilValueMask(c, faces, 0xff);
+    api.nvnCommandBufferSetStencilMask(c, faces, 0xff);
+    api.nvnCommandBufferSetStencilRef(c, faces, 7);
+    const auto write_channel = [&](int channel) {
+        NVNchannelMaskState mask{};
+        api.nvnChannelMaskStateSetDefaults(&mask);
+        api.nvnChannelMaskStateSetChannelMask(&mask, 0, channel == 0, channel == 1, channel == 2, channel == 3);
+        api.nvnCommandBufferBindChannelMaskState(c, &mask);
+    };
+    const auto draw = [&](int x, int width) {
+        api.nvnCommandBufferSetScissor(c, x, 0, width, h);
+        api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    };
+    write_channel(0);
+    draw(0, 8);      // sampled depth, stencil replace: red and stencil 7 in the left half
+    app.end_and_submit(*cb);
+    app.finish();
+    auto* host_depth = host_of<Texture>(ds->obj.get());
+    VkImageLayout first_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    gpu::run_on_render_thread([&] { first_layout = gpu::tex_layout(host_depth); });
+    CHECK_EQ(first_layout, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+
+    // Start in the same mixed layout, then exercise the state-only transitions
+    // consecutively within one submission without binding a shader or texture.
+    api.nvnCommandBufferBeginRecording(c);
+    draw(0, 8);
+    api.nvnCommandBufferSetStencilMask(c, faces, 0);
+    api.nvnCommandBufferSetStencilRef(c, faces, 11);
+    draw(4, 4);      // mask alone makes REPLACE a read-only draw; stencil must still be 7
+    api.nvnDepthStencilStateSetStencilFunc(&state, faces, NVN_STENCIL_FUNC_EQUAL);
+    api.nvnCommandBufferBindDepthStencilState(c, &state);
+    api.nvnCommandBufferSetStencilRef(c, faces, 7);
+    write_channel(1);
+    draw(0, w);      // only pixels actually marked 7 acquire green
+
+    api.nvnDepthStencilStateSetStencilFunc(&state, faces, NVN_STENCIL_FUNC_ALWAYS);
+    api.nvnDepthStencilStateSetDepthWriteEnable(&state, 1);
+    api.nvnCommandBufferBindDepthStencilState(c, &state);
+    api.nvnCommandBufferSetStencilMask(c, faces, 0xff);
+    api.nvnCommandBufferSetStencilRef(c, faces, 11);
+    draw(0, 4);      // stencil 11 and depth 0.25, keeping the shader and sampler bound
+
+    api.nvnDepthStencilStateSetDepthWriteEnable(&state, 0);
+    api.nvnDepthStencilStateSetStencilOp(&state, faces, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP);
+    api.nvnCommandBufferBindDepthStencilState(c, &state);
+    write_channel(2);
+    draw(0, w);      // blue reads the mirrored depth, showing where depth changed
+    api.nvnDepthStencilStateSetStencilFunc(&state, faces, NVN_STENCIL_FUNC_EQUAL);
+    api.nvnCommandBufferBindDepthStencilState(c, &state);
+    write_channel(3);
+    draw(0, w);      // alpha identifies stencil 11
+
+    NVNcopyRegion area{0, 0, 0, w, h, 1};
+    api.nvnCommandBufferCopyTextureToBuffer(c, target, nullptr, &area, pixels.address, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cb);
+    app.finish();
+    size_t bad = 0;
+    for (int i = 0; i < w * h; ++i) {
+        const int x = i % w;
+        const uint8_t expected[] = {uint8_t(x < 8 ? 191 : 0), uint8_t(x < 8 ? 191 : 0),
+                                    uint8_t(x < 12 ? 191 : 64), uint8_t(x < 4 ? 191 : 0)};
+        if (std::memcmp(pixels.ptr + 4 * i, expected, 4)) ++bad;
+    }
+    CHECK_EQ(bad, 0u);
+    CHECK_EQ(app.validation().errors, 0ull);
+    unbind_guest(&guest);
+    app.shutdown();
 }
