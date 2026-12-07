@@ -160,6 +160,7 @@ uint64_t g_wm_last_addr = 0, g_wm_last_size = 0;
 // the same layout, and every command other than a pass or a layout change, get a full barrier first (end_pass).
 struct PendingWrite { Ref<Texture> tex; VkImageLayout layout; };
 std::vector<PendingWrite> g_pending;
+bool g_pending_attachment_access_ordered = false;
 bool g_tracked = false;         // this submission uses tracked barriers
 bool g_pass_unsafe = false;     // a draw of the open pass may write memory other than its attachments
 bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
@@ -931,6 +932,7 @@ bool end_pass(bool to_pass = false) {
     }
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
+        g_pending_attachment_access_ordered = false;
         auto remember = [](Texture* t, VkImageLayout l) {
             if (!t || !tex_gpu(t)) return;
             for (const PendingWrite& w : g_pending) if (w.tex.get() == t) return;
@@ -956,6 +958,34 @@ bool end_pass(bool to_pass = false) {
     g_vb_dirty_mask = 0xFFFF;
     split_maybe();
     return barrier_emitted;
+}
+
+// Guest fragment-order barriers order raster work. Texture invalidation also
+// applies to samples in the pre-raster shader stages. Keep compute and transfer
+// consumers in scope and keep the source global, including earlier submissions.
+bool end_fragment_ordered_pass(uint32_t bits) {
+    constexpr uint32_t order = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT;
+    if (!g_tracked || g_pass_unsafe || P.color_general || P.depth_general || P.color_feedback ||
+        !(bits & order) || (bits & ~(order | NVN_BARRIER_INVALIDATE_TEXTURE_BIT))) return false;
+
+    end_pass(true);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    if (bits & NVN_BARRIER_INVALIDATE_TEXTURE_BIT)
+        mb.dstStageMask |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(F->cb, &di);
+    // Reusing the same attachment needs no second attachment-to-attachment
+    // barrier. Retain the records for callers that need a stronger dependency.
+    g_pending_attachment_access_ordered = true;
+    return true;
 }
 
 // [nvn] split_draws = N (0 = off): after N draws, at this pass boundary, the commands recorded so far go to the GPU (nvn_gpu.cpp
@@ -990,6 +1020,9 @@ void split_maybe() {
 // (which would carry the dependency) happens in between: the two passes need a barrier.
 bool pending_conflict(Texture* t, VkImageLayout layout) {
     if (!t || g_pending.empty()) return false;
+    if (g_pending_attachment_access_ordered &&
+        (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
+        return false;
     for (const PendingWrite& w : g_pending)
         if (same_image(w.tex.get(), t) && tex_layout(t) == w.layout && layout == w.layout) return true;
     return false;
@@ -1922,6 +1955,41 @@ Texture* feedback_clone(Texture* t) {
     return tex_gpu_scaled(c.get(), tex_scale(t)) ? c.get() : nullptr;
 }
 
+struct FeedbackCopy {
+    Texture* src;
+    Texture* dst;
+};
+
+// The destinations are private snapshot images. Prepare independent attachments first,
+// keep the blits together, then make the results visible to the sampling draw.
+void record_feedback_copies(const std::vector<FeedbackCopy>& copies) {
+    if (copies.empty()) return;
+    end_pass(true);    // image layout transitions synchronize tracked attachment writes
+    flush_write_mem_barrier();
+    for (const FeedbackCopy& copy : copies) {
+        tex_ensure_current(copy.src, *F);
+        tex_transition(copy.src, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        tex_transition(copy.dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    static std::vector<VkImageCopy> regions;
+    for (const FeedbackCopy& copy : copies) {
+        regions.clear();
+        for (uint32_t lv = 0; lv < tex_levels(copy.src); ++lv) {
+            VkImageCopy rc = {};
+            rc.srcSubresource = {tex_aspect(copy.src), lv, 0, tex_layers(copy.src)};
+            rc.dstSubresource = {tex_aspect(copy.dst), lv, 0, tex_layers(copy.dst)};
+            rc.extent = tex_image_extent(copy.src, lv);
+            regions.push_back(rc);
+        }
+        vkCmdCopyImage(F->cb, tex_image(copy.src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(copy.dst),
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+        tex_mark_gpu_written(copy.dst);
+        gstamp("feedback copy");
+    }
+    for (const FeedbackCopy& copy : copies) tex_transition(copy.dst, *F, tex_sampled_layout(copy.dst));
+    counters().copies.fetch_add(copies.size(), std::memory_order_relaxed);
+}
+
 void feedback_prepare(const ProgLayout& pl) {
     g_fb_use.clear();
     g_color_feedback = 0;
@@ -1965,6 +2033,8 @@ void feedback_prepare(const ProgLayout& pl) {
             rt_gpu[i] = a->gpu;
         }
     }
+    static std::vector<FeedbackCopy> copies;
+    copies.clear();
     bool any = false;
     for (uint32_t bi : pl.sampler_binding_idx) {
         const BindingDesc& d = pl.bindings[bi];
@@ -2049,22 +2119,13 @@ void feedback_prepare(const ProgLayout& pl) {
             g_fb_use[r.tex] = c;
             continue;
         }
-        end_pass();
-        tex_ensure_current(r.tex, *F);                                    // storage the game wrote since the image was made reaches the copy too
-        tex_transition(r.tex, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);   // the next pass moves it back to the attachment layout and loads it
-        tex_transition(c, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        std::vector<VkImageCopy> regions;
-        for (uint32_t lv = 0; lv < tex_levels(r.tex); ++lv) {
-            const VkExtent3D e = tex_image_extent(r.tex, lv);
-            VkImageCopy rc = {};
-            rc.srcSubresource = {tex_aspect(r.tex), lv, 0, tex_layers(r.tex)};
-            rc.dstSubresource = {tex_aspect(c), lv, 0, tex_layers(c)};
-            rc.extent = e;
-            regions.push_back(rc);
+        // Two guest texture objects may alias one source image. Its second
+        // tex_ensure_current can upload different bytes; finish the first copy first.
+        if (std::any_of(copies.begin(), copies.end(), [&](const FeedbackCopy& copy) { return same_image(copy.src, r.tex); })) {
+            record_feedback_copies(copies);
+            copies.clear();
         }
-        vkCmdCopyImage(F->cb, tex_image(r.tex), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
-        tex_mark_gpu_written(c);
-        tex_transition(c, *F, tex_sampled_layout(c));
+        copies.push_back({r.tex, c});
         g_fb_valid.insert(r.tex);
         g_fb_use[r.tex] = c;
         {   // one line per fragment shader that samples its own colour attachment (HANDOVER 51: which draws the copy covers)
@@ -2074,9 +2135,8 @@ void feedback_prepare(const ProgLayout& pl) {
                 NXLOG_I(kTag, "feedback copy: fs %s samples its own colour attachment %u (%s %dx%d): the copy is bound for this draw", fsh, r.tex->id,
                         r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
         }
-        counters().copies.fetch_add(1, std::memory_order_relaxed);
-        gstamp("feedback copy");
     }
+    record_feedback_copies(copies);
     // [nvn] fb_memo = 2, or the sampled check of mode 1: a hit was recomputed - the two answers must agree (xc2-recomp's
     // XC2_TEX_MEMO=2 does the same check).
     if (recheck && g_fb_key_any != any && g_fb_memo_bad++ < 8)
@@ -7836,7 +7896,7 @@ void run_list(const CmdList& list, int depth) {
                     if (barrier_keeps_pass()) {
                         memory_barrier_in_pass(F->cb);
                         g_pass_unsafe = true;
-                    } else {
+                    } else if (!end_fragment_ordered_pass(pb.bits)) {
                         end_pass();
                     }
                 } else {

@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Group independent feedback snapshot copies before transitioning them back to sampling. Preserve fragment ordering across ordinary attachment passes without stalling unrelated stages or repeating an attachment dependency.
+
 - 2026-12-07: Prepare the overlay color dependency and scene depth view on demand. Standard 2D overlays skip the navigation depth transition, and an empty overlay records no overlay barrier.
 
 - 2026-12-07: Reset retired presentation and replay timestamps on the host when supported, and batch command-buffer resets of consecutive occlusion and statistics query slots while preserving pending guest reports.

@@ -59,6 +59,15 @@ NXTEST(scissored_clear_at_pass_start_preserves_other_pixels) {
         app.api.nvnCommandBufferSetRenderTargets(cb->obj.get(), 1, targets, nullptr, nullptr, nullptr);
         app.api.nvnCommandBufferSetScissor(cb->obj.get(), 0, 0, i ? 32 : 64, 48);
         app.api.nvnCommandBufferClearColor(cb->obj.get(), 0, i ? green : red, NVN_CLEAR_COLOR_MASK_RGBA);
+        if (i) {
+            // Both fragment-order scopes must preserve the unaffected texels
+            // across the next pass and through the final presentation read.
+            app.api.nvnCommandBufferBarrier(cb->obj.get(), NVN_BARRIER_ORDER_FRAGMENTS_BIT);
+            app.api.nvnCommandBufferSetScissor(cb->obj.get(), 0, 0, 16, 48);
+            const float blue[4] = {0, 0, 1, 1};
+            app.api.nvnCommandBufferClearColor(cb->obj.get(), 0, blue, NVN_CLEAR_COLOR_MASK_RGBA);
+            app.api.nvnCommandBufferBarrier(cb->obj.get(), NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        }
         app.end_and_submit(*cb);
         app.finish();
     }
@@ -66,8 +75,8 @@ NXTEST(scissored_clear_at_pass_start_preserves_other_pixels) {
     REQUIRE(app.present_and_capture(idx, &px));
     size_t wrong = 0;
     for (size_t i = 0; i < px.size(); i += 4) {
-        const bool left = (i / 4) % o.width < 32;
-        if (px[i] != (left ? 0 : 255) || px[i + 1] != (left ? 255 : 0) || px[i + 2] != 0) ++wrong;
+        const size_t x = (i / 4) % o.width;
+        if (px[i] != (x >= 32 ? 255 : 0) || px[i + 1] != (x >= 16 && x < 32 ? 255 : 0) || px[i + 2] != (x < 16 ? 255 : 0)) ++wrong;
     }
     CHECK_EQ(wrong, 0u);
     CHECK_EQ(app.validation().errors, 0ull);
