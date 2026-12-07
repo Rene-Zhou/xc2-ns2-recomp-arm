@@ -127,6 +127,18 @@ endif()
 option(NXRT_BUILD_AUDIO "Build native SDL audio output" OFF)
 option(NXRT_BUILD_INPUT "Build native SDL controller input" OFF)
 option(NXRT_BUILD_GRAPHICS "Build the native Vulkan device" OFF)
+
+# The headless write-watch test builds the same page scanner as the renderer.
+function(nxrt_use_write_watch target)
+    include(FetchContent)
+    FetchContent_Declare(xxhash
+        URL https://codeload.github.com/Cyan4973/xxHash/tar.gz/refs/tags/v0.8.3
+        URL_HASH SHA256=aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80
+        SOURCE_SUBDIR none)
+    FetchContent_MakeAvailable(xxhash)
+    set_property(SOURCE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/write_watch.cpp" TARGET_DIRECTORY ${target}
+        APPEND PROPERTY INCLUDE_DIRECTORIES "${xxhash_SOURCE_DIR}")
+endfunction()
 if(NXRT_BUILD_AUDIO OR NXRT_BUILD_INPUT OR NXRT_BUILD_GRAPHICS)
     include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/sdl.cmake")
 endif()
@@ -156,6 +168,7 @@ if(NXRT_BUILD_GRAPHICS)
     a2b_add_cpp_library(nxrt_astc2bc7 "${astcenc_SOURCE_DIR}")
     include(replay.cmake)
     add_library(nxrt_graphics STATIC ${nxrt_graphics_sources} ${nxrt_replay_sources})
+    nxrt_use_write_watch(nxrt_graphics)
     target_include_directories(nxrt_graphics PRIVATE "${nxrt_root}/src/gfx")
     target_link_libraries(nxrt_graphics PUBLIC nxrt_platform nxrt_volk nxrt_nvn nxrt_astc2bc7 PRIVATE nxrt_vma SDL3::SDL3-static)
 endif()

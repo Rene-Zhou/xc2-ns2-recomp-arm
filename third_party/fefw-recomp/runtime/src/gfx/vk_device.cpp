@@ -3,6 +3,10 @@
 // checks, buffers, one-shot submits.
 // Ideas taken from SuperMarioWonderRecomp (MIT) docs/nvn/DEBUG-2.md #69 (ASTC on NVIDIA desktop) and #70 (iGPU listed first):
 // the checks and the GPU rule are written from scratch, see docs/S4b.md.
+// The portability-subset feature structure is in the provisional Vulkan header.
+#ifndef VK_ENABLE_BETA_EXTENSIONS
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -711,8 +715,6 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceAntiLagFeaturesAMD aal = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
     VkPhysicalDevicePipelineRobustnessFeaturesEXT aprb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
     std::vector<const char*> dev_exts;
-    // A portability device requires this extension whenever it advertises it.
-    if (has_dext("VK_KHR_portability_subset")) dev_exts.push_back("VK_KHR_portability_subset");
     void* chain = nullptr;
     auto add_ext = [&](const char* name, void* feat_struct) {
         if (!has_dext(name)) return false;
@@ -723,6 +725,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         chain = feat_struct;
         return true;
     };
+    // MoltenVK advertises swizzled views, mip LOD bias and mutable comparison
+    // samplers individually. Query and enable its supported subset along with
+    // the extension before using these operations in retail replay.
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR portability_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+    add_ext(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, &portability_features);
     const bool x_fsi = add_ext(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, &afsi);
     const bool x_dcc = add_ext(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, &adcc);
     const bool x_dce = add_ext(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, &adce);

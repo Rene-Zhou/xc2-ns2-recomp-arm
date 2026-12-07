@@ -99,7 +99,8 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
 // float / int and Output arrays of them; built-ins are left alone. False (out untouched) for another stage, an unexpected module or
 // nothing to initialise.
 bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
-bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// Select locations when a pass mixes unsigned-integer and floating-point attachments.
+bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t locations = UINT32_MAX);
 // Why the last call refused, or "" (diagnostic only, thread local).
 const char* spirv_outputs_to_uint_reason();
 

@@ -11,6 +11,7 @@
 #include <bit>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
@@ -129,6 +130,7 @@ struct Target {
 
 struct Pass {
     bool open = false;
+    bool discard_only = false;   // attachmentless pass for vertex storage writes with rasterization disabled
     bool targets_clean = false; // true once P.color/P.depth match S (cleared on Op::SetRenderTargets / end_pass)
     bool int_outputs = false;   // int_outputs_wanted() when targets_clean was verified
     uint32_t ncolor = 0;
@@ -1066,10 +1068,14 @@ VkExtent2D viewport_extent() {
     return {px(w, lim.maxFramebufferWidth), px(h, lim.maxFramebufferHeight)};
 }
 
+VkClearRect full_rect();
+
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
-bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0) {
+bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool writes = false, bool depth_general = false,
+                 uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false) {
+    if (P.open && P.discard_only && !discard_draw) end_pass(true);
     const bool want_int_out = int_outputs_wanted();
     if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
@@ -1177,7 +1183,9 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
             depth.imageView = stencil.imageView = v;
             depth.imageLayout = stencil.imageLayout = dlayout;
             depth.loadOp = stencil.loadOp = (fresh && !depth_ro) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            depth.storeOp = stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            // A read-only depth/stencil attachment keeps its backing contents.
+            // STORE_OP_NONE avoids a tile write-back when it was only tested.
+            depth.storeOp = stencil.storeOp = depth_ro && !depth_general ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
             depth.clearValue.depthStencil = {1.0f, 0};
             stencil.clearValue.depthStencil = {1.0f, 0};
             P.depth_fmt = tex_vk_format(dt);
@@ -1218,6 +1226,50 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (P.has_stencil) ri.pStencilAttachment = &stencil;
     }
     (void)last;
+    // A clear at the start of a new pass can initialize the tile directly.
+    // Existing passes, partial scissors, channel masks and layered targets
+    // keep the explicit clear (NVN clears only layer zero).
+    if (initial_clear && ri.layerCount == 1) {
+        const VkRect2D rect = full_rect().rect;
+        if (rect.offset.x == 0 && rect.offset.y == 0 && rect.extent.width == extent.width && rect.extent.height == extent.height) {
+            if (initial_clear->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+                const uint32_t i = initial_clear->colorAttachment;
+                if (i < ri.colorAttachmentCount && colors[i].imageView) {
+                    colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    colors[i].clearValue = initial_clear->clearValue;
+                    initial_clear->aspectMask = 0;
+                }
+            } else if (have_depth && !depth_ro) {
+                if (initial_clear->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    depth.clearValue = initial_clear->clearValue;
+                }
+                if ((initial_clear->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && P.has_stencil) {
+                    stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    stencil.clearValue = initial_clear->clearValue;
+                }
+                initial_clear->aspectMask = 0;
+            }
+        }
+    }
+    // Skinning draws run the vertex shader for its storage writes with
+    // rasterization disabled. Keep their synchronization and descriptor state,
+    // but avoid loading and storing the preceding draw's G-buffer on tile GPUs.
+    // A fresh attachment still needs the implicit clear above. The window may
+    // receive an aspect-ratio clear independently of the guest draw.
+    if (discard_draw && !cf && !color_general && !depth_general && !depth_ro && P.samples == 1 &&
+        !(S.color_tex[0] && S.color_tex[0]->is_display) && (!have_depth || depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) &&
+        std::none_of(colors, colors + S.ncolor, [](const auto& a) { return a.imageView && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; })) {
+        P.discard_only = true;
+        P.ncolor = 0;
+        P.depth_fmt = VK_FORMAT_UNDEFINED;
+        P.has_stencil = false;
+        std::fill_n(P.color_fmt, 8, VK_FORMAT_UNDEFINED);
+        ri.colorAttachmentCount = 0;
+        ri.pColorAttachments = ri.pDepthAttachment = ri.pStencilAttachment = nullptr;
+        ri.renderArea.extent = {1, 1};
+        ri.layerCount = 1;
+    }
     gstamp("pass setup");
     {
         char cp[96];
@@ -2877,6 +2929,23 @@ struct PushSet0 {
     bool ready = false;
 };
 
+// Compute inputs can be less aligned than the host storage-buffer limit. A
+// snapshot at dispatch is equivalent only if no writable buffer descriptor
+// can alias the source during execution (storage images have separate images).
+void align_compute_input(const ProgLayout& pl, VkDescriptorBufferInfo& bi, VkDeviceSize alignment) {
+    for (const BindingDesc& d : pl.bindings) {
+        if ((d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) &&
+            d.shader->refl.bindings[d.index].written) return;
+    }
+    const UploadAlloc input = F->upload(bi.range, alignment);
+    if (!input) throw std::bad_alloc();
+    sh_barrier_once();
+    const VkBufferCopy copy{bi.offset, input.offset, bi.range};
+    vkCmdCopyBuffer(F->cb, bi.buffer, input.buffer, 1, &copy);
+    g_sh_copied = true;  // do_dispatch orders the transfer before shader reads
+    bi = {input.buffer, input.offset, bi.range};
+}
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push0 = nullptr) {
     const std::vector<uint32_t>& sidx = pl.set_binding_idx[set];
     const size_t nb = sidx.size();
@@ -3147,6 +3216,10 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             d.shader ? d.shader->hash.c_str() : "?", b.set, b.binding);
                     note_unsupported("shader buffer binding of an unknown NVN source");
                     break;
+            }
+            if (d.nvn_stage == kCompute && d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !b.written) {
+                const auto alignment = device().properties().limits.minStorageBufferOffsetAlignment;
+                if (bi.offset % alignment) align_compute_input(pl, bi, alignment);
             }
             if (use_push0) {
                 const uint32_t pi = out_push0->count++;
@@ -4825,7 +4898,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     rs_mark(kRsFb);
-    if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback)) {
+    const bool discard_draw = S.rasterizer_discard && !S.stage[kFragment] && g_prog_writes && !g_xfb_active;
+    if (!ensure_pass(nullptr, g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback, discard_draw)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -6570,7 +6644,11 @@ void do_clear_color(const P_ClearColor& p) {
     if (!S.render_enable) return;   // render enable gates clears as it gates draws (yuzu DrawManager::Clear)
     if (p.target >= 8 || !S.color_tex[p.target]) return;
     if (p.mask == 0) return;
-    if (!ensure_pass()) return;
+    VkClearAttachment ca = {};
+    ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ca.colorAttachment = p.target;
+    std::memcpy(ca.clearValue.color.uint32, p.value, 16);
+    if (!ensure_pass(p.mask == 0xf ? &ca : nullptr)) return;
     if (!P.color_fmt[p.target]) return;
     if (p.mask != 0xf) {
         // vkCmdClearAttachments ignores the colour write mask: a masked clear is a draw with that mask
@@ -6590,12 +6668,10 @@ void do_clear_color(const P_ClearColor& p) {
         }
         note_unsupported("ClearColor with a partial channel mask (all channels are cleared)");
     }
-    VkClearAttachment ca = {};
-    ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ca.colorAttachment = p.target;
-    std::memcpy(ca.clearValue.color.uint32, p.value, 16);
-    VkClearRect r = full_rect();
-    vkCmdClearAttachments(F->cb, 1, &ca, 1, &r);
+    if (ca.aspectMask) {
+        const VkClearRect r = full_rect();
+        vkCmdClearAttachments(F->cb, 1, &ca, 1, &r);
+    }
     counters().clears.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -6603,19 +6679,25 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     TRACE("clear depth/stencil d %g (mask %d) s %d (mask %x)", p.depth, p.depth_mask, p.stencil, p.stencil_mask);
     if (!S.render_enable) return;
     if (!S.depth_tex) return;
-    if (!ensure_pass()) return;
+    // Every Vulkan stencil attachment has eight bits. NVN also uses ~0 as
+    // its full write mask, which can take the fast load-op clear.
+    const uint32_t stencil_mask = p.stencil_mask & 0xffu;
     VkClearAttachment ca = {};
     if (p.depth_mask) ca.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (p.stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    if (!ca.aspectMask) return;
-    if (p.stencil_mask && p.stencil_mask != 0xff && P.has_stencil && !P.depth_ro) {
+    if (stencil_mask) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    ca.clearValue.depthStencil = {p.depth, static_cast<uint32_t>(p.stencil)};
+    const bool full_mask = stencil_mask == 0 || stencil_mask == 0xff;
+    if (!ensure_pass(full_mask ? &ca : nullptr)) return;
+    if (!p.depth_mask && !(stencil_mask && P.has_stencil)) return;
+    if (!P.has_stencil) ca.aspectMask &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (stencil_mask && stencil_mask != 0xff && P.has_stencil && !P.depth_ro) {
         // vkCmdClearAttachments has no stencil write mask: a masked stencil clear is a draw with that write mask (depth goes along)
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
-        if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, true, P.samples, p.depth_mask != 0, p.depth, p.stencil_mask,
+        if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, true, P.samples, p.depth_mask != 0, p.depth, stencil_mask,
                                                     static_cast<uint32_t>(p.stencil), cr.rect)) {
             static bool noted = false;
-            if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
+            if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", stencil_mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
             g_bound_pipeline = VK_NULL_HANDLE;
             invalidate_bound_state();
@@ -6627,9 +6709,10 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
         }
         note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
     }
-    ca.clearValue.depthStencil = {p.depth, static_cast<uint32_t>(p.stencil)};
-    VkClearRect r = full_rect();
-    vkCmdClearAttachments(F->cb, 1, &ca, 1, &r);
+    if (ca.aspectMask) {
+        const VkClearRect r = full_rect();
+        vkCmdClearAttachments(F->cb, 1, &ca, 1, &r);
+    }
     counters().clears.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -7860,7 +7943,7 @@ void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region
     vkCmdCopyBuffer(f.cb, src, dst, 1, &region);
     memory_barrier(f.cb);
     if (rendering) {
-        ensure_pass(P.depth_ro, true, P.depth_general, P.color_general, P.color_feedback);
+        ensure_pass(nullptr, P.depth_ro, true, P.depth_general, P.color_general, P.color_feedback, P.discard_only);
         if (feedback) {
             const VkDeviceSize off = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
             vkCmdBeginTransformFeedbackEXT(f.cb, 0, 1, &g_xfb_counter.buffer, &off);

@@ -58,6 +58,75 @@ bool texture_roundtrip(MemoryPool& pool, size_t src_offset, size_t dst_offset) {
     return std::memcmp(dst, expected.data(), bytes) == 0;
 }
 
+bool capture_roundtrip(gfx::Device& dev) {
+    // Two ordinary submissions can stay batched until an off-thread fence
+    // wait, even if there is no present to flush them.
+    const auto before = gpu::counters().submits.load();
+    const auto first = gpu::submit({});
+    const auto second = gpu::submit({});
+    gpu::run_on_render_thread([] {});
+    if (gpu::counters().submits.load() != before || second <= first ||
+        !gpu::wait_serial(second, 5000000000ull) || !gpu::serial_done(first)) return false;
+    gpu::run_on_render_thread([] {});
+    if (gpu::counters().submits.load() != before + 1) return false;
+
+    constexpr uint64_t size = 4ull << 20;
+    if (!mem::heap_create(size) || !mem::heap_commit(0, size)) return false;
+    MemoryPool pool;
+    pool.base = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    pool.gpu_base = mem::kHeapBase;
+    pool.size = size;
+    constexpr unsigned pages = 67, page_size = 4096;
+    constexpr std::array<unsigned, 4> probes{0, 63, 64, pages - 1};
+    std::array<uint32_t, 4 * probes.size()> expected{};
+    gfx::Buffer rb;
+    if (dev.create_buffer(sizeof(expected), VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb) != VK_SUCCESS)
+        return false;
+    pool_register(&pool);
+    auto write_pages = [&](uint32_t value) {
+        for (unsigned p = 0; p < pages; ++p) {
+            const uint32_t word = value + p;
+            std::memcpy(pool.base + p * page_size, &word, sizeof(word));
+        }
+    };
+    write_pages(111);
+    bool ok = true;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            gpu::mirror_begin_submit(f, true);
+            auto copy = [&](unsigned sample, uint32_t value) {
+                const auto src = gpu::resolve_read(pool.gpu_base, pages * page_size, gpu::kReadVertex);
+                if (!src.ok || !src.snapped) { ok = false; return; }
+                for (size_t k = 0; k < probes.size(); ++k) {
+                    const size_t index = sample * probes.size() + k;
+                    expected[index] = value + probes[k];
+                    VkBufferCopy region{src.offset + probes[k] * page_size, sizeof(uint32_t) * index, sizeof(uint32_t)};
+                    vkCmdCopyBuffer(f.cb, src.buffer, rb.buffer, 1, &region);
+                }
+            };
+            if (pass == 0) {
+                copy(0, 111);
+                write_pages(222);
+                copy(1, 111);
+                // Reuse the same guest address before submitting the commands.
+                // Both preceding GPU copies must still read the old version.
+                mem::notify_write_watch_forget(pool.gpu_base, pages * page_size);
+                copy(2, 222);
+                write_pages(333);
+            } else {
+                copy(3, 333);
+            }
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+        });
+    }
+    dev.invalidate_buffer(rb);
+    ok &= !std::memcmp(rb.mapped, expected.data(), sizeof(expected));
+    dev.destroy_buffer(rb);
+    pool_unregister(&pool);
+    return ok;
+}
+
 bool exercise_pool(bool refuse_import, bool disjoint) {
     constexpr uint64_t stride = 4ull << 20;
     constexpr uint64_t size = 3 * stride;
@@ -142,6 +211,7 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
 
 int main(int argc, char** argv) {
     const bool refuse_import = argc > 1;
+    const bool capture = refuse_import && !std::strcmp(argv[1], "capture");
     const bool disjoint = refuse_import && !std::strcmp(argv[1], "disjoint");
     gfx::DeviceDesc desc;
     desc.headless = 1;
@@ -158,7 +228,12 @@ int main(int argc, char** argv) {
     }
     config_set("nvn", "pool_import_granule_mb", "4");
     config_set("nvn", "pool_import_chunk_mb", "4");
-    config_set("nvn", "pool_view", "0");
+    config_set("nvn", "pool_view", capture ? "1" : "0");
+    if (capture) {
+        config_set("nvn", "submit_batch", "frame");
+        config_set("nvn", "mirror_capture", "1");
+        config_set("nvn", "pool_mirror_mb", "128");
+    }
     if (disjoint) config_set("nvn", "mirror_capture", "1");
     config_set("nvn", "pool_chunk_unviewed", "1");
     if (refuse_import && !dev->features().external_memory_host) {
@@ -168,11 +243,11 @@ int main(int argc, char** argv) {
     auto gauges = [] { return std::array{vk_gauge_buffers().get(), vk_gauge_memory_allocs().get(), vk_gauge_memory_bytes().get()}; };
     const auto before = gauges();
     if (dev->features().external_memory_host != refuse_import || !gpu::init_for_test(*dev)) return 1;
-    const bool ok = exercise_pool(refuse_import, disjoint);
+    const bool ok = capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
     gpu::shutdown_for_test();
     mem::shutdown();
     const auto validation = dev->validation_stats();
-    std::printf("%s: shadow readback %s, validation %s, %llu errors %s\n",
+    std::printf("%s: pool readback %s, validation %s, %llu errors %s\n",
                 dev->properties().deviceName, ok ? "passed" : "failed", dev->validation_enabled() ? "on" : "unavailable",
                 static_cast<unsigned long long>(validation.errors), validation.first_error.c_str());
     if (gauges() != before) {

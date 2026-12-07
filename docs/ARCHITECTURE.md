@@ -39,10 +39,10 @@ Game-specific hook addresses (`xc2/sites/`), POSIX startup/HLE glue ([`xc2/src/x
 * **Execution & OS Services**: POSIX `pthreads`, native AArch64 register-preserving fiber switching (`fiber_context.S`), Horizon kernel sync/arbitration, IPC (`fsp-srv` RomFS + atomic saves, `am`/`vi`, `hid` shared memory, `time`/`timezone`, `pl`, `misc`/`aoc:u`, `network`, `logfault`).
 * **Media & Audio**: `dav1d` AV1 + `libvorbis`/`libogg` audio decoding for cutscenes ([MEDIA.md](MEDIA.md)) and software Opus + `nn::audio` over SDL3 stereo/6-channel streams.
 * **NVN / NVN2 → Vulkan 1.3 / MoltenVK Replay**:
-  * Sparse 64-page 128-bit MurmurHash3 `write_watch` chunks with batched `read_mapped()` scans monitor CPU writes to mapped GPU pools.
-  * When `VK_EXT_external_memory_host` is unavailable or refused (as on MoltenVK or some Linux drivers), pools transparently use coherent mapped Vulkan shadow buffers.
+  * The POSIX write watch hashes 4 KiB pages with XXH3-128 in sparse 64-page chunks. Mirror capture polls at replay start. Binds reuse captured pages until the next poll, explicit invalidation or unmap.
+  * Pools use coherent mapped Vulkan shadow buffers when the driver cannot import guest memory with `VK_EXT_external_memory_host`.
   * ASTC textures pass through natively where supported or transcode via NEON `astcenc` + C++ `bc7e`.
-  * Retail Arm64 frame timings have not yet been benchmarked on hardware.
+  * Apple GPUs batch recorded command buffers into the present submission. A fence wait or synchronous readback flushes pending work earlier.
 
 ## 3. Shader Pipeline
 

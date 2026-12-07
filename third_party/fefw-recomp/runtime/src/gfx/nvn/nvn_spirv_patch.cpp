@@ -1062,7 +1062,7 @@ bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& 
 static thread_local std::string g_out_rewrite_why;
 const char* spirv_outputs_to_uint_reason() { return g_out_rewrite_why.c_str(); }
 
-bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t locations) {
     // HANDOVER 90: a reason string, so a shader the rewrite refuses can be diagnosed without a debugger.
     g_out_rewrite_why.clear();
     auto fail = [](const char* w) { g_out_rewrite_why = w; return false; };
@@ -1145,7 +1145,9 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
     std::map<uint32_t, uint32_t> new_var_type;                      // output variable -> new pointer type (vector of integers)
     std::map<uint32_t, uint32_t> new_value_type;                    // output variable -> new integer vector type
     for (uint32_t var : out_vars) {
-        if (!location.count(var)) continue;
+        const auto loc = location.find(var);
+        if (loc == location.end()) continue;
+        if (locations != UINT32_MAX && (loc->second >= 32 || !(locations & (1u << loc->second)))) continue;
         auto p = ptrs.find(var_ptr[var]);
         if (p == ptrs.end() || p->second.first != StorageOutputOp) return fail("output variable without a pointer type");
         auto v = vecs.find(p->second.second);

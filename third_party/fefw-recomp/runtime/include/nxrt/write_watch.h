@@ -33,6 +33,14 @@ uint64_t region_pages(const Region* r);
 // Owner: arms pages [first, first + count): read-only, and valid until written. False when a page could not be protected (not committed
 // read-write, banned): nothing in the run is armed then.
 bool arm(Region* r, uint64_t first, uint64_t count);
+#ifndef _WIN32
+// POSIX capture owners poll once per submission. arm_copy records the digest
+// of the bytes it copied into dst (count * 4096 bytes). capture_valid queries
+// that captured version. Later guest writes belong to the next poll, while
+// invalidate, release_written and mapping forgets revoke it immediately.
+bool arm_copy(Region* r, uint64_t first, uint64_t count, void* dst);
+bool capture_valid(const Region* r, uint64_t first, uint64_t count);
+#endif
 // Owner: true when every page of the run is armed and nobody wrote it since.
 bool all_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_valid(const Region* r, uint64_t page);

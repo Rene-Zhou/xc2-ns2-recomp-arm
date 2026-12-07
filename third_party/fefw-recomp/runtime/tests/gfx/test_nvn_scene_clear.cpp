@@ -2,6 +2,7 @@
 // NVN scene oracle 1: clears through the NVN API (device, queue, pools, window texture, command buffer), presents and reads the
 // frame back. The first end-to-end test of the back end: the pixels must be exactly what the game asked for.
 #include "nvn_app.h"
+#include "nvn_spirv_patch.h"
 NXTEST_GROUP(gfx_nvn_scene_clear)
 
 using namespace nvnapp;
@@ -39,6 +40,77 @@ NXTEST(clear_color_reaches_the_screen) {
                 static_cast<unsigned long long>(st.clears), static_cast<unsigned long long>(st.presents), static_cast<unsigned long long>(st.pools_imported));
     CHECK(st.clears >= 1);
     app.shutdown();
+}
+
+NXTEST(scissored_clear_at_pass_start_preserves_other_pixels) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    REQUIRE(app.init(o));
+    const int idx = app.acquire();
+    REQUIRE(idx >= 0);
+    NVNtexture* targets[] = {app.window_textures[idx]->obj.get()};
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+    for (unsigned i = 0; i < 2; ++i) {
+        app.api.nvnCommandBufferBeginRecording(cb->obj.get());
+        app.api.nvnCommandBufferSetRenderTargets(cb->obj.get(), 1, targets, nullptr, nullptr, nullptr);
+        app.api.nvnCommandBufferSetScissor(cb->obj.get(), 0, 0, i ? 32 : 64, 48);
+        app.api.nvnCommandBufferClearColor(cb->obj.get(), 0, i ? green : red, NVN_CLEAR_COLOR_MASK_RGBA);
+        app.end_and_submit(*cb);
+        app.finish();
+    }
+    std::vector<uint8_t> px;
+    REQUIRE(app.present_and_capture(idx, &px));
+    size_t wrong = 0;
+    for (size_t i = 0; i < px.size(); i += 4) {
+        const bool left = (i / 4) % o.width < 32;
+        if (px[i] != (left ? 0 : 255) || px[i + 1] != (left ? 255 : 0) || px[i + 2] != 0) ++wrong;
+    }
+    CHECK_EQ(wrong, 0u);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
+}
+
+NXTEST(mixed_color_attachments_keep_their_fragment_output_types) {
+    using namespace nxrt::nvn::be;
+    // Synthetic fragment shader storing vec4(1.0) to locations 0 and 1.
+    std::vector<uint32_t> module{0x07230203, 0x00010000, 0, 12, 0};
+    auto op = [&](uint32_t opcode, std::initializer_list<uint32_t> args) {
+        module.push_back(static_cast<uint32_t>(args.size() + 1) << 16 | opcode);
+        module.insert(module.end(), args.begin(), args.end());
+    };
+    op(17, {1});                               // OpCapability Shader
+    op(14, {0, 1});                            // OpMemoryModel Logical GLSL450
+    op(15, {4, 10, 0x6e69616d, 0, 8, 9});      // OpEntryPoint Fragment %10 "main" %8 %9
+    op(16, {10, 7});                           // OriginUpperLeft
+    op(71, {8, 30, 0});                        // Location 0
+    op(71, {9, 30, 1});                        // Location 1
+    op(19, {1});                               // void
+    op(22, {2, 32});                           // float
+    op(23, {3, 2, 4});                         // vec4
+    op(32, {4, 3, 3});                         // pointer to Output vec4
+    op(33, {5, 1});                            // void()
+    op(43, {2, 6, 0x3f800000});                // 1.0
+    op(44, {3, 7, 6, 6, 6, 6});                // vec4(1.0)
+    op(59, {4, 8, 3}); op(59, {4, 9, 3});      // output variables
+    op(54, {1, 10, 0, 5}); op(248, {11});      // main, entry block
+    op(62, {8, 7}); op(62, {9, 7});            // stores
+    op(253, {}); op(56, {});                   // return, end function
+
+    for (uint32_t mask : {1u, 2u, 3u}) {
+        std::vector<uint32_t> result;
+        REQUIRE(gpu::spirv_outputs_to_uint(module, result, mask));
+        ShaderReflection reflection;
+        REQUIRE(reflect_spirv(result.data(), result.size(), reflection));
+        REQUIRE(reflection.outputs.size() == 2);
+        for (const ShaderIo& output : reflection.outputs) {
+            REQUIRE(output.location < 2);
+            CHECK(output.type == ((mask & (1u << output.location)) ? ScalarType::Uint : ScalarType::Float));
+        }
+    }
 }
 
 NXTEST(offset_pool_buffer_copy_is_visible_to_the_cpu) {
