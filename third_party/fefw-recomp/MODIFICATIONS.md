@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Allocate pass-timing queries in small pools shared by four submission slots. This keeps each Metal counter sample buffer within its limit and retains hardware timestamps during GPU profiling.
+
 - 2026-12-07: Batch independent full color clears and preserve read-only depth tiles while stencil is written. Reevaluate depth layout on dynamic state changes and keep partial clears, aliases and stencil sampling ordered.
 
 - 2026-12-07: Describe both permitted UNORM/sRGB views when querying and allocating mutable RGBA8/BGRA8 textures. MoltenVK can omit Metal pixel-format-view usage while retaining both views and shader writes.
