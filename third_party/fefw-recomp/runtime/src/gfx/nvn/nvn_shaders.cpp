@@ -995,14 +995,15 @@ static uint32_t readonly_depth_mode_offset(const std::vector<uint32_t>& in) {
 
 // Restrict the variant to the same side-effect-free, invocation-insensitive
 // fragment programs as early depth. All reads must go through known scalar
-// 2D combined descriptors, and every implicit sample must have plain operands.
+// 2D or 3D combined descriptors, and every implicit sample must have plain operands.
 static uint64_t loop_sampler_bindings(const std::vector<uint32_t>& words, const ShaderReflection& refl, uint32_t& zero) {
     uint64_t bindings = 0;
     for (size_t i = 0; i < refl.bindings.size(); ++i) {
         const DescriptorBinding& b = refl.bindings[i];
         if (b.type == DescriptorType::UniformBuffer) continue;
         if (i >= 64 || b.type != DescriptorType::CombinedImageSampler || b.nvn.source != NvnSource::SamplerBinding ||
-            b.count != 1 || b.image.dim != 1 || b.image.depth || b.image.arrayed || b.image.ms || b.image.component != ScalarType::Float)
+            b.count != 1 || (b.image.dim != 1 && b.image.dim != 2) || b.image.depth ||
+            b.image.arrayed || b.image.ms || b.image.component != ScalarType::Float)
             return 0;
         bindings |= uint64_t{1} << i;
     }

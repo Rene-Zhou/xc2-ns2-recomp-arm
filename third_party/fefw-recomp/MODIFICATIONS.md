@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Extend Apple base-level sampling to loops using single-mip 3D volumes alongside 2D textures when every sampler meets the existing fixed-level filtering rules.
+
 - 2026-12-07: Reuse a converted four-index quad within its submission when the guest supplies the same indices. Direct and indirect indexed draws share the small-array decoding path and retain their own base vertex.
 
 - 2026-12-07: Resolve a lifted import's target and diagnostic name from the same module record. Cached calls retain the dispatch table, import accounting and caller context.

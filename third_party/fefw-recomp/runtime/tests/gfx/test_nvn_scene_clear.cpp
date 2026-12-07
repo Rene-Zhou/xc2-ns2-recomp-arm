@@ -509,21 +509,25 @@ NXTEST(readonly_depth_specialization_follows_the_fragment_shader_words) {
     CHECK_EQ(shader.readonly_depth_mode, 0u);
 }
 
-static std::vector<uint32_t> fragment_sample_loop() {
+static std::vector<uint32_t> fragment_sample_loop(bool volume = false) {
     // Synthetic fragment module: sample a combined sampler in a loop, then discard.
-    return {
+    std::vector<uint32_t> words = {
         0x07230203, 0x00010000, 0, 22, 0,
         0x20011, 1, 0x3000e, 0, 1, 0x5000f, 4, 1, 0x6e69616d, 0, 0x30010, 1, 7,
         0x50005, 13, 0x745f7066, 0x6263745f, 16735,   // OpName %13 "fp_t_tcb_A"
         0x40047, 13, 34, 2, 0x40047, 13, 33, 128,    // set 2, binding 128
-        0x20013, 2, 0x20014, 3, 0x30016, 4, 32, 0x40017, 5, 4, 2, 0x40017, 6, 4, 4,
-        0x90019, 7, 4, 1, 0, 0, 0, 1, 0, 0x3001b, 8, 7, 0x40020, 9, 0, 8,
-        0x30021, 10, 2, 0x4002b, 4, 11, 0, 0x5002c, 5, 12, 11, 11,
+        0x20013, 2, 0x20014, 3, 0x30016, 4, 32, 0x40017, 5, 4, volume ? 3u : 2u, 0x40017, 6, 4, 4,
+        0x90019, 7, 4, volume ? 2u : 1u, 0, 0, 0, 1, 0, 0x3001b, 8, 7, 0x40020, 9, 0, 8,
+        0x30021, 10, 2, 0x4002b, 4, 11, 0, volume ? 0x6002cu : 0x5002cu, 5, 12, 11, 11,
+    };
+    if (volume) words.push_back(11);  // the third sampling coordinate
+    words.insert(words.end(), {
         0x4003b, 9, 13, 0, 0x3002a, 3, 14, 0x50036, 2, 1, 0, 10,
         0x200f8, 15, 0x200f9, 16, 0x200f8, 16, 0x400f6, 17, 18, 0, 0x200f9, 19,
         0x200f8, 19, 0x4003d, 8, 20, 13, 0x50057, 6, 21, 20, 12,   // implicit LOD
         0x400fa, 14, 18, 17, 0x200f8, 18, 0x200f9, 16, 0x200f8, 17, 0x100fc, 0x10038,
-    };
+    });
+    return words;
 }
 
 NXTEST(compact_rg_requires_all_sample_uses_to_observe_red_or_green) {
@@ -580,6 +584,13 @@ NXTEST(single_mip_lod_requires_plain_sampling_and_matching_filters) {
     fs.refl.bindings[0].count = 0;               // bindless descriptor array
     fs.set_spirv(words);
     CHECK_EQ(fs.single_mip_bindings, 0ull);
+
+    auto volume = fragment_sample_loop(true);
+    ShaderInfo volume_fs;
+    REQUIRE(reflect_spirv(volume.data(), volume.size(), volume_fs.refl));
+    volume_fs.stage = volume_fs.refl.stage;
+    volume_fs.set_spirv(std::move(volume));
+    CHECK_EQ(volume_fs.single_mip_bindings, 1ull);
 
     nxrt::nvn::SamplerInfo sampler;
     sampler.min_filter = NVN_MIN_FILTER_LINEAR;
