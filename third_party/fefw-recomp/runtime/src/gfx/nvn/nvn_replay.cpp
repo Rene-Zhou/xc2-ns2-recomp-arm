@@ -5738,8 +5738,11 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
     if (!vbuf || !ibuf) return false;
     std::memcpy(vbuf.ptr, grid.verts.data(), grid.verts.size());
     std::memcpy(ibuf.ptr, grid.idx.data(), grid.idx.size() * 4);
-    const VkDeviceSize off = vbuf.offset;
-    vkCmdBindVertexBuffers(F->cb, static_cast<uint32_t>(at.stream), 1, &vbuf.buffer, &off);
+    // The replay pipeline uses dynamic binding strides for generated grids too.
+    const VkDeviceSize grid_size = grid.verts.size();
+    const VkDeviceSize grid_stride = stride;
+    vkCmdBindVertexBuffers2(F->cb, static_cast<uint32_t>(at.stream), 1, &vbuf.buffer,
+                            &vbuf.offset, &grid_size, &grid_stride);
     if (at.stream < 16) { g_bound_vb[at.stream].valid = false; g_vb_dirty_mask |= static_cast<uint16_t>(1u << at.stream); }
     bind_index_buffer_cached(ibuf.buffer, ibuf.offset, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(F->cb, ni, 1, 0, 0, base_instance);

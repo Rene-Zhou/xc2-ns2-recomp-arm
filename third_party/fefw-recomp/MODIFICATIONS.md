@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Set the dynamic vertex stride when binding subdivided quad grids. This restores coverage for guest occlusion boxes and the actors they control on MoltenVK.
+
 - 2026-12-07: Allocate pass-timing queries in small pools shared by four submission slots. This keeps each Metal counter sample buffer within its limit and retains hardware timestamps during GPU profiling.
 
 - 2026-12-07: Batch independent full color clears and preserve read-only depth tiles while stencil is written. Reevaluate depth layout on dynamic state changes and keep partial clears, aliases and stencil sampling ordered.
