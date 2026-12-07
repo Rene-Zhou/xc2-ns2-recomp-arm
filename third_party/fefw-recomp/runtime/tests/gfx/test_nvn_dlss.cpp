@@ -553,8 +553,8 @@ NXTEST(output_region_follows_the_network_size_and_base) {
                 float px[4];
                 ps.at(x, y, px);
                 const bool inside = x >= bx && x < bx + w && y >= by && y < by + h;
-                if (inside) *in_ok += std::fabs(px[0] - 1.0f) < 1e-3f;
-                else *out_ok += std::fabs(px[0] - 0.25f) < 1e-3f;
+                if (inside) *in_ok += std::all_of(px, px + 3, [](float v) { return std::fabs(v - 1.0f) < 1e-3f; });
+                else *out_ok += std::all_of(px, px + 4, [](float v) { return v == 0.25f; });
             }
     };
     size_t in_ok, out_ok;
@@ -570,6 +570,7 @@ NXTEST(output_region_follows_the_network_size_and_base) {
     CHECK_EQ(in_ok, size_t(48 * 27));
     CHECK_EQ(out_ok, size_t(80 * 48 - 48 * 27));
     ps.d.n_finalize(ps.net());
+    CHECK_EQ(app.validation().errors, 0ull);
 }
 
 namespace {

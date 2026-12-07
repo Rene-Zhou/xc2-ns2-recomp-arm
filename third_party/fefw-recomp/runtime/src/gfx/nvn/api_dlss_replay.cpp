@@ -877,6 +877,27 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     }
     VkDescriptorSet set = f.alloc_set(t->set_layout());
     if (!set) return;
+    // Write the game's output alongside the independent history when the
+    // region maps one-to-one. Cropped blits resample, and aliased inputs
+    // must remain readable until every workgroup finishes.
+    const int ox = static_cast<int>(std::lround(ro.x * ro.sc)), oy = static_cast<int>(std::lround(ro.y * ro.sc));
+    const VkFormat out_format = gpu::tex_vk_format(out);
+    const auto separate = [&](Texture* input) { return !input || input->gpu != out->gpu; };
+    if (out_format == VK_FORMAT_R16G16B16A16_SFLOAT && out->b.target == NVN_TEXTURE_TARGET_2D && out->b.samples <= 1 &&
+        gpu::tex_has_storage(out) && ox >= 0 && oy >= 0 && ox + static_cast<int>(out_img.width) <= ro.img_w &&
+        oy + static_cast<int>(out_img.height) <= ro.img_h && separate(color) && separate(e->depth.get()) &&
+        separate(e->motion.get()) && separate(e->mask.get())) {
+        gpu::tex_ensure_current(out, f);
+        tf.output_view = gpu::tex_attachment_view(out, ro.level, ro.layer, 1, out_format, true);
+        if (tf.output_view) {
+            gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_GENERAL);
+            tf.output_base[0] = ox;
+            tf.output_base[1] = oy;
+        }
+    }
+    if (n.evals == 0)
+        NXLOG_I(kTag, "TAAU output texture %u, Vulkan format %d: %s", out->id, static_cast<int>(out_format),
+                tf.output_view ? "written with history" : "blitted from history");
     gpu::memory_barrier(f.cb);
     to_general(f, h.img[0]);
     to_general(f, h.img[1]);
@@ -889,7 +910,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     tf.spatial = u == Upscaler::Bilinear;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
-    blit_out(f, dst.img, out, ro);
+    if (tf.output_view) gpu::tex_mark_gpu_written(out);
+    else blit_out(f, dst.img, out, ro);
     h.cur ^= 1u;
     h.valid = !tf.spatial;
     n.sdk_valid = false;

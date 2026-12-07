@@ -19,15 +19,16 @@ struct TaauPush {
     float depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2], mask_base[2], mask_ratio[2];
     uint32_t flags;
     float max_weight;
+    int32_t output_base[2];
 };
-static_assert(sizeof(TaauPush) == 104, "push block of taau.comp");
+static_assert(sizeof(TaauPush) == 112, "push block of taau.comp");
 
 struct PrepPush {
     float in_size[2], in_base[2], mv_scale[2], mv_offset[2], depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2];
 };
 static_assert(sizeof(PrepPush) == 64, "push block of taau_prep.comp");
 
-constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16;
+constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16, kDirectOutput = 32;
 
 std::mutex g_mu;
 Taau* g_inst = nullptr;
@@ -119,7 +120,7 @@ bool Taau::init() {
         vkDestroyShaderModule(d, mod, nullptr);
         return r == VK_SUCCESS;
     };
-    if (!make_layout(5, 1, &set_layout_) || !make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_)) return false;
+    if (!make_layout(5, 2, &set_layout_) || !make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_)) return false;
 #ifdef _WIN32
     // These passes prepare inputs and repair the output alpha for the vendor SDKs.
     return make_layout(3, 3, &prep_set_layout_) && make_layout(0, 1, &alpha_set_layout_) &&
@@ -153,14 +154,15 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
     // an absent mask binds the colour view (valid, never read: the mask flag is off)
     const VkImageView mask = f.mask ? f.mask : f.color;
     const VkImageLayout mask_layout = f.mask ? f.mask_layout : f.color_layout;
-    const VkDescriptorImageInfo ii[6] = {{nearest_, f.color, f.color_layout},
+    const VkDescriptorImageInfo ii[7] = {{nearest_, f.color, f.color_layout},
                                          {nearest_, f.depth, f.depth_layout},
                                          {nearest_, f.motion, f.motion_layout},
                                          {nearest_, mask, mask_layout},
                                          {linear_, f.history_in, VK_IMAGE_LAYOUT_GENERAL},
-                                         {VK_NULL_HANDLE, f.history_out, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet w[6];
-    for (uint32_t i = 0; i < 6; ++i) {
+                                         {VK_NULL_HANDLE, f.history_out, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, f.output_view ? f.output_view : f.history_out, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[7];
+    for (uint32_t i = 0; i < 7; ++i) {
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = set;
         w[i].dstBinding = i;
@@ -168,7 +170,7 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
         w[i].descriptorType = i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         w[i].pImageInfo = &ii[i];
     }
-    vkUpdateDescriptorSets(dev_->device(), 6, w, 0, nullptr);
+    vkUpdateDescriptorSets(dev_->device(), 7, w, 0, nullptr);
     TaauPush p = {};
     copy2(p.in_size, f.in_size);
     copy2(p.in_base, f.in_base);
@@ -184,8 +186,10 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
     copy2(p.mask_base, f.mask_base);
     copy2(p.mask_ratio, f.mask_ratio);
     p.flags = (f.reset ? kReset : 0) | (f.depth_inverted ? kDepthInverted : 0) | (f.mv_output_res ? kMotionOut : 0) | (f.mask ? kMask : 0) |
-              (f.spatial ? kSpatial : 0);
+              (f.spatial ? kSpatial : 0) | (f.output_view ? kDirectOutput : 0);
     p.max_weight = f.max_weight > 1.0f ? f.max_weight : 1.0f;
+    p.output_base[0] = f.output_base[0];
+    p.output_base[1] = f.output_base[1];
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);

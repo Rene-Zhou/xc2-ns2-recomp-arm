@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: The built-in temporal upscaler writes compatible RGBA16F output regions alongside history in one dispatch, saving an image blit while preserving pixels outside the region and keeping aliased inputs on the existing path.
+
 - 2026-12-07: Group independent feedback snapshot copies before transitioning them back to sampling. Preserve fragment ordering across ordinary attachment passes without stalling unrelated stages or repeating an attachment dependency.
 
 - 2026-12-07: Prepare the overlay color dependency and scene depth view on demand. Standard 2D overlays skip the navigation depth transition, and an empty overlay records no overlay barrier.

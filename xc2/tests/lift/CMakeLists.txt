@@ -191,7 +191,8 @@ if(NXRT_BUILD_GRAPHICS)
     add_test(NAME texture_formats COMMAND nxrt_texture_tests gfx_nvn_format)
     add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_present_pass.cpp" "${runtime_tests}/gfx/test_nvn_scene_clear.cpp"
-        "${runtime_tests}/gfx/test_nvn_pool_import.cpp" "${runtime_tests}/gfx/test_nvn_bind_plan.cpp")
+        "${runtime_tests}/gfx/test_nvn_pool_import.cpp" "${runtime_tests}/gfx/test_nvn_bind_plan.cpp"
+        "${runtime_tests}/gfx/test_nvn_dlss.cpp")
     target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
     target_link_libraries(nxrt_graphics_tests PRIVATE nxrt_graphics)
     add_executable(xc2_staged_pool_test staged_pool.cpp)
@@ -207,5 +208,6 @@ if(NXRT_BUILD_GRAPHICS)
     add_test(NAME nvn_mask_clear COMMAND nxrt_graphics_tests gfx_nvn_mask_clear)
     add_test(NAME nvn_present_pass COMMAND nxrt_graphics_tests gfx_nvn_present_pass)
     add_test(NAME nvn_scene_clear COMMAND nxrt_graphics_tests gfx_nvn_scene_clear)
-    set_tests_properties(nvn_present_pass nvn_mask_clear nvn_scene_clear PROPERTIES TIMEOUT 90)
+    add_test(NAME nvn_taau_output_region COMMAND nxrt_graphics_tests gfx_nvn_dlss.output_region_follows_the_network_size_and_base)
+    set_tests_properties(nvn_present_pass nvn_mask_clear nvn_scene_clear nvn_taau_output_region PROPERTIES TIMEOUT 90)
 endif()
