@@ -329,13 +329,19 @@ NXTEST(single_and_multi_draw_occlusion_results) {
     bind_guest(&guest, prog);
     auto cb = app.make_cmdbuf();
     REQUIRE(cb);
-    auto reports = app.make_buffer(64);
-    std::memset(reports.ptr, 0xff, 64);
+    auto reports = app.make_buffer(80);
+    std::memset(reports.ptr, 0xff, reports.size);
     auto tex = app.make_texture_2d(NVN_FORMAT_RGBA8, 16, 16, 0, 1, false);
     REQUIRE(tex);
     const NVNtexture* target = tex->obj.get();
     auto* c = cb->obj.get();
     auto& api = app.api;
+    auto child = app.make_cmdbuf();
+    REQUIRE(child);
+    api.nvnCommandBufferBeginRecording(child->obj.get());
+    api.nvnCommandBufferReportCounter(child->obj.get(), NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + 64);
+    const NVNcommandHandle report_from_child = api.nvnCommandBufferEndRecording(child->obj.get());
+    const auto discarded = gpu::counters().unreported_occlusion_resets.load();
     api.nvnCommandBufferBeginRecording(c);
     api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
     api.nvnCommandBufferSetViewport(c, 0, 0, 16, 16);
@@ -385,6 +391,12 @@ NXTEST(single_and_multi_draw_occlusion_results) {
     api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + 48);
     api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
+    // The first window is overwritten. The second is observed in a called list.
+    api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    api.nvnCommandBufferCallCommands(c, 1, &report_from_child);
     for (unsigned i = 0; i < 3; ++i) {
         api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
         if (i == 2) api.nvnCommandBufferSetScissor(c, 0, 0, 0, 0);
@@ -396,6 +408,9 @@ NXTEST(single_and_multi_draw_occlusion_results) {
     app.finish();
     const auto* words = reinterpret_cast<const uint64_t*>(reports.ptr);
     CHECK_EQ(gpu::counters().merged_indexed_draws.load() - merged, 1ull);
+    CHECK_EQ(gpu::counters().unreported_occlusion_resets.load() - discarded, 1ull);
+    CHECK(words[8] > 0 && words[8] != UINT64_MAX);
+    if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[8], words[0]);
     if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[6], 8u * 16u);
     CHECK(words[0] > 0 && words[0] != UINT64_MAX);
     CHECK(words[2] > 0 && words[2] != UINT64_MAX);
@@ -455,6 +470,13 @@ NXTEST(occlusion_reports_survive_query_ring_reuse) {
     auto* c = cb->obj.get();
     app.api.nvnCommandBufferBeginRecording(c);
     app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address);
+    // Cross a list boundary for unreported slots so this test still exercises a
+    // complete hardware ring rotation when local overwritten windows are skipped.
+    auto child = app.make_cmdbuf();
+    REQUIRE(child);
+    app.api.nvnCommandBufferBeginRecording(child->obj.get());
+    app.api.nvnCommandBufferSetScissor(child->obj.get(), 0, 0, 16, 16);
+    const NVNcommandHandle set_scissor = app.api.nvnCommandBufferEndRecording(child->obj.get());
     for (unsigned i = 0; i < 2050; ++i) {
         app.api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
         if (i < std::size(offsets)) {
@@ -462,6 +484,8 @@ NXTEST(occlusion_reports_survive_query_ring_reuse) {
             if (i == 3)
                 app.api.nvnCommandBufferCopyBufferToBuffer(c, reports.address + offsets[1], reports.address + snapshot, 16, 0);
         }
+        if (i >= std::size(offsets) && i < 2049)
+            app.api.nvnCommandBufferCallCommands(c, 1, &set_scissor);
         if (i == 2049)
             app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + offsets[1]);
     }

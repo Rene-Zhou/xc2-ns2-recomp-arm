@@ -7677,19 +7677,25 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
     return false;
 }
 
-// Most visibility boxes have exactly one direct draw between reset and report.
-// Starting and ending the query around that draw lets neighboring boxes share
-// their depth tiles. Multi-draw windows and nested lists keep the outer query.
-bool single_draw_occlusion_window(RecordReader look) {
-    bool draw = false;
+enum class OcclusionWindow { Outer, SingleDraw, Overwritten };
+
+// Only a report exposes this counter. A second reset in the same straight-line
+// list discards the count, including samples from load/store or clear operations.
+// A nested list or the end of this one may lead to a report we cannot see here.
+OcclusionWindow occlusion_window(RecordReader look) {
+    bool draw = false, isolated = true;
     while (look.next()) {
         const Op op = look.op();
+        if (op == Op::CallCommands) break;
+        if ((op == Op::ResetCounter || op == Op::ReportCounter) && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
+            if (op == Op::ResetCounter) return OcclusionWindow::Overwritten;
+            return draw && isolated ? OcclusionWindow::SingleDraw : OcclusionWindow::Outer;
+        }
         if (op < Op::DrawArrays || op == Op::PushConstants || op == Op::PushDebugGroup || op == Op::PopDebugGroup) continue;
-        if (op == Op::ReportCounter) return draw && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED;
-        if (draw || (op != Op::DrawArrays && op != Op::DrawElements)) return false;
-        draw = true;
+        if (!draw && (op == Op::DrawArrays || op == Op::DrawElements)) draw = true;
+        else isolated = false;
     }
-    return false;
+    return OcclusionWindow::Outer;
 }
 
 void run_list(const CmdList& list, int depth) {
@@ -8262,11 +8268,18 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
                     earlyz_init();
-                    const bool single = !g_docc_on && !g_trace && !g_earlyz_on && !g_xfb_active && single_draw_occlusion_window(r);
+                    const OcclusionWindow window = (g_docc_on || g_trace) ? OcclusionWindow::Outer : occlusion_window(r);
+                    const bool single = window == OcclusionWindow::SingleDraw && !g_earlyz_on && !g_xfb_active;
+                    const bool overwritten = window == OcclusionWindow::Overwritten;
                     // Query resets and closing an outer query both require leaving rendering.
-                    if (!single || g_occ_active >= 0 || !g_occ_ring.reset_remaining) end_pass(true);
+                    if (g_occ_active >= 0 || (!overwritten && (!single || !g_occ_ring.reset_remaining))) end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                     g_occ_active = g_occ_last = g_occ_single_draw = -1;
+                    if (overwritten) {
+                        if (counters().unreported_occlusion_resets.fetch_add(1, std::memory_order_relaxed) == 0)
+                            NXLOG_I(kTag, "occlusion: skipped a counter window overwritten before its first report");
+                        break;
+                    }
                     const uint32_t slot = acquire_query(g_occ_pool, g_occ_ring, kOccSlots);
                     if (single) {
                         g_occ_single_draw = static_cast<int32_t>(slot);

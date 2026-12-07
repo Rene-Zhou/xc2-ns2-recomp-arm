@@ -41,6 +41,7 @@ struct Counters {
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
+    std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
 Counters& counters();
 Counters* counters_if();   // null before the GPU is up
