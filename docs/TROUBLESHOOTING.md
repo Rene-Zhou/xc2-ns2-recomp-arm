@@ -30,7 +30,7 @@ Enable these switches in `nxrt.ini` or environment variables before reproducing 
 |---|---|
 | `Cannot create a Vulkan device` / loader finds no ICD on macOS | Export `VK_DRIVER_FILES` pointing to Homebrew's `MoltenVK_icd.json` and `DYLD_FALLBACK_LIBRARY_PATH` pointing to `molten-vk/lib` + `vulkan-loader/lib` ([ENVIRONMENT.md](ENVIRONMENT.md)) |
 | `[gfx] validation = 1` reports missing validation layer | Export `VK_LAYER_PATH=$(brew --prefix vulkan-validationlayers)/share/vulkan/explicit_layer.d` and prepend its `lib` dir to `DYLD_FALLBACK_LIBRARY_PATH` (or install Khronos validation layer matching your Linux Mesa/driver ABI) |
-| Unsupported feature warnings (`logicOp`, `geometryShader`, `transformFeedback`) in log on macOS | Expected single-shot diagnostics on Metal/MoltenVK; does not stop Vulkan initialization, though scenes relying on integer `logicOp` may differ visually on retail 3.0.1 |
+| Unsupported feature warnings (`logicOp`, `geometryShader`, `transformFeedback`) in log on macOS | Expected single-shot diagnostics on Metal/MoltenVK; for guest geometry pipelines without transform feedback, replay links the preceding vertex/tessellation stage directly to the fragment shader when their interfaces match (skipping 2 incompatible prewarm pipelines on retail 3.0.1, with `0` validation errors on Apple M5), while scenes relying on integer `logicOp` may differ visually |
 | `hostMemImport 0` in `gfx: features:` | Normal on MoltenVK and some Linux drivers; NVN pools automatically use coherent mapped Vulkan shadow buffers (`nvn_gpu_pool.cpp`) |
 | `VK_ERROR_DEVICE_LOST` or early hang | Try `[nvn] gpl = 0` first, then `[nvn] async_submit = 0`, and capture validation VUIDs with `[gfx] validation = 1` |
 
@@ -42,7 +42,7 @@ Enable these switches in `nxrt.ini` or environment variables before reproducing 
 |---|---|
 | `nxrt_memory: Darwin __NXRT_GUEST disabled on this toolchain/OS; falling back to runtime vm_allocate` | Seen at CMake configure time on older Xcode linkers (e.g. Xcode 16.4) where linker `__NXRT_GUEST` zero-fill corrupts `__PAGEZERO`; runtime falls back to dynamic `vm_allocate` automatically |
 | Startup collision at `[0x7100000000, 0x8000000000)` in fallback mode | `libmalloc` + macOS ASLR occasionally occupies a fixed guest address when `__NXRT_GUEST` is disabled; retry launch or build with newer AppleClang/ld supporting `-no_huge` |
-| Oversized alias/physical memory failure (> `alias_size()`) on macOS | XNU limits contiguous alias space below commpage to ~49–57 GiB (`nxrt::mem::alias_size()`). Retail 3.0.1 requires clamping `VammManager`'s dual 60 GiB requests ([ARM64.md](ARM64.md)) |
+| Oversized alias/physical memory failure (> `alias_size()`) on macOS | XNU limits contiguous alias space below commpage to ~49–57 GiB (`nxrt::mem::alias_size()`). Ensure `XC2_301_VAMM=1` (written to `launch.env` by `xc2_setup.py`) is active so `clamp_vamm_region_size` in `xc2/src/xc2_sdk_boot.h` keeps `VammManager`'s dual 60 GiB reservations inside `alias_size()` (`XC2_301_VAMM_REGION_GB` overrides the cap if needed; see [ARM64.md](ARM64.md)) |
 | `EFAULT` / failed HIPC descriptor (`A/B/W/X address above 39 bits`) | Host stack/heap pointers above `0x7FFFFFFFFF` cannot cross HIPC A/B/W/X descriptors; buffers passed via Horizon IPC must live inside the 39-bit guest address space |
 
 ---

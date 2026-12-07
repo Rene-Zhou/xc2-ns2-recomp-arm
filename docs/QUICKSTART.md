@@ -21,7 +21,7 @@ The CI artifact (`xc2-arm64-tools-macos-arm64` or `xc2-arm64-tools-linux-arm64`)
 
 ### 1. Download and verify the toolkit
 
-Download the matching archive from [branch CI](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64), verify its SHA-256 digest, and extract it:
+Download the matching archive from [branch CI](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Amain), verify its SHA-256 digest, and extract it:
 
 ```bash
 shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256

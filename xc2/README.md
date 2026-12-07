@@ -20,7 +20,7 @@ For Linux and macOS Arm64 development, start with the [host ABI check and port m
 
 | path | what |
 |---|---|
-| `src/` | boot harness (`xc2_boot.cpp`), the Opus and `nn::audio` shims, ABI stubs (`xc2_stub.cpp`), and smoke stubs (`stub_main.cpp`, `rt_stub.cpp`) |
+| `src/` | POSIX Arm64 boot & runtime glue (`xc2_boot_posix.cpp`, `xc2_sdk_boot.h`, `xc2_hooks_301.h`, `xc2_play_posix.h`, `xc2_press_posix.h`), Windows reference boot harness (`xc2_boot.cpp`), Opus and `nn::audio` shims (`x2_opus301.cpp`, `x2_audio301.cpp`), ABI stubs (`xc2_stub.cpp`), and smoke stubs (`stub_main.cpp`, `rt_stub.cpp`) |
 | `sites/` | hook/patch/inline site tables (`sites-main.txt`, `sites-sdk.txt`, `sites-rtld.txt`) |
 | `release/` | CMake build & `.def` exports for the split `xc2_rt.dll` package runtime |
 | `recomp/xc2ns2/config.py` | the module table and build ids the lifter reads |
