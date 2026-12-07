@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Specialize eligible Apple fragment pipelines for read-only depth rejection and explicit base-level sampling when all referenced texture views and samplers are single-mip. Preserve the original variants for other draws and keep compatible read-only depth attachments across draws.
+
 - 2026-12-07: Track pending attachment writes by mip and layer in NVN replay. Independent subresources can render without an intervening global dependency, while overlapping writes retain ordering.
 
 - 2026-12-07: On Apple GPUs, allocate eligible 2D color textures without shader storage usage until a storage binding is needed. First-use storage allocations request it directly. Later upgrades copy the exact image bits and refresh views for aliases.

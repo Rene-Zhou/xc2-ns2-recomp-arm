@@ -938,6 +938,114 @@ bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::str
     return true;
 }
 
+// A color-only fragment shader may discard after an expensive calculation.
+// Rejecting occluded invocations first is equivalent when the draw cannot
+// update depth, stencil or queries and invocation membership is unobservable.
+static uint32_t readonly_depth_mode_offset(const std::vector<uint32_t>& in) {
+    enum : uint32_t {
+        Extension = 10, ExtInstImport = 11, MemoryModel = 14, Load = 61, Store = 62,
+        CopyMemory = 63, CopyMemorySized = 64, ImageWrite = 99, ControlBarrier = 224,
+        AtomicXor = 242, Kill = 252, Unreachable = 255,
+    };
+    if (in.size() < 5 || in[0] != 0x07230203 || in.size() > UINT32_MAX) return 0;
+    uint32_t entry = 0, mode = 0;
+    bool logical_glsl = false, discard = false;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || len > in.size() - i) return 0;
+        const auto* w = &in[i];
+        // Subgroups, interlock, physical pointers and extension instructions
+        // need separate reasoning about the invocations that reach the shader.
+        if (op > Unreachable || op == Extension || op == ImageWrite || (op >= ControlBarrier && op <= AtomicXor)) return 0;
+        if (op == MemoryModel) {
+            if (len != 3 || w[1] != 0 || w[2] != 1) return 0;  // Logical GLSL450
+            logical_glsl = true;
+        }
+        if (op == ExtInstImport && (len != 6 || std::memcmp(w + 2, "GLSL.std.450", 13) != 0)) return 0;
+        if (op == OpEntryPoint) {
+            if (len < 4 || w[1] != kExecutionModelFragment || entry) return 0;
+            entry = w[2];
+        }
+        if (op == OpExecutionMode) {
+            if (len != 3 || !entry || w[1] != entry || w[2] != 7 || mode) return 0;  // OriginUpperLeft only
+            mode = static_cast<uint32_t>(i);
+        }
+        if (op == OpVariable || op == OpTypePointer) {
+            if (len < 4) return 0;
+            const uint32_t storage = w[op == OpVariable ? 3 : 2];
+            if (storage > 3 && storage != 6 && storage != 7) return 0;
+        }
+        if ((op == Load && len > 4 && (w[4] & 1)) || (op == Store && len > 3 && (w[3] & 1)) ||
+            (op == CopyMemory && len > 3) || (op == CopyMemorySized && len > 4)) return 0;  // volatile memory access
+        const bool member = op == OpMemberDecorate;
+        if (op == OpDecorate || member) {
+            const uint32_t index = member ? 3 : 2;
+            if (len <= index || w[index] == DecBufferBlock || w[index] == 21) return 0;  // BufferBlock, Volatile
+            if (w[index] == DecBuiltIn) {
+                if (len <= index + 1) return 0;
+                const uint32_t builtin = w[index + 1];
+                if (builtin != 15 && builtin != 16 && builtin != 17) return 0;  // FragCoord, PointCoord, FrontFacing
+            }
+        }
+        if (op == Kill) discard = true;
+        i += len;
+    }
+    return logical_glsl && discard ? mode : 0;
+}
+
+// Restrict the variant to the same side-effect-free, invocation-insensitive
+// fragment programs as early depth. All reads must go through known scalar
+// 2D combined descriptors, and every implicit sample must have plain operands.
+static uint64_t loop_sampler_bindings(const std::vector<uint32_t>& words, const ShaderReflection& refl, uint32_t& zero) {
+    uint64_t bindings = 0;
+    for (size_t i = 0; i < refl.bindings.size(); ++i) {
+        const DescriptorBinding& b = refl.bindings[i];
+        if (b.type == DescriptorType::UniformBuffer) continue;
+        if (i >= 64 || b.type != DescriptorType::CombinedImageSampler || b.nvn.source != NvnSource::SamplerBinding ||
+            b.count != 1 || b.image.dim != 1 || b.image.depth || b.image.arrayed || b.image.ms || b.image.component != ScalarType::Float)
+            return 0;
+        bindings |= uint64_t{1} << i;
+    }
+    if (!bindings) return 0;
+    bool loop = false, sampled = false;
+    uint32_t float32 = 0;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t* w = words.data() + i;
+        const uint32_t len = *w >> 16, op = *w & 0xffff;
+        if (!len || len > words.size() - i) return 0;
+        if (op == OpTypeFloat && len == 3 && w[2] == 32) float32 = w[1];
+        if (op == OpConstant && len == 4 && float32 && w[1] == float32 && !w[3]) zero = w[2];
+        if (op == 246) loop = true;   // OpLoopMerge
+        if ((op >= 88 && op <= 94) || op == 96 || op == 97 || op == 105 || (op >= 207 && op <= 215))
+            return 0;                 // explicit, projected, comparison/gather, query-LOD or derivative operations
+        if (op == 87) {               // OpImageSampleImplicitLod, optional ImageOperands None
+            if (len != 5 && !(len == 6 && w[5] == 0)) return 0;
+            sampled = true;
+        }
+        i += len;
+    }
+    return loop && sampled && zero ? bindings : 0;
+}
+
+void ShaderInfo::use_explicit_lod_zero(std::vector<uint32_t>& out) const {
+    out.assign(spirv.begin(), spirv.begin() + 5);
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t* w = spirv.data() + i;
+        const uint32_t len = *w >> 16;
+        if ((*w & 0xffff) == 87) {
+            out.insert(out.end(), {(7u << 16) | 88u, w[1], w[2], w[3], w[4], 2u, lod_zero_constant});  // ExplicitLod, Lod
+        } else out.insert(out.end(), w, w + len);
+        i += len;
+    }
+}
+
+void ShaderInfo::set_spirv(std::vector<uint32_t> words) {
+    readonly_depth_mode = stage == ShaderStage::Fragment ? readonly_depth_mode_offset(words) : 0;
+    lod_zero_constant = 0;
+    single_mip_bindings = readonly_depth_mode ? loop_sampler_bindings(words, refl, lod_zero_constant) : 0;
+    spirv = std::move(words);
+}
+
 bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<uint32_t> spirv,
                       const std::string* resources, ShaderInfo& out, std::string* error, const ShaderReflection* pre_refl) {
     auto fail = [&](std::string why) {
@@ -953,7 +1061,6 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
     if (pre_refl) out.refl = *pre_refl;
     else if (!reflect_spirv(spirv.data(), spirv.size(), out.refl, error)) return false;
     out.stage = out.refl.stage;
-    out.spirv = std::move(spirv);
     if (c.const_size) {
         if (uint64_t(c.const_offset) + c.const_size > c.code_size) return fail("constant data outside the code block");
         out.constants.assign(code + c.const_offset, code + c.const_offset + c.const_size);
@@ -967,7 +1074,9 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
         if (!apply_harness(out.refl, list, &why)) return fail("resources record does not match the SPIR-V: " + why);
     }
     apply_nvn2_compute_table(out.refl, c);
-    return move_pool_arrays(out.spirv, out.refl, error);
+    if (!move_pool_arrays(spirv, out.refl, error)) return false;
+    out.set_spirv(std::move(spirv));
+    return true;
 }
 
 const char* stage_name(ShaderStage s) {
@@ -1793,8 +1902,8 @@ bool ShaderCache::reload_spirv(ShaderInfo& s, const std::string& hash) {
                        "the old words stay", hash.c_str());
         return false;
     }
-    s.spirv = std::move(words);
     s.refl = std::move(refl);
+    s.set_spirv(std::move(words));
     ++s.gen;
     NXLOG_I("nvn", "spv_hot: %s read again: %zu SPIR-V words, generation %llu", hash.c_str(), s.spirv.size(),
             static_cast<unsigned long long>(s.gen));
@@ -1874,7 +1983,7 @@ const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {
         ShaderReflection again = existing->refl;
         if (!move_pool_arrays(words, again)) return existing;
         std::lock_guard lk(lock_);
-        if (existing->spirv.empty()) existing->spirv = std::move(words);
+        if (existing->spirv.empty()) existing->set_spirv(std::move(words));
         return existing;
     }
     auto info = std::make_unique<ShaderInfo>();
@@ -1888,14 +1997,14 @@ const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {
     if (info && !move_pool_arrays(words, info->refl, &error)) info.reset();
     if (info) {
         info->stage = info->refl.stage;
-        info->spirv = std::move(words);
+        info->set_spirv(std::move(words));
     }
     std::lock_guard lk(lock_);
     if (auto it = stubs_.find(hash); it != stubs_.end()) {
         // Another thread made the stub first (and its words may have been dropped since): hand it ours. They sit in info when the
         // reflection worked, in words otherwise.
         std::vector<uint32_t>& mine = info ? info->spirv : words;
-        if (it->second && it->second->spirv.empty() && !mine.empty()) it->second->spirv = std::move(mine);
+        if (it->second && it->second->spirv.empty() && !mine.empty()) it->second->set_spirv(std::move(mine));
         return it->second.get();
     }
     return stubs_.emplace(hash, std::move(info)).first->second.get();
@@ -1905,7 +2014,7 @@ void ShaderCache::release_stub_spirv(const ShaderInfo* s) {
     std::lock_guard lk(lock_);
     auto it = stubs_.find(s->hash);
     if (it == stubs_.end() || it->second.get() != s) return;
-    std::vector<uint32_t>().swap(it->second->spirv);
+    it->second->set_spirv({});
 }
 
 const ShaderInfo* ShaderCache::find_by_hash(const std::string& hash) {

@@ -2,6 +2,7 @@
 // NVN scene oracle 1: clears through the NVN API (device, queue, pools, window texture, command buffer), presents and reads the
 // frame back. The first end-to-end test of the back end: the pixels must be exactly what the game asked for.
 #include "nvn_app.h"
+#include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
 NXTEST_GROUP(gfx_nvn_scene_clear)
 
@@ -259,4 +260,103 @@ NXTEST(occlusion_reports_survive_query_ring_reuse) {
     CHECK(words[3] != UINT64_MAX && words[3] != 0);
     CHECK_EQ(app.validation().errors, 0ull);
     app.shutdown();
+}
+
+NXTEST(readonly_depth_specialization_follows_the_fragment_shader_words) {
+    using namespace nxrt::nvn::be;
+    // A complete fragment module with a single OpKill.
+    const std::vector<uint32_t> pure = {
+        0x07230203, 0x00010000, 0, 5, 0,
+        0x20011, 1,                          // OpCapability Shader
+        0x3000e, 0, 1,                       // OpMemoryModel Logical GLSL450
+        0x5000f, 4, 3, 0x6e69616d, 0,        // OpEntryPoint Fragment %3 "main"
+        0x30010, 3, 7,                       // OpExecutionMode %3 OriginUpperLeft
+        0x20013, 1, 0x30021, 2, 1,           // void and function type
+        0x50036, 1, 3, 0, 2, 0x200f8, 4,    // OpFunction, OpLabel
+        0x100fc, 0x10038,                    // OpKill, OpFunctionEnd
+    };
+    ShaderInfo shader;
+    shader.stage = ShaderStage::Fragment;
+    shader.set_spirv(pure);
+    REQUIRE(shader.readonly_depth_mode == 15u);
+    // Exercise the classifier's exclusions by injecting individual SPIR-V
+    // instructions. A reload must also clear the previous positive result.
+    auto rejects = [&](std::initializer_list<uint32_t> insn) {
+        auto words = pure;
+        words.insert(words.begin() + 18, insn);
+        shader.set_spirv(std::move(words));
+        CHECK_EQ(shader.readonly_depth_mode, 0u);
+    };
+    rejects({0x30010, 3, 12});          // DepthReplacing
+    rejects({0x30010, 3, 9});           // already EarlyFragmentTests
+    rejects({0x40047, 4, 11, 23});      // HelperInvocation builtin
+    rejects({0x50048, 4, 0, 11, 20});   // SampleMask in an interface block
+    rejects({0x30047, 4, 3});           // BufferBlock (legacy SSBO)
+    rejects({0x40020, 4, 5349, 1});     // physical pointer, even with no global variable
+    rejects({0x40063, 1, 2, 3});        // OpImageWrite
+    rejects({0x6014d, 1, 2, 3, 4, 5});  // subgroup operation
+    rejects({0x700ea, 1, 2, 3, 4, 5, 6}); // OpAtomicIAdd
+    auto words = pure;
+    words[8] = 5348;                     // PhysicalStorageBuffer64
+    shader.set_spirv(std::move(words));
+    CHECK_EQ(shader.readonly_depth_mode, 0u);
+    words = pure;
+    words[words.size() - 2] = 0x100fd;   // OpReturn instead of discard
+    shader.set_spirv(std::move(words));
+    CHECK_EQ(shader.readonly_depth_mode, 0u);
+    shader.set_spirv(pure);
+    CHECK_EQ(shader.readonly_depth_mode, 15u);
+    shader.set_spirv({});
+    CHECK_EQ(shader.readonly_depth_mode, 0u);
+}
+
+NXTEST(single_mip_lod_requires_plain_sampling_and_matching_filters) {
+    using namespace nxrt::nvn::be;
+    // Synthetic fragment module: sample a combined sampler in a loop, then discard.
+    const std::vector<uint32_t> words = {
+        0x07230203, 0x00010000, 0, 22, 0,
+        0x20011, 1, 0x3000e, 0, 1, 0x5000f, 4, 1, 0x6e69616d, 0, 0x30010, 1, 7,
+        0x50005, 13, 0x745f7066, 0x6263745f, 16735,   // OpName %13 "fp_t_tcb_A"
+        0x40047, 13, 34, 2, 0x40047, 13, 33, 128,    // set 2, binding 128
+        0x20013, 2, 0x20014, 3, 0x30016, 4, 32, 0x40017, 5, 4, 2, 0x40017, 6, 4, 4,
+        0x90019, 7, 4, 1, 0, 0, 0, 1, 0, 0x3001b, 8, 7, 0x40020, 9, 0, 8,
+        0x30021, 10, 2, 0x4002b, 4, 11, 0, 0x5002c, 5, 12, 11, 11,
+        0x4003b, 9, 13, 0, 0x3002a, 3, 14, 0x50036, 2, 1, 0, 10,
+        0x200f8, 15, 0x200f9, 16, 0x200f8, 16, 0x400f6, 17, 18, 0, 0x200f9, 19,
+        0x200f8, 19, 0x4003d, 8, 20, 13, 0x50057, 6, 21, 20, 12,   // implicit LOD
+        0x400fa, 14, 18, 17, 0x200f8, 18, 0x200f9, 16, 0x200f8, 17, 0x100fc, 0x10038,
+    };
+    ShaderInfo fs;
+    REQUIRE(reflect_spirv(words.data(), words.size(), fs.refl));
+    fs.stage = fs.refl.stage;
+    fs.set_spirv(words);
+    REQUIRE(fs.single_mip_bindings == 1);
+    std::vector<uint32_t> compiled;
+    fs.use_explicit_lod_zero(compiled);
+    auto expected = words;
+    expected[104] = 0x70058;                     // OpImageSampleExplicitLod
+    expected.insert(expected.begin() + 109, {2, 11});   // Lod %float_0
+    CHECK(compiled == expected);
+
+    auto bias = words;
+    bias[104] = 0x70057;
+    bias.insert(bias.begin() + 109, {1, 11});     // explicit Bias operand on the implicit sample
+    fs.set_spirv(std::move(bias));
+    CHECK_EQ(fs.single_mip_bindings, 0ull);
+    fs.refl.bindings[0].count = 0;               // bindless descriptor array
+    fs.set_spirv(words);
+    CHECK_EQ(fs.single_mip_bindings, 0ull);
+
+    nxrt::nvn::SamplerInfo sampler;
+    sampler.min_filter = NVN_MIN_FILTER_LINEAR;
+    sampler.mag_filter = NVN_MAG_FILTER_LINEAR;
+    CHECK(gpu::single_mip_sampler(sampler));
+    sampler.max_anisotropy = 4;
+    CHECK(!gpu::single_mip_sampler(sampler));
+    sampler.max_anisotropy = 1;
+    sampler.mag_filter = NVN_MAG_FILTER_NEAREST;
+    CHECK(!gpu::single_mip_sampler(sampler));
+    sampler.mag_filter = NVN_MAG_FILTER_LINEAR;
+    sampler.min_filter = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+    CHECK(!gpu::single_mip_sampler(sampler));
 }

@@ -2153,6 +2153,24 @@ VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
 
+bool single_mip_view(Texture* t, const TextureViewInfo* view) {
+    const TexGpu* g = tex_or_null(t);
+    if (!g) return false;
+    if (!view || !view->has_levels) return g->levels == 1;
+    const uint32_t base = static_cast<uint32_t>(view->min_level);
+    return base < g->levels && (view->num_levels == 1 || (!view->num_levels && base == g->levels - 1));
+}
+
+bool single_mip_sampler(const SamplerInfo& s) {
+    // create_sampler clamps these two filters to LOD 0; tuned_sampler only
+    // overrides anisotropy and LOD bias on mipmapped filters. Depth/integer
+    // format fallbacks can only force both filters to nearest.
+    return ((s.min_filter == NVN_MIN_FILTER_NEAREST && s.mag_filter == NVN_MAG_FILTER_NEAREST) ||
+            (s.min_filter == NVN_MIN_FILTER_LINEAR && s.mag_filter == NVN_MAG_FILTER_LINEAR)) &&
+           s.max_anisotropy <= 1.0f && s.lod_bias == 0 && s.compare_mode == NVN_COMPARE_MODE_NONE &&
+           s.reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
+}
+
 uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }

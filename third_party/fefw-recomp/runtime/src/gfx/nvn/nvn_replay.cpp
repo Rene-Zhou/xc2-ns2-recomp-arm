@@ -288,6 +288,7 @@ VkPipeline g_earlyz_pipe = VK_NULL_HANDLE;
 GraphicsKey g_pipe_key;             // the key the bound pipeline was made from (the pre-pass uses it with the colour writes masked off)
 bool g_pipe_key_valid = false;
 uint64_t g_draw_uint_samplers = 0;  // fragment refl.bindings bitmask bound to colour integer textures in this draw
+bool g_draw_single_mip = false;
 uint64_t g_earlyz_draws = 0;        // draws emulated this session (trace summary)
 
 // [nvn] earlyz_mask (default 1, HANDOVER 45.2): derive the registration mask from the list after every light-list draw. The OR
@@ -2286,6 +2287,9 @@ void prepare_textures(const ProgLayout& pl) {
     g_storage_unscale.clear();
     bool written_gfx = false;   // a draw (not a dispatch) writes a storage image, which stays unscaled
     uint64_t uint_samplers = 0;
+    const ShaderInfo* fs = S.stage[kFragment];
+    const uint64_t wanted_mips = fs && fs->single_mip_bindings && single_mip_lod_enabled() ? fs->single_mip_bindings : 0;
+    uint64_t matched_mips = 0;
     static const bool uint_tex_patch = nxrt::config_get_bool("nvn", "uint_tex_patch", true);
     static const bool ui_probe = nxrt::config_get_bool("fs", "tag_textures", false);
     for (uint32_t bi : pl.prep_tex_idx) {
@@ -2336,6 +2340,11 @@ void prepare_textures(const ProgLayout& pl) {
         if (!tex_gpu(r.tex)) continue;
         const bool depth_owned = shares_image(r.tex, S.depth_tex.get());
         const bool fb_owned = d.nvn_stage != kCompute && is_color_feedback(r.tex);
+        if (wanted_mips && d.shader == fs && d.nvn_stage == kFragment && d.index >= 0 && d.index < 64 && !fb_owned &&
+            r.has_sampler && r.vk_sampler && r.smp_ptr && single_mip_sampler(*r.smp_ptr) &&
+            single_mip_view(r.tex, r.has_view ? &r.view : nullptr)) {
+            matched_mips |= uint64_t{1} << d.index;
+        }
         if (uint_tex_patch && d.nvn_stage == kFragment && d.index >= 0 && d.index < 64 &&
             b.image.component == ScalarType::Float && !b.image.depth) {
             bool want_uint = false;
@@ -2370,6 +2379,7 @@ void prepare_textures(const ProgLayout& pl) {
         }
     }
     g_draw_uint_samplers = uint_samplers;
+    g_draw_single_mip = wanted_mips && matched_mips == wanted_mips && !uint_samplers;
     if (pl.has_set[kPoolSet]) {
         // a shader indexing the pools may sample any registered texture: those not ready, except what the pass renders to (their pool
         // elements hold the dummy meanwhile, nvn_pipeline.cpp)
@@ -4994,7 +5004,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     rs_mark(kRsFb);
     const bool discard_draw = S.rasterizer_discard && !S.stage[kFragment] && g_prog_writes && !g_xfb_active;
-    if (!ensure_pass(nullptr, g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback, discard_draw)) {
+    // A later draw can drop the depth sampler yet keep testing that same
+    // attachment. Leave its tiles read-only until a draw or clear needs writes.
+    const bool keep_depth_ro = !g_depth_general && !S.ds.stencil_test && !(S.ds.depth_test && S.ds.depth_write) &&
+                               tex_layout(S.depth_tex.get()) == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+                               !fs_list_matches("depth_write_fs");
+    if (!ensure_pass(nullptr, g_want_depth_ro || keep_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback, discard_draw)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -5014,12 +5029,32 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
+    bool readonly_depth_test = false;
+#ifdef __APPLE__
+    readonly_depth_test = P.depth_ro && P.ncolor && P.samples == 1 && S.stage[kFragment] && S.stage[kFragment]->readonly_depth_mode &&
+                          S.ds.depth_test && !S.ds.stencil_test && !S.ms.alpha_to_coverage && !g_prog_writes && !g_xfb_active &&
+                          P.depth_fmt != VK_FORMAT_UNDEFINED && g_occ_active < 0 && !g_docc_on &&
+                          g_cw[0].active < 0 && g_cw[1].active < 0 && !fs_list_matches("depth_write_fs") &&
+                          !fs_list_matches("depth_off_fs") && readonly_depth_early_enabled();
+#endif
+    if (g_pipe_key_valid && readonly_depth_test != g_pipe_key.readonly_depth_test) g_dirty |= kPipe;
+    const bool single_mip = g_draw_single_mip && !g_su_view && g_fb_use.empty();
+    if (single_mip) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            NXLOG_I(kTag, "single_mip_lod: using explicit base-level samples for looped fragment shader %s", S.stage[kFragment]->hash.c_str());
+        }
+    }
+    if (g_pipe_key_valid && single_mip != g_pipe_key.single_mip_lod) g_dirty |= kPipe;
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
     if (g_dirty & kPipe) ++g_rs.draws_pipe;
     if ((g_dirty & kPipe) || topo != g_pipe_topo || !g_pipe) {
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
+        key.readonly_depth_test = readonly_depth_test;
+        key.single_mip_lod = single_mip;
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;

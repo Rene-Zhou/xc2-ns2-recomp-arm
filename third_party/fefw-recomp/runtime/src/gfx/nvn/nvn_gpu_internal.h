@@ -303,6 +303,8 @@ VkFormat tex_vk_format(Texture* t);
 VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
+bool single_mip_view(Texture* t, const TextureViewInfo* view);
+bool single_mip_sampler(const SamplerInfo& s);
 uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
 bool tex_copy_source_ok(Texture* t);   // the image exists, holds content, is single-sampled and can be a copy source

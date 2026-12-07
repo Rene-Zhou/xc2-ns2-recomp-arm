@@ -653,7 +653,25 @@ bool early_fragment_tests_active() {
     return on;
 }
 
+bool readonly_depth_early_enabled() {
+#ifdef __APPLE__
+    static const bool enabled = config_get_bool("nvn", "readonly_depth_early", true);
+    return enabled && device().properties().vendorID == 0x106b;
+#else
+    return false;
+#endif
+}
+
 uint64_t prog_layout_gen() { return g_layout_gen.load(std::memory_order_relaxed); }
+
+bool single_mip_lod_enabled() {
+#ifdef __APPLE__
+    static const bool enabled = config_get_bool("nvn", "single_mip_lod", true);
+    return enabled && device().properties().vendorID == 0x106b;
+#else
+    return false;
+#endif
+}
 
 const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     LayoutKey key;
@@ -948,7 +966,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         }
     }
 
-    if (!want_prune && !want_uint_smp && !uint_outputs) {
+    // Persisted keys can originate on another GPU or before a shader was reloaded.
+    const bool early_depth = key.readonly_depth_test && fs->readonly_depth_mode && readonly_depth_early_enabled() && !key.sdr_tone_map;
+    const bool lod_zero = key.single_mip_lod && fs->single_mip_bindings && single_mip_lod_enabled();
+    if (!want_prune && !want_uint_smp && !uint_outputs && !early_depth && !lod_zero) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -961,6 +982,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
                            (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
+    if (early_depth) id.push_back(0x70000000u);
+    if (lod_zero) id.push_back(0x80000000u);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
     if (uint_outputs) id.push_back(0x60000000u | uint_outputs);
     if (want_uint_smp) {
@@ -976,9 +999,16 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     if (auto it = g_variants.find({fs, id}); it != g_variants.end()) return it->second;
 
-    std::vector<uint32_t> cur = fs->spirv;
+    std::vector<uint32_t> cur;
+    if (lod_zero) fs->use_explicit_lod_zero(cur);
+    else cur = fs->spirv;
     std::vector<uint32_t> tmp;
-    bool changed = false;
+    bool changed = lod_zero;
+    if (early_depth) {
+        const uint32_t at = fs->readonly_depth_mode, entry = cur[at + 1];
+        cur.insert(cur.begin() + at, {(3u << 16) | 16u, entry, 9u});  // OpExecutionMode EarlyFragmentTests
+        changed = true;
+    }
     if (key.no_out) {
         if (spirv_outputs_to_private(cur, tmp, 0)) { cur = std::move(tmp); changed = true; }
     } else if (want_prune) {
