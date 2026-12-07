@@ -137,7 +137,7 @@ bool capture_roundtrip(gfx::Device& dev) {
     gpu::run_on_render_thread([] {});
     if (gpu::counters().submits.load() != before + 2 || !gpu::wait_serial(skipped, 5000000000ull)) return false;
 
-    constexpr uint64_t size = 4ull << 20;
+    constexpr uint64_t stride = 4ull << 20, size = 2 * stride;
     if (!mem::heap_create(size) || !mem::heap_commit(0, size)) return false;
     MemoryPool pool;
     pool.base = reinterpret_cast<uint8_t*>(mem::kHeapBase);
@@ -189,6 +189,30 @@ bool capture_roundtrip(gfx::Device& dev) {
     }
     dev.invalidate_buffer(rb);
     ok &= !std::memcmp(rb.mapped, expected.data(), sizeof(expected));
+    // Two bindings reach the same words through different mirror chunks.
+    // A GPU update straddling the chunk boundary must update the tail of the
+    // first copy and the intersecting prefix of the second one.
+    constexpr std::array<uint32_t, 4> patch{11, 22, 33, 44};
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        gpu::mirror_begin_submit(f, true);
+        const uint64_t address = pool.gpu_base + stride - 8;
+        const auto left = gpu::resolve_read(address, 16, gpu::kReadVertex);
+        const auto right = gpu::resolve_read(address + 8, 8, gpu::kReadVertex);
+        if (!left.snapped || !right.snapped || left.buffer == right.buffer) { ok = false; }
+        else {
+            gpu::memory_barrier(f.cb);
+            gpu::mirror_capture_update(f.cb, address, patch.data(), sizeof(patch));
+            gpu::memory_barrier(f.cb);
+            const VkBufferCopy whole{left.offset, 0, 16}, tail{right.offset, 16, 8};
+            vkCmdCopyBuffer(f.cb, left.buffer, rb.buffer, 1, &whole);
+            vkCmdCopyBuffer(f.cb, right.buffer, rb.buffer, 1, &tail);
+        }
+        gpu::mirror_capture_end(f.cb);
+        gpu::mirror_end_submit();
+    });
+    dev.invalidate_buffer(rb);
+    ok &= !std::memcmp(rb.mapped, patch.data(), 16) &&
+          !std::memcmp(static_cast<uint8_t*>(rb.mapped) + 16, patch.data() + 2, 8);
     dev.destroy_buffer(rb);
     pool_unregister(&pool);
     return ok;
