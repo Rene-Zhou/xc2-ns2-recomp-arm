@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Avoid preparing depth and motion images the built-in temporal reconstruction does not use. Preserve motion readback for captures and the missing-view fallback.
+
 - 2026-12-07: Measure isolated visibility draws inside their rendering pass so adjacent boxes can keep their attachments. Multi-draw windows keep their outer queries. Depth rejection follows the effective per-draw write state, including shader overrides.
 
 - 2026-12-07: Bind a compact RG8 copy for looped fragment shaders that only sample the red and green channels of an eligible static RGBA8 texture. GPU writes, host reuploads and aliasing revoke the copy.
