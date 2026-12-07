@@ -158,7 +158,12 @@ uint64_t g_wm_last_addr = 0, g_wm_last_size = 0;
 // does not end with a barrier: its written attachments are remembered here, and the next command that could depend on them gets one. A
 // layout change of such an image is that barrier for the image (narrow masks, set_narrow_barriers); a later pass that renders to it again in
 // the same layout, and every command other than a pass or a layout change, get a full barrier first (end_pass).
-struct PendingWrite { Ref<Texture> tex; VkImageLayout layout; };
+struct PendingWrite {
+    Ref<Texture> tex;
+    VkImageLayout layout;
+    uint32_t level, first_layer;
+    uint64_t layer_end;
+};
 std::vector<PendingWrite> g_pending;
 bool g_pending_attachment_access_ordered = false;
 bool g_tracked = false;         // this submission uses tracked barriers
@@ -933,17 +938,26 @@ bool end_pass(bool to_pass = false) {
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
         g_pending_attachment_access_ordered = false;
-        auto remember = [](Texture* t, VkImageLayout l) {
+        auto remember = [](const Target& target, VkImageLayout l) {
+            Texture* t = target.tex;
             if (!t || !tex_gpu(t)) return;
-            for (const PendingWrite& w : g_pending) if (w.tex.get() == t) return;
-            g_pending.push_back({Ref<Texture>::share(t), l});
+            const uint64_t end = uint64_t(target.layer) + target.layers;
+            for (PendingWrite& w : g_pending) {
+                if (w.tex.get() != t || w.layout != l || w.level != target.level) continue;
+                // Cover disjoint writes with a conservative interval to bound
+                // the record count independently of the array's layer count.
+                w.first_layer = std::min(w.first_layer, target.layer);
+                w.layer_end = std::max(w.layer_end, end);
+                return;
+            }
+            g_pending.push_back({Ref<Texture>::share(t), l, target.level, target.layer, end});
         };
         for (uint32_t i = 0; i < P.ncolor; ++i)
-            remember(P.color[i].tex, (P.color_general >> i & 1u)
+            remember(P.color[i], (P.color_general >> i & 1u)
                                          ? VK_IMAGE_LAYOUT_GENERAL
                                          : ((P.color_feedback >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                          : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
-        if (!P.depth_ro) remember(P.depth.tex, depth_pass_layout(P.depth_ro, P.depth_general));
+        if (!P.depth_ro) remember(P.depth, depth_pass_layout(P.depth_ro, P.depth_general));
     } else {
         memory_barrier(F->cb);
         g_pending.clear();
@@ -1018,13 +1032,23 @@ void split_maybe() {
 
 // A pass is about to use `t` as an attachment in `layout`. An earlier pass that ended without a barrier wrote it, and no layout change
 // (which would carry the dependency) happens in between: the two passes need a barrier.
-bool pending_conflict(Texture* t, VkImageLayout layout) {
+bool pending_conflict(const Target& target, VkImageLayout layout) {
+    Texture* t = target.tex;
     if (!t || g_pending.empty()) return false;
-    if (g_pending_attachment_access_ordered &&
-        (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
-        return false;
-    for (const PendingWrite& w : g_pending)
-        if (same_image(w.tex.get(), t) && tex_layout(t) == w.layout && layout == w.layout) return true;
+    const bool attachment_only = layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (g_pending_attachment_access_ordered && attachment_only) return false;
+    // An attachment first used through an alias may not have resolved its GPU
+    // backing yet. Layout transitions still cover the whole image.
+    if ((!t->gpu && !tex_gpu_attachment(t)) || tex_layout(t) != layout) return false;
+    for (const PendingWrite& w : g_pending) {
+        if (w.layout != layout || !same_image(w.tex.get(), t)) continue;
+        if (!attachment_only || t->vpool || w.tex.get() != t) return true;
+        if (w.level != target.level) continue;
+        // A 3D mip is one Vulkan subresource: attachment load/store may touch
+        // the whole mip even when its 2D view selects one depth slice.
+        if (t->b.target == NVN_TEXTURE_TARGET_3D ||
+            (target.layer < w.layer_end && w.first_layer < uint64_t(target.layer) + target.layers)) return true;
+    }
     return false;
 }
 
@@ -1033,7 +1057,7 @@ bool pending_conflict(Texture* t, VkImageLayout layout) {
 bool logic_op_active() { return S.color.logic_op != 0 && S.color.logic_op != NVN_LOGIC_OP_COPY && device().features().logic_op; }
 bool int_outputs_wanted() { return logic_op_active() && S.stage[kFragment] && fs_int_outputs_available(S.stage[kFragment]); }
 
-Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
+Target target_subresources(Texture* t, const TextureViewInfo& v, bool has_view) {
     Target tg;
     tg.tex = t;
     if (has_view) {
@@ -1043,14 +1067,19 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
             tg.layers = std::max(1, v.num_layers);
         }
         else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) tg.layers = t->layers;   // a view without layers
-        if (v.has_format) {
-            const FormatInfo* fi = format_info(v.format);
-            if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = fi->vk;
-        }
     } else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) {
         // no view: an array or cube map target is attached with all its layers (layered rendering: a geometry shader picks the layer with
         // gl_Layer; without it the shaders draw to layer 0)
         tg.layers = t->layers;
+    }
+    return tg;
+}
+
+Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
+    Target tg = target_subresources(t, v, has_view);
+    if (has_view && v.has_format) {
+        const FormatInfo* fi = format_info(v.format);
+        if (fi) tg.view_format = fi->vk;
     }
     // the resolved attachment format is part of the target's identity, so a pass is restarted when it changes
     if (tg.tex && int_outputs_wanted()) tg.view_format = tex_attachment_format(tg.tex, tg.view_format, true);
@@ -1134,10 +1163,10 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
         for (uint32_t i = 0; i < S.ncolor && !conflict; ++i) {
             const VkImageLayout want_cl = (color_general >> i & 1u) ? VK_IMAGE_LAYOUT_GENERAL
                 : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            conflict = pending_conflict(S.color_tex[i].get(), want_cl);
+            conflict = pending_conflict(target_subresources(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]), want_cl);
         }
         if (!conflict && S.depth_tex)
-            conflict = pending_conflict(S.depth_tex.get(), depth_pass_layout(depth_ro, depth_general));
+            conflict = pending_conflict(target_subresources(S.depth_tex.get(), S.depth_view, S.depth_has_view), depth_pass_layout(depth_ro, depth_general));
         if (conflict) {
             VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;

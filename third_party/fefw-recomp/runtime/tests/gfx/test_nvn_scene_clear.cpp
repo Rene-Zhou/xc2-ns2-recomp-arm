@@ -83,6 +83,64 @@ NXTEST(scissored_clear_at_pass_start_preserves_other_pixels) {
     app.shutdown();
 }
 
+NXTEST(array_attachment_revisit_preserves_previous_layers_and_mips) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    NVNtextureBuilder b{};
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    api.nvnTextureBuilderSetSize3D(&b, 16, 16, 2);
+    api.nvnTextureBuilderSetLevels(&b, 2);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+    const auto offset = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), offset);
+    NVNtexture tex{};
+    REQUIRE(api.nvnTextureInitialize(&tex, &b));
+    const NVNtexture* target = &tex;
+    NVNtextureView views[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        api.nvnTextureViewSetDefaults(&views[i]);
+        api.nvnTextureViewSetLevels(&views[i], i == 2 ? 1 : 0, 1);
+        api.nvnTextureViewSetLayers(&views[i], i == 0 ? 0 : 1, 1);
+    }
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    NVNcommandBuffer* c = cb->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    const float color[3][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
+    auto clear = [&](unsigned index, unsigned channel, int width) {
+        const NVNtextureView* view = &views[index];
+        api.nvnCommandBufferSetRenderTargets(c, 1, &target, &view, nullptr, nullptr);
+        api.nvnCommandBufferSetScissor(c, 0, 0, width, 16);
+        api.nvnCommandBufferClearColor(c, 0, color[channel], NVN_CLEAR_COLOR_MASK_RGBA);
+    };
+    for (unsigned i = 0; i < 3; ++i) clear(i, i, 16);
+    clear(0, 2, 8);  // LOAD the original red layer and overwrite only the left half.
+    App::Buf readbacks[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        const int w = i == 2 ? 8 : 16;
+        readbacks[i] = app.make_buffer(w * w * 4);
+        api.nvnCommandBufferCopyTextureToBuffer(c, &tex, &views[i], nullptr, readbacks[i].address, 0);
+    }
+    app.end_and_submit(*cb);
+    app.finish();
+    size_t wrong = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned width = i == 2 ? 8 : 16;
+        for (unsigned pixel = 0; pixel < width * width; ++pixel) {
+            const unsigned channel = i == 0 && pixel % width < 8 ? 2 : i;
+            const auto* p = readbacks[i].ptr + 4 * pixel;
+            if (p[channel] != 255 || p[(channel + 1) % 3] || p[(channel + 2) % 3] || p[3] != 255) ++wrong;
+        }
+    }
+    CHECK_EQ(wrong, 0u);
+    api.nvnTextureFinalize(&tex);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
+}
+
 NXTEST(mixed_color_attachments_keep_their_fragment_output_types) {
     using namespace nxrt::nvn::be;
     // Synthetic fragment shader storing vec4(1.0) to locations 0 and 1.
