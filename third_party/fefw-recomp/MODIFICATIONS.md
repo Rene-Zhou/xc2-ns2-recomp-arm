@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Reuse a converted four-index quad within its submission when the guest supplies the same indices. Direct and indirect indexed draws share the small-array decoding path and retain their own base vertex.
+
 - 2026-12-07: Resolve a lifted import's target and diagnostic name from the same module record. Cached calls retain the dispatch table, import accounting and caller context.
 
 - 2026-12-07: Request the pre-UI HDR scene snapshot using the output shader's effective highlight expansion and UI white level. Accurate HDR on an encoded floating-point window skips a full-image copy when neither adjustment uses the scene.

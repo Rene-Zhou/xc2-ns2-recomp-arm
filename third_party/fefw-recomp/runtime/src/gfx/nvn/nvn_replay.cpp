@@ -8,6 +8,8 @@
 // handles never dropped by count, deferred bind arrays read at record time.
 #include <atomic>
 #include <algorithm>
+#include <array>
+#include <span>
 #include <bit>
 #include <deque>
 #include <mutex>
@@ -5660,7 +5662,8 @@ bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
 // 1-quad 40,000-unit horizontal raymarch/depth sheets (vs 818474df / vs 34fe41df) as huge QUADS spanning w=0; without subdivision,
 // AMD's triangle interpolator warps screen UV by +/-4..10 px across the sheet and jumps wildly on 1-ULP camera changes, creating
 // dark silhouette ghosts next to railings/objects. For 1..3 quads, we also require varying corner Z so 2D screen-space quads
-// (constant z=0.5) are left untouched. corner holds the 4 * quads vertex numbers, base vertex already added. A zero index count selects the original geometry.
+// (constant z=0.5) are left untouched. The corner indices are relative to the draw's base vertex.
+// A zero index count selects the original geometry.
 struct QuadSplitGrid {
     uint32_t quads = 0;
     size_t stride = 0;
@@ -5675,7 +5678,7 @@ size_t g_qs_count = 0;
 VkDeviceSize g_qs_bytes = 0;
 constexpr VkDeviceSize kQuadGridBudget = 8u << 20;
 
-uint32_t bind_quad_split_grid(uint32_t quads, const std::vector<uint32_t>& corner) {
+uint32_t bind_quad_split_grid(uint32_t quads, std::span<const uint32_t> corner, int32_t base_vertex) {
     const int split = quad_split_n();
     if (!split || quads < 1 || quads > 16 || corner.size() < size_t(quads) * 4) return 0;
     if (!S.attr_count || !S.stage[kVertex]) return 0;
@@ -5692,7 +5695,7 @@ uint32_t bind_quad_split_grid(uint32_t quads, const std::vector<uint32_t>& corne
     float positions[16][4][3];
     for (uint32_t k = 0; k < quads; ++k) {
         for (uint32_t j = 0; j < 4; ++j) {
-            const uint32_t vertex = corner[4 * k + j];
+            const uint32_t vertex = corner[4 * k + j] + static_cast<uint32_t>(base_vertex);
             if (vertex > last_vertex) return 0;
             std::memcpy(positions[k][j], base + uint64_t(vertex) * stride + at.relative_offset, sizeof positions[k][j]);
         }
@@ -5795,7 +5798,7 @@ uint32_t bind_quad_split_grid(uint32_t quads, const std::vector<uint32_t>& corne
     return ni;
 }
 
-std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vector<uint32_t>& in) {
+std::vector<uint32_t> convert_prim_indices(PrimConversion conv, std::span<const uint32_t> in) {
     std::vector<uint32_t> idx;
     const size_t n = in.size();
     switch (conv) {
@@ -5809,21 +5812,62 @@ std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vecto
             for (size_t k = 1; k + 1 < n; ++k) idx.insert(idx.end(), {in[0], in[k], in[k + 1]});
             break;
         case PrimConversion::LineLoop:
-            idx = in;
+            idx.assign(in.begin(), in.end());
             if (!in.empty()) idx.push_back(in[0]);
             break;
-        default: idx = in; break;
+        default: idx.assign(in.begin(), in.end()); break;
     }
     return idx;
 }
 
-// Binds an index list of 32-bit indices from the upload buffer. False: no room.
-bool bind_u32_indices(const std::vector<uint32_t>& idx) {
-    UploadAlloc u = F->upload(idx.size() * 4, 4);
-    if (!u) return false;
-    std::memcpy(u.ptr, idx.data(), idx.size() * 4);
+// A fullscreen quad is often replayed hundreds of times with the same four guest
+// indices. The uploaded triangles are immutable until this submission retires.
+std::array<uint32_t, 4> g_quad_indices{};
+UploadAlloc g_quad_upload;
+
+uint32_t bind_converted_indices(PrimConversion conv, std::span<const uint32_t> in) {
+    if (conv == PrimConversion::Quads && in.size() == 4) {
+        if (!g_quad_upload || !std::equal(in.begin(), in.end(), g_quad_indices.begin())) {
+            const uint32_t triangles[] = {in[0], in[1], in[2], in[0], in[2], in[3]};
+            g_quad_upload = F->upload(sizeof triangles, alignof(uint32_t));
+            if (!g_quad_upload) return 0;
+            std::memcpy(g_quad_upload.ptr, triangles, sizeof triangles);
+            std::copy(in.begin(), in.end(), g_quad_indices.begin());
+        }
+        bind_index_buffer_cached(g_quad_upload.buffer, g_quad_upload.offset, VK_INDEX_TYPE_UINT32);
+        return 6;
+    }
+    const auto idx = convert_prim_indices(conv, in);
+    if (idx.empty()) return 0;
+    UploadAlloc u = F->upload(idx.size() * sizeof(uint32_t), alignof(uint32_t));
+    if (!u) return 0;
+    std::memcpy(u.ptr, idx.data(), idx.size() * sizeof(uint32_t));
     bind_index_buffer_cached(u.buffer, u.offset, VK_INDEX_TYPE_UINT32);
-    return true;
+    return static_cast<uint32_t>(idx.size());
+}
+
+uint32_t bind_draw_indices(PrimConversion conv, uint32_t count, const uint8_t* src, uint32_t index_size,
+                           uint32_t first, int32_t& base_vertex, bool split_quads) {
+    std::array<uint32_t, 16 * 4> small;   // covers all direct quad grids and ordinary small draws
+    std::vector<uint32_t> large;
+    if (count > small.size()) large.resize(count);
+    const std::span<uint32_t> in(count > small.size() ? large.data() : small.data(), count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!src) in[i] = first + i;
+        else if (index_size == 1) in[i] = src[i];
+        else if (index_size == 2) {
+            uint16_t value;
+            std::memcpy(&value, src + size_t(i) * 2, sizeof value);
+            in[i] = value;
+        } else std::memcpy(&in[i], src + size_t(i) * 4, sizeof in[i]);
+    }
+    if (split_quads) {
+        if (uint32_t n = bind_quad_split_grid(count / 4, in, base_vertex)) {
+            base_vertex = 0;
+            return n;
+        }
+    }
+    return bind_converted_indices(conv, in);
 }
 
 // [nvn] draw_ring = N (default 32, 0 = off): the last N draws/dispatches/blits the replay submitted, printed by the freeze watchdog and
@@ -6031,15 +6075,10 @@ void do_draw_arrays(const P_DrawArrays& p) {
         earlyz_mask_rebuild();   // [nvn] earlyz_mask: the registration mask, derived from what the list just got
     } else {
         // QUADS / QUAD_STRIP / POLYGON / LINE_LOOP: generate an index buffer
-        std::vector<uint32_t> in(p.count);
-        for (uint32_t k = 0; k < p.count; ++k) in[k] = p.first + k;
-        uint32_t n = quad_split_candidate(p.mode, p.count, inst) ? bind_quad_split_grid(p.count / 4, in) : 0;
-        if (!n) {
-            const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-            if (idx.empty() || !bind_u32_indices(idx)) return;
-            n = static_cast<uint32_t>(idx.size());
-        }
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, 0, p.base_instance); };
+        int32_t base_vertex = 0;
+        const uint32_t n = bind_draw_indices(conv, p.count, nullptr, 0, p.first, base_vertex, quad_split_candidate(p.mode, p.count, inst));
+        if (!n) return;
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
@@ -6247,29 +6286,11 @@ void do_draw_elements(const P_DrawElements& p) {
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     if (conv != PrimConversion::None || isz == 1) {
         const uint8_t* src = host_ptr(p.index_address);
-        // widen to 32 bit and/or convert the primitive
-        std::vector<uint32_t> in(p.count);
-        for (uint32_t i = 0; i < p.count; ++i) {
-            uint32_t v = 0;
-            if (isz == 1) v = src[i];
-            else if (isz == 2) { uint16_t t; std::memcpy(&t, src + i * 2, 2); v = t; }
-            else std::memcpy(&v, src + i * 4, 4);
-            in[i] = v;
-        }
-        uint32_t n = 0;
+        if (!src) return;
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
         int32_t base_vertex = p.base_vertex;
-        if (quad_split_candidate(p.mode, p.count, inst)) {
-            std::vector<uint32_t> corner(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(in.size(), 64)));
-            for (uint32_t& v : corner) v += static_cast<uint32_t>(p.base_vertex);
-            n = bind_quad_split_grid(p.count / 4, corner);
-            if (n) base_vertex = 0;
-        }
-        if (!n) {
-            const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-            if (idx.empty() || !bind_u32_indices(idx)) return;
-            n = static_cast<uint32_t>(idx.size());
-        }
+        const uint32_t n = bind_draw_indices(conv, p.count, src, isz, 0, base_vertex, quad_split_candidate(p.mode, p.count, inst));
+        if (!n) return;
         auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
@@ -6341,29 +6362,18 @@ void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, uint32_t is
         std::memcpy(v, a, cmd_size);
         const uint32_t count = v[0], instances = v[1];
         if (!count || !instances) continue;
-        std::vector<uint32_t> in(count);
-        int32_t base_vertex = 0;
-        uint32_t base_instance = v[3];
+        const uint8_t* src = nullptr;
         if (indexed) {
-            base_vertex = static_cast<int32_t>(v[3]);
-            base_instance = v[4];
-            const uint8_t* src = cpu_view(p.index_address + static_cast<uint64_t>(v[2]) * isz, static_cast<uint64_t>(count) * isz);
+            src = cpu_view(p.index_address + static_cast<uint64_t>(v[2]) * isz, static_cast<uint64_t>(count) * isz);
             if (!src) { note_unsupported("indirect draw conversion: the indices are not readable by the CPU (written by the GPU)"); break; }
-            for (uint32_t k = 0; k < count; ++k) {
-                uint32_t x = 0;
-                if (isz == 1) x = src[k];
-                else if (isz == 2) { uint16_t t; std::memcpy(&t, src + k * 2, 2); x = t; }
-                else std::memcpy(&x, src + k * 4, 4);
-                in[k] = x;
-            }
-        } else {
-            for (uint32_t k = 0; k < count; ++k) in[k] = v[2] + k;
         }
+        int32_t base_vertex = indexed ? static_cast<int32_t>(v[3]) : 0;
+        const uint32_t base_instance = indexed ? v[4] : v[3];
         count_primitives(p.mode, count, instances);
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty() || !bind_u32_indices(idx)) continue;
+        const uint32_t index_count = bind_draw_indices(conv, count, src, isz, v[2], base_vertex, false);
+        if (!index_count) continue;
         DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
-        vkCmdDrawIndexed(F->cb, static_cast<uint32_t>(idx.size()), instances, 0, base_vertex, base_instance);
+        vkCmdDrawIndexed(F->cb, index_count, instances, 0, base_vertex, base_instance);
         drew = true;
     }
     if (drew) {
@@ -8352,6 +8362,7 @@ void replay_begin_submit(Frame& f) {
     note_frame_for_pacing();
     rs_report();
     F = &f;
+    g_quad_upload = {};
     tsr_cache_clear();
     tex_poll_cpu_writes();
     if (extras::LowLatency* ll = extras::lowlat()) ll->submit_begin();     // RENDERSUBMIT_START of the frame (S14)
