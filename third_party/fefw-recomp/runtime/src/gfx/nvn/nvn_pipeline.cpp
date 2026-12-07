@@ -558,20 +558,28 @@ static std::vector<SpvOutputSlot> missing_outputs(const ShaderInfo* producer, co
 // consumer reads and the producer lacks (and for geometry shaders, with its input primitive execution mode rewritten to match `gs_topo`).
 // Null on a Vulkan error.
 static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderInfo* consumer, const std::vector<SpvIntSlot>& ints = {},
-                                      uint32_t gs_topo = 0xffu) {
+                                      uint32_t gs_topo = 0xffu, bool volume_layer = false) {
     const std::vector<SpvOutputSlot> missing = missing_outputs(producer, consumer);
     const bool check_gs = producer->stage == ShaderStage::Geometry && gs_topo != 0xffu;
-    if (missing.empty() && ints.empty() && !check_gs) return shader_module(producer);
+    if (missing.empty() && ints.empty() && !check_gs && !volume_layer) return shader_module(producer);
     std::vector<uint32_t> id;
     for (const SpvOutputSlot& m : missing) id.push_back(m.location * 4 + static_cast<uint32_t>(m.type));
     for (const SpvIntSlot& n : ints) id.push_back(0x80000000u | (n.location * 2 + (n.is_signed ? 1u : 0u)));
     if (check_gs) id.push_back(0x40000000u | gs_topo);
+    if (volume_layer) id.push_back(0x20000000u);
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_variants.find({producer, id});
     if (it != g_variants.end()) return it->second;
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> base_words;
     const std::vector<uint32_t>* words = &producer->spirv;
+    if (volume_layer) {
+        if (!device().features().vertex_layer_ext || !spirv_instance_layer(*words, base_words)) {
+            g_variants[{producer, id}] = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        words = &base_words;
+    }
     bool gs_patched = false;
     if (check_gs) {
         std::vector<uint32_t> topo_words;
@@ -594,7 +602,7 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
         words = &base_words;
     }
     if (missing.empty()) {
-        m = (gs_patched || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
+        m = (gs_patched || volume_layer || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
         g_variants[{producer, id}] = m;
         return m;
     }
@@ -606,7 +614,7 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
         NXLOG_D(kTag, "%s: %zu outputs added for the next stage%s", producer->hash.c_str(), missing.size(), pass ? " (copied from the input vertices)" : "");
     } else {
         NXLOG_W(kTag, "%s: the %zu varyings the next stage reads could not be added; the unpatched module is used", producer->hash.c_str(), missing.size());
-        m = (gs_patched || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
+        m = (gs_patched || volume_layer || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
     }
     g_variants[{producer, id}] = m;
     return m;
@@ -1059,7 +1067,8 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
             continue;
         }
         VkShaderModule m = (i == 2) ? producer_module(key.stage[2], (i == feeder && key.stage[1]) ? key.stage[1] : nullptr, {}, key.topology)
-                           : (i == feeder && key.stage[1]) ? producer_module(key.stage[i], key.stage[1], i == 0 ? int_slots : std::vector<SpvIntSlot>())
+                           : (i == feeder && key.stage[1]) ? producer_module(key.stage[i], key.stage[1], i == 0 ? int_slots : std::vector<SpvIntSlot>(),
+                                                                            0xffu, i == 0 && key.volume_layer)
                            : (i == 0 && !int_slots.empty()) ? producer_module(key.stage[i], nullptr, int_slots)
                            : (i == 1)                    ? fragment_module(key)
                                                          : shader_module(key.stage[i]);

@@ -108,6 +108,7 @@ struct GraphicsKey {
     uint8_t sdr_tone_map = 0;                   // HDR scene shown as SDR: a patched tone-map shader runs as the game's own (extras/hdr_live.h)
     uint8_t readonly_depth_test = 0;            // former zero-initialized padding in persisted pipeline records
     uint8_t single_mip_lod = 0;                 // also uses former zero-initialized padding
+    uint8_t volume_layer = 0;                   // vertex stage routes a single-instance draw to its 3D target slice
     // Tessellation control and evaluation stages (null: none). Last, so that the prewarm key file keeps its record layout (it records the bytes
     // before these and never a tessellated key). A key with them has topology PATCH_LIST and patch_control_points = the NVN patch size.
     const ShaderInfo* tess[2] = {};

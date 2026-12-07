@@ -26,6 +26,69 @@ bool is_type_or_constant(uint32_t op) { return (op >= OpTypeVoid && op <= OpType
 
 }  // namespace
 
+bool spirv_instance_layer(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    size_t first_non_cap = 0, entry = 0, first_type = 0, first_function = 0;
+    uint32_t main = 0, i32 = 0, pin = 0, pout = 0;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || len > in.size() - i) return false;
+        if (op != 17 && !first_non_cap) first_non_cap = i;
+        if (op == OpEntryPoint) {
+            if (entry || len < 4 || in[i + 1] != 0) return false;   // single vertex entry point
+            entry = i; main = in[i + 2];
+        }
+        if (!first_type && is_type_or_constant(op)) first_type = i;
+        if (!first_function && op == OpFunction) first_function = i;
+        if (op == OpTypeInt && len == 4 && in[i + 2] == 32 && in[i + 3] == 1) i32 = in[i + 1];
+        if (op == OpTypePointer && len == 4 && i32 && in[i + 3] == i32) {
+            if (in[i + 2] == 1) pin = in[i + 1];
+            if (in[i + 2] == StorageOutput) pout = in[i + 1];
+        }
+        i += len;
+    }
+    if (!first_non_cap || !entry || !first_type || !first_function) return false;
+    uint32_t bound = in[3];
+    std::vector<uint32_t> decls;
+    if (!i32) { i32 = bound++; decls.insert(decls.end(), {(4u << 16) | OpTypeInt, i32, 32, 1}); }
+    if (!pin) { pin = bound++; decls.insert(decls.end(), {(4u << 16) | OpTypePointer, pin, 1, i32}); }
+    if (!pout) { pout = bound++; decls.insert(decls.end(), {(4u << 16) | OpTypePointer, pout, StorageOutput, i32}); }
+    const uint32_t instance = bound++, layer = bound++;
+    decls.insert(decls.end(), {(4u << 16) | OpVariable, pin, instance, 1,
+                              (4u << 16) | OpVariable, pout, layer, StorageOutput});
+    out.assign(in.begin(), in.begin() + 5);
+    bool in_main = false, stored = false;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (i == first_non_cap) {
+            constexpr char extension[] = "SPV_EXT_shader_viewport_index_layer";
+            constexpr size_t words = (sizeof extension + 3) / 4;
+            out.insert(out.end(), {(2u << 16) | 17, 5254, ((words + 1u) << 16) | 10}); // OpCapability, OpExtension
+            const size_t at = out.size();
+            out.resize(at + words);
+            std::memcpy(out.data() + at, extension, sizeof extension);
+        }
+        if (i == first_type) out.insert(out.end(), {(4u << 16) | OpDecorate, instance, 11, 43,
+                                                    (4u << 16) | OpDecorate, layer, 11, 9});
+        if (i == first_function) out.insert(out.end(), decls.begin(), decls.end());
+        if (op == OpFunction && len == 5) in_main = in[i + 2] == main;
+        if (op == 56) in_main = false;   // OpFunctionEnd
+        if (in_main && op == 253) {      // OpReturn
+            const uint32_t value = bound++;
+            out.insert(out.end(), {(4u << 16) | 61, i32, value, instance, (3u << 16) | 62, layer, value});
+            stored = true;
+        }
+        if (i == entry) {
+            out.push_back(((len + 2u) << 16) | OpEntryPoint);
+            out.insert(out.end(), in.begin() + i + 1, in.begin() + i + len);
+            out.insert(out.end(), {instance, layer});
+        } else out.insert(out.end(), in.begin() + i, in.begin() + i + len);
+        i += len;
+    }
+    out[3] = bound;
+    return stored;
+}
+
 bool spirv_add_outputs(const std::vector<uint32_t>& in, const std::vector<SpvOutputSlot>& slots, std::vector<uint32_t>& out) {
     if (slots.empty() || in.size() < 5) return false;
     std::vector<Inst> insts;

@@ -5,12 +5,9 @@
 
 NXTEST_GROUP(gfx_nvn_quad_visibility)
 
-NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
-    using namespace nvnapp;
-    using namespace nxrt::nvn::be;
-    nxrt::config_set("nvn", "quad_split", "4");
-    REQUIRE(nxrt::config_get_int("nvn", "quad_split", 0) == 4);
-    ShaderInfo vs, fs;
+namespace {
+void position_shader(nxrt::nvn::be::ShaderInfo& vs) {
+    using nxrt::nvn::be::ShaderStage;
     vs.stage = ShaderStage::Vertex;
     vs.hash = "unit-box-position";
     // Synthetic vertex main copies location 0 to Position. RGB32F supplies w=1.
@@ -19,6 +16,16 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
         0x20013, 4, 0x30021, 5, 4, 0x30016, 6, 32, 0x40017, 7, 6, 4, 0x40020, 8, 1, 7,
         0x40020, 9, 3, 7, 0x4003b, 8, 2, 1, 0x4003b, 9, 3, 3, 0x50036, 4, 1, 0, 5,
         0x200f8, 10, 0x4003d, 7, 11, 2, 0x3003e, 3, 11, 0x100fd, 0x10038});
+}
+}  // namespace
+
+NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
+    using namespace nvnapp;
+    using namespace nxrt::nvn::be;
+    nxrt::config_set("nvn", "quad_split", "4");
+    REQUIRE(nxrt::config_get_int("nvn", "quad_split", 0) == 4);
+    ShaderInfo vs, fs;
+    position_shader(vs);
     fs.stage = ShaderStage::Fragment;
     fs.hash = "unit-box-depth";
     fs.set_spirv({0x07230203, 0x10000, 0, 5, 0, 0x20011, 1, 0x3000e, 0, 1,
@@ -131,3 +138,133 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
     unbind_guest(&guest);
     app.shutdown();
 }
+
+static void check_volume_draws(bool multiple_entries) {
+    using namespace nvnapp;
+    using namespace nxrt::nvn::be;
+    ShaderInfo vs, fs;
+    position_shader(vs);
+    if (multiple_entries) {
+        // A valid second vertex entry makes the conservative Layer rewrite decline
+        // this module. The original "main" still renders every requested slice.
+        auto words = vs.spirv;
+        const uint32_t fn = words[3]++, label = words[3]++, position = words[3]++;
+        size_t entry = 5;
+        while ((words[entry] & 0xffff) != 15) entry += words[entry] >> 16;
+        words.insert(words.begin() + entry + (words[entry] >> 16), {0x6000f,0,fn,0x746c61,2,3});
+        words.insert(words.end(), {0x50036,4,fn,0,5,0x200f8,label,0x4003d,7,position,2,0x3003e,3,position,0x100fd,0x10038});
+        vs.hash = "unit-position-two-entries";
+        vs.set_spirv(std::move(words));
+    }
+    fs.stage = ShaderStage::Fragment;
+    fs.hash = "unit-red-green-outputs";
+    // Output vec4(1,0,0,1) at location 0 and vec4(0,1,0,1) at location 1.
+    fs.set_spirv({0x07230203,0x10000,0,14,0,0x20011,1,0x3000e,0,1,
+        0x7000f,4,1,0x6e69616d,0,2,3,0x30010,1,7,0x40047,2,30,0,0x40047,3,30,1,
+        0x20013,4,0x30021,5,4,0x30016,6,32,0x40017,7,6,4,0x40020,8,3,7,
+        0x4002b,6,9,0,0x4002b,6,10,0x3f800000,0x7002c,7,11,10,9,9,10,0x7002c,7,12,9,10,9,10,
+        0x4003b,8,2,3,0x4003b,8,3,3,0x50036,4,1,0,5,0x200f8,13,0x3003e,2,11,0x3003e,3,12,0x100fd,0x10038});
+    REQUIRE(reflect_spirv(vs.spirv.data(), vs.spirv.size(), vs.refl));
+    REQUIRE(reflect_spirv(fs.spirv.data(), fs.spirv.size(), fs.refl));
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    constexpr int w = 8, h = 4, layers = 4, bytes = w * h * layers * 4;
+    NVNtexture textures[2]{};
+    for (auto& t : textures) {
+        NVNtextureBuilder b{};
+        api.nvnTextureBuilderSetDevice(&b, app.device.get());
+        api.nvnTextureBuilderSetDefaults(&b);
+        api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_3D);
+        api.nvnTextureBuilderSetSize3D(&b, w, h, layers);
+        api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+        const auto offset = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+        api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), offset);
+        REQUIRE(api.nvnTextureInitialize(&t, &b));
+    }
+    const NVNtexture* targets[] = {&textures[0], &textures[1]};
+    constexpr float corners[][3] = {{-1,-1,0.5}, {1,-1,0.5}, {1,1,0.5}, {-1,1,0.5}};
+    constexpr uint8_t indices[] = {0,1,2,3};
+    auto vb = app.make_buffer(sizeof corners, corners);
+    auto ib = app.make_buffer(sizeof indices, indices);
+    auto rb = app.make_buffer(2 * bytes);
+    auto cmd = app.make_cmdbuf();
+    REQUIRE(vb.ptr && ib.ptr && rb.ptr && cmd);
+    NVNprogram guest{};
+    auto* program = new Program;
+    program->stage[0] = &vs;
+    program->stage[1] = &fs;
+    program->linked = true;
+    bind_guest(&guest, program);
+    auto* c = cmd->obj.get();
+    const auto bind_slice = [&](int z) {
+        NVNtextureView view{};
+        api.nvnTextureViewSetDefaults(&view);
+        api.nvnTextureViewSetLayers(&view, z, 1);
+        const NVNtextureView* views[] = {&view, &view};
+        api.nvnCommandBufferSetRenderTargets(c, 2, targets, views, nullptr, nullptr);
+    };
+    constexpr float black[4] = {};
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetViewport(c, 0, 0, w, h);
+    api.nvnCommandBufferSetScissor(c, 0, 0, w, h);
+    for (int z = 0; z < layers; ++z) {
+        bind_slice(z);
+        api.nvnCommandBufferClearColor(c, 0, black, 15);
+        api.nvnCommandBufferClearColor(c, 1, black, 15);
+    }
+    app.end_and_submit(*cmd);
+    app.finish();
+    const auto before = gpu::counters().passes.load();
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferBindProgram(c, &guest, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    NVNvertexAttribState at{};
+    api.nvnVertexAttribStateSetDefaults(&at);
+    api.nvnVertexAttribStateSetFormat(&at, NVN_FORMAT_RGB32F, 0);
+    NVNvertexStreamState stream{};
+    api.nvnVertexStreamStateSetDefaults(&stream);
+    api.nvnVertexStreamStateSetStride(&stream, sizeof corners[0]);
+    api.nvnCommandBufferBindVertexAttribState(c, 1, &at);
+    api.nvnCommandBufferBindVertexStreamState(c, 1, &stream);
+    api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address, vb.size);
+    NVNcolorState color{};
+    api.nvnColorStateSetDefaults(&color);
+    api.nvnCommandBufferBindColorState(c, &color);
+    NVNchannelMaskState mask{};
+    api.nvnChannelMaskStateSetDefaults(&mask);
+    api.nvnCommandBufferBindChannelMaskState(c, &mask);
+    NVNpolygonState poly{};
+    api.nvnPolygonStateSetDefaults(&poly);
+    api.nvnPolygonStateSetCullFace(&poly, NVN_FACE_NONE);
+    api.nvnCommandBufferBindPolygonState(c, &poly);
+    for (int z = 0; z < layers; ++z) {
+        bind_slice(z);
+        api.nvnCommandBufferSetScissor(c, z, 0, 1, h);
+        api.nvnCommandBufferDrawElements(c, NVN_DRAW_PRIMITIVE_QUADS, NVN_INDEX_TYPE_UNSIGNED_BYTE, 4, ib.address);
+    }
+    // A clear after the layered draws must only change the last guest slice.
+    constexpr float blue[4] = {0,0,1,1};
+    api.nvnCommandBufferSetScissor(c, w-1, 0, 1, h);
+    api.nvnCommandBufferClearColor(c, 0, blue, 15);
+    NVNcopyRegion area{0, 0, 0, w, h, layers};
+    for (int i = 0; i < 2; ++i)
+        api.nvnCommandBufferCopyTextureToBuffer(c, targets[i], nullptr, &area, rb.address + i * bytes, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cmd);
+    app.finish();
+    if (!multiple_entries && app.dev->features().vertex_layer_ext) CHECK_EQ(gpu::counters().passes.load() - before, 3ull);
+    int wrong = 0;
+    for (int i = 0; i < 2; ++i) for (int z = 0; z < layers; ++z) for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const uint8_t* pix = rb.ptr + i * bytes + 4 * ((z*h+y)*w+x);
+        const bool cleared = i == 0 && z == layers-1 && x == w-1;
+        if (pix[0] != (x == z && i == 0 ? 255 : 0) || pix[1] != (x == z && i == 1 ? 255 : 0) ||
+            pix[2] != (cleared ? 255 : 0) || pix[3] != (x == z || cleared ? 255 : 0)) ++wrong;
+    }
+    CHECK_EQ(wrong, 0);
+    CHECK_EQ(app.validation().errors, 0ull);
+    for (auto& t : textures) api.nvnTextureFinalize(&t);
+    unbind_guest(&guest);
+    app.shutdown();
+}
+
+NXTEST(layered_volume_draws_preserve_other_slices) { check_volume_draws(false); }
+NXTEST(unavailable_layered_shader_draws_original_slices) { check_volume_draws(true); }

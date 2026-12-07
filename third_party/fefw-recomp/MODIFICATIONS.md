@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Render consecutive slices of compatible 3D color targets in a shared layered pass. Each eligible draw keeps its uniforms, geometry and scissor, with the ordinary slice pipeline available when the device or shader cannot select the layer.
+
 - 2026-12-07: Join contiguous indexed triangle lists with identical observable state, rechecking index backing and excluding draw-sensitive shaders, queries, side effects and diagnostics. Preserve guest primitive counts and index order.
 
 - 2026-12-07: Extend Apple base-level sampling to loops using single-mip 3D volumes alongside 2D textures when every sampler meets the existing fixed-level filtering rules.

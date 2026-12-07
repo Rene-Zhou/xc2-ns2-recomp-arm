@@ -132,6 +132,7 @@ struct Target {
 
 struct Pass {
     bool open = false;
+    uint32_t volume_layers = 0;   // full mip bound as 2D array views; the vertex shader selects the guest slice
     bool discard_only = false;   // attachmentless pass for vertex storage writes with rasterization disabled
     bool targets_clean = false; // true once P.color/P.depth match S (cleared on Op::SetRenderTargets / end_pass)
     bool int_outputs = false;   // int_outputs_wanted() when targets_clean was verified
@@ -1094,10 +1095,14 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
     return tg;
 }
 
-bool targets_match() {
+bool targets_match(uint32_t volume_layers = 0) {
     if (P.ncolor != S.ncolor) return false;
-    for (uint32_t i = 0; i < S.ncolor; ++i)
-        if (!(P.color[i] == make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]))) return false;
+    if (P.volume_layers != volume_layers) return false;
+    for (uint32_t i = 0; i < S.ncolor; ++i) {
+        Target target = make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]);
+        if (volume_layers) { target.layer = 0; target.layers = volume_layers; }
+        if (!(P.color[i] == target)) return false;
+    }
     return P.depth == make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view);
 }
 
@@ -1148,17 +1153,17 @@ VkClearRect full_rect();
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
 bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, bool writes = false,
                  uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false,
-                 const VkClearValue* full_color_clears = nullptr) {
+                 const VkClearValue* full_color_clears = nullptr, uint32_t volume_layers = 0) {
     const bool depth_ro = depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     const bool mixed = depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
     if (P.open && P.discard_only && !discard_draw) end_pass(true);
     const bool want_int_out = int_outputs_wanted();
-    if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_layout == depth_layout &&
+    if (P.open && P.volume_layers == volume_layers && P.targets_clean && P.int_outputs == want_int_out && P.depth_layout == depth_layout &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
         (!writes || S.ncolor || S.depth_tex))
         return true;
     const VkExtent2D bare = writes && !S.ncolor && !S.depth_tex ? viewport_extent() : VkExtent2D{0, 0};
-    const bool matched = P.open && targets_match();
+    const bool matched = P.open && targets_match(volume_layers);
     if (matched && P.depth_layout == depth_layout && P.color_general == color_general &&
         (P.color_feedback & color_feedback) == color_feedback &&
         bare.width <= P.extent.width && bare.height <= P.extent.height) {
@@ -1200,6 +1205,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = 
     g_pass_verts = 0;
     const float pass_scale = attach_targets(true);
     P = Pass();
+    P.volume_layers = volume_layers;
     P.depth_ro = depth_ro;
     P.depth_layout = depth_layout;
     P.color_general = color_general;
@@ -1215,6 +1221,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = 
         colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         Texture* t = S.color_tex[i].get();
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
+        if (volume_layers) { P.color[i].layer = 0; P.color[i].layers = volume_layers; }
         if (!t || !tex_gpu(t)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         // a render target that the same draw writes through a storage image has to be GENERAL: the descriptor says
@@ -4884,7 +4891,53 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
 }
 const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_gen_tcs; }
 
-bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out) {
+// A run of direct draws to adjacent slices of the same 3D targets can keep
+// those targets attached. Keep the first draw in its original single-slice
+// pass so a fresh target gets its normal load/clear, and isolated slices pay
+// no extra cost. The shader variant only borrows an otherwise unused instance ID.
+uint32_t volume_draw_layers(const ProgLayout& pl) {
+    if (!P.open || !S.ncolor || P.ncolor != S.ncolor || !S.color_tex[0] ||
+        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_3D || !device().features().vertex_layer_ext) return 0;
+    if (S.depth_tex || P.depth.tex || S.rasterizer_discard || S.stage[kGeometry] || S.stage[kTessCtl] || S.stage[kTessEval] ||
+        g_xfb_active || pl.has_storage_writes || g_color_general || g_color_feedback || !g_fb_use.empty() ||
+        g_trace || g_docc_on || g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return 0;
+    const uint32_t slice = S.color_layer[0];
+    if (!P.volume_layers && slice != P.color[0].layer + 1) return 0;
+    const auto& vs = S.stage[kVertex]->refl;
+    const auto* fs = S.stage[kFragment];
+    if (!fs || !vs.builtins_in.empty() || !fs->refl.builtins_out.empty() ||
+        std::any_of(vs.builtins_out.begin(), vs.builtins_out.end(), [](uint32_t id) { return id == 9 || id == 10; }) ||
+        std::any_of(fs->refl.builtins_in.begin(), fs->refl.builtins_in.end(), [](uint32_t id) { return id != 15; })) return 0;
+    for (uint32_t i = 0; i < S.attr_count; ++i) {
+        const int stream = S.attr[i].stream;
+        if (stream < 0 || stream >= 16 || S.stream[stream].divisor) return 0;
+    }
+    uint32_t layers = 0;
+    for (uint32_t i = 0; i < S.ncolor; ++i) {
+        Texture* t = S.color_tex[i].get();
+        const Target& prev = P.color[i];
+        if (!t || t != prev.tex || t->b.target != NVN_TEXTURE_TARGET_3D || t->vpool || !S.color_has_view[i] ||
+            !S.color_view[i].has_layers || S.color_layers[i] != 1 || S.color_layer[i] != slice ||
+            S.color_level[i] != prev.level || tex_layout(t) != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return 0;
+        const Target target = make_target(t, S.color_view[i], true);
+        const uint32_t depth = tex_image_extent(t, target.level).depth;
+        if (depth < 2 || slice >= depth || (i && layers != depth) || target.view_format != prev.view_format ||
+            depth > device().properties().limits.maxFramebufferLayers) return 0;
+        layers = depth;
+        if (!P.volume_layers && !tex_attachment_view(t, target.level, 0, depth, target.view_format, int_outputs_wanted())) return 0;
+        for (uint32_t j = 0; j < i; ++j) if (same_image(t, S.color_tex[j].get())) return 0;
+    }
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || d.shader->refl.bindings[d.index].count != 1) return 0;
+        const TexResolved r = resolve_texture(d);
+        for (uint32_t i = 0; i < S.ncolor; ++i)
+            if (same_image(r.tex, S.color_tex[i].get())) return 0;
+    }
+    return layers;
+}
+
+bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out, bool single_quad = false) {
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) { log_once("draw-no-vs", "draw without a vertex shader skipped"); return false; }
@@ -5072,7 +5125,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                tex_layout(S.depth_tex.get()) == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
         depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     }
-    if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw)) {
+    const uint32_t volume_layers = single_quad ? volume_draw_layers(*pl) : 0;
+    if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw, nullptr, volume_layers)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -5104,6 +5158,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
 #endif
     if (g_pipe_key_valid && readonly_depth_test != g_pipe_key.readonly_depth_test) g_dirty |= kPipe;
+    if (g_pipe_key_valid && bool(volume_layers) != bool(g_pipe_key.volume_layer)) g_dirty |= kPipe;
     const bool single_mip = g_draw_single_mip && !g_su_view && g_fb_use.empty();
     if (single_mip) {
         static bool reported = false;
@@ -5121,7 +5176,15 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         { RsScope rs(kRsKey); build_key(key, topo); }
         key.readonly_depth_test = readonly_depth_test;
         key.single_mip_lod = single_mip;
+        key.volume_layer = volume_layers != 0;
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        if (key.volume_layer && !g_pipe) {
+            if (first_time_key("volume layer fallback"))
+                NXLOG_I(kTag, "volume slices: using the original slice pipeline for an unavailable layered variant");
+            if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw)) return false;
+            key.volume_layer = 0;
+            g_pipe = graphics_pipeline(key, *pl);
+        }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -5137,6 +5200,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     if (!g_pipe) return false;
+    if (P.volume_layers) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NXLOG_I(kTag, "volume slices: layered rendering for %u targets at %ux%ux%u",
+                    P.ncolor, P.extent.width, P.extent.height, P.volume_layers);
+        }
+    }
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
     if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) return false;
     if (g_trace) {
@@ -6212,7 +6283,8 @@ void do_draw_elements(RecordReader& reader) {
     const auto& p = reader.payload<P_DrawElements>();
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
-    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo)) { counters().draws_skipped.fetch_add(1); return; }
+    const bool single_quad = p.mode == NVN_DRAW_PRIMITIVE_QUADS && p.count == 4 && p.instance_count == 1 && !p.base_instance;
+    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo, single_quad)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, true);
     if (g_trace) {   // the indices and the first attributes of the first vertices
@@ -6295,7 +6367,8 @@ void do_draw_elements(RecordReader& reader) {
         int32_t base_vertex = p.base_vertex;
         const uint32_t n = bind_draw_indices(conv, p.count, src, isz, 0, base_vertex, quad_split_candidate(p.mode, p.count, inst));
         if (!n) return;
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, p.base_instance); };
+        const uint32_t first_instance = P.volume_layers ? S.color_layer[0] : p.base_instance;
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, first_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)

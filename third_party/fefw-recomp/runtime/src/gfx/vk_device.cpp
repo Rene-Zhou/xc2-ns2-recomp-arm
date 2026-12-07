@@ -795,6 +795,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     a11.pNext = &a12; a12.pNext = &a13; a13.pNext = chain;
     VkPhysicalDeviceFeatures2 avail = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &a11};
     vkGetPhysicalDeviceFeatures2(physical_, &avail);
+    // The translated shaders may use SPIR-V 1.3. Enable the extension form of
+    // the Layer capability without changing their binary version or interface.
+    features_.vertex_layer_ext = a12.shaderOutputLayer && a12.shaderOutputViewportIndex && has_dext(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+    if (features_.vertex_layer_ext)
+        dev_exts.push_back(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
     // the same chain, as it was filled in, enables everything that is available (minus robustness, which costs speed)
     a13.dynamicRendering = VK_TRUE;
     a13.synchronization2 = VK_TRUE;
