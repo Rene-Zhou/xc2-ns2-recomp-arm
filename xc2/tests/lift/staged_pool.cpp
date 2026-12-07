@@ -58,6 +58,64 @@ bool texture_roundtrip(MemoryPool& pool, size_t src_offset, size_t dst_offset) {
     return std::memcmp(dst, expected.data(), bytes) == 0;
 }
 
+// A target rendered before its first storage binding must keep the exact
+// pixels through that binding, including for other NVN objects over the bytes.
+bool storage_binding_roundtrip(MemoryPool& pool) {
+    auto& dev = gpu::device();
+    Texture target, alias, storage_first;
+    for (auto* t : {&target, &alias, &storage_first}) {
+        t->b.target = NVN_TEXTURE_TARGET_2D;
+        t->b.format = NVN_FORMAT_RGBA16F;
+        t->b.width = 4;
+        t->b.height = 2;
+        t->b.depth = t->b.levels = 1;
+        const auto layout = compute_texture_layout(t->b);
+        if (!layout.valid) return false;
+        t->fmt = layout.fmt;
+        t->levels = t->layers = 1;
+        t->mem = pool.base + 65536;
+        t->storage_size = layout.storage_size;
+    }
+    storage_first.mem += target.storage_size;
+    constexpr std::array<uint16_t, 4> expected{0x3c00, 0x3800, 0xb400, 0};
+    gfx::Buffer readback;
+    if (dev.create_buffer(8 * sizeof(expected), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          gfx::MemoryUse::Readback, &readback) != VK_SUCCESS) return false;
+    texture_registry_add(&target);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        const VkImage before = gpu::tex_image(&target);
+        if (!before || gpu::tex_image(&alias) != before) { ok = false; return; }
+        if (gpu::tex_storage_usage(&storage_first) != gpu::StorageImageUsage::Ready) { ok = false; return; }
+        const VkImage first = gpu::tex_image(&storage_first);
+        if (!gpu::tex_require_storage(&storage_first, f) || gpu::tex_image(&storage_first) != first) { ok = false; return; }
+        const bool deferred = gpu::tex_storage_usage(&target) == gpu::StorageImageUsage::NeedsUpgrade;
+        if (deferred != (dev.properties().vendorID == 0x106b)) { ok = false; return; }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkClearColorValue value{{1.0f, 0.5f, -0.25f, 0.0f}};
+        vkCmdClearColorImage(f.cb, before, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+        gpu::tex_mark_gpu_written(&target);
+        if (!gpu::tex_require_storage(&alias, f)) { ok = false; return; }
+        const VkImage after = gpu::tex_image(&target);
+        if (!gpu::tex_has_storage(&target) || gpu::tex_image(&alias) != after || (after != before) != deferred) {
+            ok = false;
+            return;
+        }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {4, 2, 1};
+        vkCmdCopyImageToBuffer(f.cb, after, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
+    });
+    dev.invalidate_buffer(readback);
+    for (unsigned i = 0; ok && i < 8; ++i)
+        ok = std::memcmp(static_cast<uint8_t*>(readback.mapped) + i * sizeof(expected), expected.data(), sizeof(expected)) == 0;
+    dev.destroy_buffer(readback);
+    texture_registry_remove(&target);
+    return ok;
+}
+
 bool capture_roundtrip(gfx::Device& dev) {
     // Two ordinary submissions can stay batched until an off-thread fence
     // wait, even if there is no present to flush them.
@@ -202,6 +260,7 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
     });
     ok &= std::memcmp(pool.base, pool.base + 128, 12) == 0;
     ok &= texture_roundtrip(pool, 4096, 8192);
+    if (!refuse_import) ok &= storage_binding_roundtrip(pool);
     gpu::finish();
     pool_unregister(&pool);
     return ok;

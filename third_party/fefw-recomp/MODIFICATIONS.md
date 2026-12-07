@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: On Apple GPUs, allocate eligible 2D color textures without shader storage usage until a storage binding is needed. First-use storage allocations request it directly. Later upgrades copy the exact image bits and refresh views for aliases.
+
 - 2026-12-07: Expose the synchronized main-module function table lookup to lifted call sites. The normal runtime dispatcher and the inline fast path observe the same registered functions and replacement hooks.
 
 - 2026-12-07: The built-in temporal upscaler writes compatible RGBA16F output regions alongside history in one dispatch, saving an image blit while preserving pixels outside the region and keeping aliased inputs on the existing path.

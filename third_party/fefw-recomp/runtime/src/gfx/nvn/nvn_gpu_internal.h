@@ -314,6 +314,11 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_format = false);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
+enum class StorageImageUsage { Unsupported, Ready, NeedsUpgrade };
+// First storage use creates a storage-capable image directly; existing aliases share its current usages.
+StorageImageUsage tex_storage_usage(Texture* t);
+// Outside rendering: preserve current contents and views in flight while adding storage usage.
+bool tex_require_storage(Texture* t, Frame& f);
 // The image was created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (can be sampled in-place while bound as a colour attachment).
 bool tex_has_feedback_loop(Texture* t);
 VkFormat tex_storage_format(Texture* t, VkFormat requested);   // the view format a storage binding uses: the UNORM partner of an sRGB image

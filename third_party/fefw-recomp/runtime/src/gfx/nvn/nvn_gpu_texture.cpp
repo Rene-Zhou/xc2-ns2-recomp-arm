@@ -63,6 +63,7 @@ struct TexGpu {
     VkExtent3D base = {1, 1, 1};                        // level 0 extent (depth for 3D images)
     uint32_t levels = 1, layers = 1;
     VkImageUsageFlags usage = 0;
+    bool storage_deferred = false;  // upgrade this image if a shader binds it for image load/store
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
     bool failed = false;                                // no image: the texture is not usable on the GPU (logged once)
@@ -566,8 +567,10 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 
 // ---- creation -------------------------------------------------------------------------------------------------------------
+enum class FirstUse { General, Storage };
+
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
-TexGpu* create_texture_gpu(Texture* t, float want_scale) {
+TexGpu* create_texture_gpu(Texture* t, float want_scale, FirstUse use) {
     auto* g = new TexGpu();
     { std::lock_guard<std::mutex> lk(g_live_mu); g_live_set.insert(g); }
     g_gauge_textures_live.add(1);
@@ -684,6 +687,16 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
             NXLOG_W(kTag, "texture %u (%s, image flag set): the GPU refuses storage usage with the other usages (flags 0x%x, usage 0x%x)", t->id, t->fmt ? t->fmt->name : "?",
                     static_cast<unsigned>(flags), static_cast<unsigned>(usage));
     }
+    // Metal ShaderWrite can preclude lossless texture compression. An ordinary 2D
+    // target can gain storage usage later with one same-format image copy. Keep
+    // the eager allocation for declared storage, mutable views and complex images.
+    constexpr VkImageUsageFlags upgrade_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (use != FirstUse::Storage && device().properties().vendorID == 0x106b && flags == 0 && (usage & upgrade_usage) == upgrade_usage &&
+        t->b.target == NVN_TEXTURE_TARGET_2D && !t->is_display && !t->vpool && !(t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) &&
+        s.levels == 1 && s.layers == 1 && s.samples == 1 && !g->promoted && !g->transcoded) {
+        g->storage_deferred = true;
+        usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     g->usage = usage;
     // [nvn] log_textures = 1: every image the game creates, with the size and the flags it asked for. The resolution work
     // needs the classification (output-sized post/UI vs scene vs half-size effect) from data, not from a guess.
@@ -717,7 +730,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
 }
 
 // The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
-TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
+TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f, FirstUse use = FirstUse::General) {
     if (!t || !active()) return nullptr;
     if (t->gpu) return t->gpu->failed ? nullptr : t->gpu;
     if (Ref<Texture> alias = texture_registry_find_alias(t)) {
@@ -734,7 +747,7 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
         }
     }
     NXFT_MIN("tex.create", 30000);
-    TexGpu* g = create_texture_gpu(t, want_scale);
+    TexGpu* g = create_texture_gpu(t, want_scale, use);
     return g->failed ? nullptr : g;
 }
 
@@ -1602,6 +1615,24 @@ float tex_scale_wanted(Texture* t) {
     return attachment_scale(*t);
 }
 
+// The old image and its descriptor views remain alive for previously recorded work.
+static void install_image(Texture* t, TexGpu& gpu, const gfx::Image& ni, VkExtent3D extent, VkImageLayout layout) {
+    gfx::Image old = gpu.img;
+    std::vector<VkImageView> views;
+    for (auto& kv : gpu.views) views.push_back(kv.second);
+    gpu.views.clear();
+    gpu.last_view = VK_NULL_HANDLE;
+    gpu.last_req_valid = false;
+    defer_destroy([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    gpu.img = ni;
+    gpu.base = extent;
+    gpu.layout = layout;
+    pool_texture_remade(t);
+}
+
 // Puts `ni` (shape s, format nf) in place of the texture's image, the content blitted over when the formats allow it. The old image and its
 // views are destroyed after the frames that use them.
 static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gfx::Image& ni, VkFormat nf) {
@@ -1632,20 +1663,7 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
                        regions.data(), filter);
         nl = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     }
-    gfx::Image old = g->img;
-    std::vector<VkImageView> views;
-    for (auto& kv : g->views) views.push_back(kv.second);
-    g->views.clear();
-    g->last_view = VK_NULL_HANDLE;
-    g->last_req_valid = false;
-    defer_destroy([old, views]() mutable {
-        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
-        device().destroy_image(old);
-    });
-    g->img = ni;
-    g->base = s.base;
-    g->layout = nl;
-    pool_texture_remade(t);
+    install_image(t, *g, ni, s.base, nl);
 }
 
 // Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
@@ -2316,6 +2334,44 @@ VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_forma
 bool tex_has_storage(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+}
+
+StorageImageUsage tex_storage_usage(Texture* t) {
+    TexGpu* g = tex_or_null(t, 1.0f, FirstUse::Storage);
+    if (g && g->storage_deferred) return StorageImageUsage::NeedsUpgrade;
+    if (g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return StorageImageUsage::Ready;
+    return StorageImageUsage::Unsupported;
+}
+
+bool tex_require_storage(Texture* t, Frame& f) {
+    TexGpu* g = tex_or_null(t, 1.0f, FirstUse::Storage);
+    if (!g || !g->storage_deferred) return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    Shape shape = shape_of(*t);
+    shape.base = g->base;
+    gfx::Image next;
+    std::string error;
+    const VkImageUsageFlags usage = g->usage | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (device().create_image(make_desc(shape, g->format, usage, 0), &next, &error) != VK_SUCCESS) {
+        if (first_time("storage-upgrade " + std::to_string(t->id)))
+            NXLOG_W(kTag, "texture %u: cannot add storage usage (%s)", t->id, error.c_str());
+        return false;
+    }
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        // Bit-preserving copy, including previous draws and uploads in this
+        // command buffer. Every object aliasing the old image shares this TexGpu.
+        move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        image_barrier(f.cb, next.image, VK_IMAGE_LAYOUT_UNDEFINED, layout, g->aspect, 0, 1, 0, 1);
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {g->aspect, 0, 0, 1};
+        copy.extent = g->base;
+        vkCmdCopyImage(f.cb, g->img.image, g->layout, next.image, layout, 1, &copy);
+    }
+    install_image(t, *g, next, shape.base, layout);
+    g->usage = usage;
+    g->storage_deferred = false;
+    return true;
 }
 
 bool tex_has_feedback_loop(Texture* t) {

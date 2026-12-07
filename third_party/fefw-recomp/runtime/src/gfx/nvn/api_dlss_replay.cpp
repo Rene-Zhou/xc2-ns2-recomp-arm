@@ -884,9 +884,9 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     const VkFormat out_format = gpu::tex_vk_format(out);
     const auto separate = [&](Texture* input) { return !input || input->gpu != out->gpu; };
     if (out_format == VK_FORMAT_R16G16B16A16_SFLOAT && out->b.target == NVN_TEXTURE_TARGET_2D && out->b.samples <= 1 &&
-        gpu::tex_has_storage(out) && ox >= 0 && oy >= 0 && ox + static_cast<int>(out_img.width) <= ro.img_w &&
+        ox >= 0 && oy >= 0 && ox + static_cast<int>(out_img.width) <= ro.img_w &&
         oy + static_cast<int>(out_img.height) <= ro.img_h && separate(color) && separate(e->depth.get()) &&
-        separate(e->motion.get()) && separate(e->mask.get())) {
+        separate(e->motion.get()) && separate(e->mask.get()) && gpu::tex_require_storage(out, f)) {
         gpu::tex_ensure_current(out, f);
         tf.output_view = gpu::tex_attachment_view(out, ro.level, ro.layer, 1, out_format, true);
         if (tf.output_view) {

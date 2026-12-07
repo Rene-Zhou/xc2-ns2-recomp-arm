@@ -2264,7 +2264,8 @@ void prepare_textures(const ProgLayout& pl) {
         TexResolved tmp;
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             const TexResolved& r = resolve_image_ref(d, tmp);
-            if (!r.tex || !tex_gpu(r.tex) || !tex_has_storage(r.tex)) continue;
+            const StorageImageUsage usage = tex_storage_usage(r.tex);
+            if (usage == StorageImageUsage::Unsupported) continue;
             g_storage_bound.push_back(r.tex);
             // [gfx] render_scale: an image a fragment shader only reads (imageLoad at its own pixel, XC2 NS2's decals reading the G-buffer
             // normals) keeps its scale: the translator scales imageLoad coordinates like texelFetch (TexelFetchScale), and support_for_draw
@@ -2284,7 +2285,8 @@ void prepare_textures(const ProgLayout& pl) {
                     }
                 }
             }
-            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep)) need_storage.push_back(r.tex);
+            if (usage == StorageImageUsage::NeedsUpgrade || r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL ||
+                (tex_scale(r.tex) != 1.0f && !keep)) need_storage.push_back(r.tex);
             if (!keep) g_storage_unscale.push_back(r.tex);
             if (!keep && d.nvn_stage != kCompute) written_gfx = true;
             continue;
@@ -2422,6 +2424,7 @@ void prepare_textures(const ProgLayout& pl) {
         if (tex_scale(t) != 1.0f && std::find(g_storage_unscale.begin(), g_storage_unscale.end(), t) != g_storage_unscale.end())
             tex_rescale(t, *F, 1.0f, "bound as a storage image");   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
         if (t->is_display && extras::hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
+        if (!tex_require_storage(t, *F)) continue;
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_GENERAL);
         tex_mark_gpu_written(t);
