@@ -61,6 +61,7 @@ foreach(module IN LISTS modules)
     endif()
     nxrecomp_add_module(xc2_mod_${name} INPUT "${input}" NAME "${name}" BASE "${base}"
         INDEX "${index}" GAME xc2ns2 KIND "${kind}" SHARDS "${shards}" JOBS "${jobs}" ${site_arg})
+    xc2_configure_lifted_target(xc2_mod_${name})
     add_dependencies(xc2_modules xc2_mod_${name})
     math(EXPR index "${index} + 1")
 endforeach()

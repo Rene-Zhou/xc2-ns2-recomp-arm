@@ -3,12 +3,39 @@
 #include <cstdio>
 #include <filesystem>
 #include "../../../third_party/fefw-recomp/runtime/src/services/fs_volume.h"
+#include "nxrt/dispatch.h"
+#include "nxrt/flat_dispatch.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/kernel.h"
 
 extern "C" const NxModule nxmod_sample;
 extern "C" const uint32_t nxmod_sample_abi;
+
+static bool check_lifted_blr(uint64_t entry) {
+    alignas(16) uint64_t pair[2] = {1, 1}, stack[2] = {};
+    Ctx regs{};
+    regs.x[31] = reinterpret_cast<uintptr_t>(stack + 2);
+    auto call = [&](uint64_t target, uint64_t argument, uint64_t expected) {
+        regs.x[0] = argument;
+        regs.x[10] = target;
+        nxrt::dispatch_call(&regs, entry);
+        return regs.x[0] == expected && regs.x[31] == reinterpret_cast<uintptr_t>(stack + 2);
+    };
+    // update_pair is the other lifted function in this two-function ELF.
+    const FnEntry& target = nxmod_sample.fns[nxmod_sample.fns[0].addr == entry ? 1 : 0];
+    if (nxrt::main_flat_function(target.addr) != target.fn ||
+        !call(target.addr, reinterpret_cast<uintptr_t>(pair), 2)) return false;
+    auto replacement = +[](Ctx* ctx) { ctx->x[0] += 20; };
+    nxrt::fn_register(target.addr, replacement);
+    if (nxrt::main_flat_function(target.addr) != replacement || !call(target.addr, 7, 28)) return false;
+    nxrt::fn_register(target.addr, target.fn);
+    constexpr uint64_t sdk_target = 0x7500000040ull;
+    nxrt::fn_register(sdk_target, replacement);
+    const uint64_t hle = nxrt::hle_register("synthetic_blr", [](Ctx* ctx) { ctx->x[0] += 30; });
+    return !nxrt::main_flat_function(sdk_target) && call(sdk_target, 8, 29) &&
+           hle && !nxrt::main_flat_function(hle) && call(hle, 9, 40);
+}
 
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
@@ -45,6 +72,10 @@ int main(int argc, char** argv) {
     auto* image = nxrt::module_load_memory(bytes.data(), bytes.size(), {}, &error);
     if (!image || !nxrt::module_link_all() || nxrt::module_register_nxmodule(image, &nxmod_sample) != 2) {
         std::fprintf(stderr, "Loading lifted guest: %s\n", error.c_str());
+        return 1;
+    }
+    if (!check_lifted_blr(image->entry())) {
+        std::fputs("Lifted BLR failed for a main, replacement, SDK or HLE target\n", stderr);
         return 1;
     }
     namespace kernel = nxrt::kernel;

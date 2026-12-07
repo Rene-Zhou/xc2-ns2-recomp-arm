@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "nxrt/ftrace.h"
+#include "nxrt/flat_dispatch.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -74,7 +75,7 @@ constexpr uint64_t kSdkBase = 0x7500000000ull;
 constexpr uint64_t kSdkSpan = 0x2000000;   // 32 MiB guest code span -> 32 MiB sparse VM (~180 KiB touched)
 std::atomic<uint32_t*> g_sdk_flat{nullptr};
 
-inline uint64_t flat_index(uint64_t a) { return std::rotr(a - mem::kMainBase, 2); }   // a misaligned address is out of range
+static_assert(kFlatMainBase == mem::kMainBase);
 inline uint64_t sdk_flat_index(uint64_t a) { return std::rotr(a - kSdkBase, 2); }
 
 void* allocate_flat(size_t bytes) {
@@ -100,7 +101,7 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     }
     const uintptr_t h = reinterpret_cast<uintptr_t>(fn);
     const uint32_t off = h > nx_fn_flat_host && h - nx_fn_flat_host <= UINT32_MAX ? uint32_t(h - nx_fn_flat_host) : 0;
-    const uint64_t i = flat_index(guest_addr);
+    const uint64_t i = main_flat_index(guest_addr);
     if (i < nx_fn_flat_n) {
         std::atomic_ref<uint32_t>(nx_fn_flat[i]).store(off, std::memory_order_release);
         return;
@@ -400,12 +401,9 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
             }
         }
     } else {
-        const uint64_t i = flat_index(addr);
-        if (i < std::atomic_ref<uint64_t>(nx_fn_flat_n).load(std::memory_order_acquire)) {
-            if (const uint32_t off = std::atomic_ref<uint32_t>(nx_fn_flat[i]).load(std::memory_order_acquire)) {
-                reinterpret_cast<GuestFn>(nx_fn_flat_host + off)(c);
-                return;
-            }
+        if (GuestFn fn = main_flat_function(addr)) {
+            fn(c);
+            return;
         }
         const uint64_t si = sdk_flat_index(addr);
         if (si < kSdkSpan / 4) {

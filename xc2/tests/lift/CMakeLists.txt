@@ -11,6 +11,7 @@ add_custom_command(OUTPUT "${guest}"
             "${CMAKE_CURRENT_SOURCE_DIR}/guest.S" -o "${guest}"
     DEPENDS guest.S VERBATIM)
 nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SHARDS 1 JOBS 1)
+xc2_configure_lifted_target(lifted_guest)
 
 add_subdirectory("../../../third_party/fefw-recomp/runtime/platform/posix" nxrt-posix)
 add_executable(run_lifted_guest host.cpp)

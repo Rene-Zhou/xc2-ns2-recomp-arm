@@ -22,9 +22,16 @@ update_pair:
 .global route
 .type route, %function
 route:
+    cbnz    x10, .Lcall_target
     mrs     x7, tpidrro_el0
     ldr     w8, [x7, #0x110]
     ldr     x9, [x7, #0x1f0]
     adr     x6, update_pair
     br      x6
+.Lcall_target:
+    stp     x29, x30, [sp, #-16]!
+    blr     x10
+    add     x0, x0, #1
+    ldp     x29, x30, [sp], #16
+    ret
 .size route, . - route
