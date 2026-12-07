@@ -16,7 +16,12 @@
 #endif
 #ifdef XC2_NATIVE_GRAPHICS
 #include "xc2_play_posix.h"
+#include "play_selftest.h"
+#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_video.h>
+#include <atomic>
+#include <pthread.h>
+#include <signal.h>
 #include "nxrt/gfx.h"
 #include "nxrt/extras.h"
 #include "nxrt/diag.h"
@@ -45,6 +50,23 @@
 #include <span>
 #include <string_view>
 
+#ifdef XC2_NATIVE_GRAPHICS
+namespace xc2 {
+SDL_Point initial_window_size(SDL_Point configured, SDL_Point saved, SDL_Rect bounds, SDL_Rect usable, float density) {
+    if (configured.x > 0 && configured.y > 0) return configured;
+    if (saved.x >= 320 && saved.y >= 240) return saved;
+    if (bounds.w <= 0 || bounds.h <= 0) return {1280, 720};
+    if (usable.w <= 0 || usable.h <= 0) usable = bounds;
+    // SDL reports the work area in screen coordinates. Leave room for the title bar
+    // when the work area, rather than the 1440-pixel render budget, limits the size.
+    const int client_height = std::max(1, usable.h - 32);
+    const double height = std::min({double(bounds.h), double(client_height),
+        double(usable.w) * bounds.h / bounds.w, 1440.0 / (density > 0 ? density : 1.0f)});
+    return {std::max(1, int(height * bounds.w / bounds.h)), std::max(1, int(height))};
+}
+}
+#endif
+
 extern "C" void xc2_opus301_install();
 #ifdef XC2_NATIVE_AUDIO
 #include "nxrt/audio_sink.h"
@@ -53,6 +75,46 @@ extern "C" void xc2_audio301_install();
 
 namespace {
 std::span<const ModEntry> modules;
+#ifdef XC2_NATIVE_GRAPHICS
+// A process-directed signal can land on a guest worker. Only the window thread
+// may save play settings and flush the graphics backend.
+std::atomic_flag window_quit_signal;
+void note_window_quit(int) { window_quit_signal.test_and_set(std::memory_order_relaxed); }
+
+class WindowSignalHandler {
+public:
+    bool install(int number) {
+        if (sigaction(number, nullptr, &previous_) != 0) return false;
+        // A shell may intentionally ignore SIGINT for a background job across exec.
+        if (previous_.sa_handler != SIG_DFL) return true;
+        struct sigaction action{};
+        action.sa_handler = note_window_quit;
+        action.sa_flags = SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(number, &action, nullptr) != 0) return false;
+        number_ = number;
+        sigemptyset(&set_);
+        sigaddset(&set_, number);
+        sigset_t old;
+        if (pthread_sigmask(SIG_UNBLOCK, &set_, &old) != 0) return false;
+        was_blocked_ = sigismember(&old, number) == 1;
+        return true;
+    }
+
+    ~WindowSignalHandler() {
+        if (number_) {
+            if (was_blocked_) pthread_sigmask(SIG_BLOCK, &set_, nullptr);
+            sigaction(number_, &previous_, nullptr);
+        }
+    }
+
+private:
+    int number_ = 0;
+    struct sigaction previous_{};
+    sigset_t set_{};
+    bool was_blocked_ = false;
+};
+#endif
 #if defined(XC2_NATIVE_GRAPHICS) || defined(XC2_NATIVE_INPUT)
 // SVCs also run on guest workers. Only the thread that owns SDL pumps its events.
 thread_local void (*host_events)() = nullptr;
@@ -63,6 +125,10 @@ void pump_host_events() {
     const auto now = Clock::now();
     if (now < next) return;
     next = now + std::chrono::milliseconds(5);
+#ifdef XC2_NATIVE_GRAPHICS
+    if (window_quit_signal.test(std::memory_order_relaxed))
+        nxrt::play::exit_process(0, "pass", "exit requested");
+#endif
     host_events();
     if (nxrt::platform::quit_requested()) {
         NXLOG_I("boot", "Exit requested");
@@ -93,19 +159,17 @@ public:
         active_ = true;
         const auto display = nxrt::play::display();
         nxrt::platform::WindowDesc window{.title = "Xenoblade Chronicles 2"};
-        if (width > 0 && height > 0) {
-            window.width = width;
-            window.height = height;
-        } else if (display.width >= 320 && display.height >= 240) {
-            window.width = display.width;
-            window.height = display.height;
-        } else {
-            SDL_Rect bounds{};
-            if (SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &bounds) && bounds.w >= 320 && bounds.h >= 240) {
-                window.height = std::min(bounds.h, 1440);
-                window.width = static_cast<int>(int64_t{bounds.w} * window.height / bounds.h);
-            }
-        }
+        const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+        SDL_Rect bounds{}, usable{};
+        SDL_GetDisplayBounds(primary, &bounds);
+        SDL_GetDisplayUsableBounds(primary, &usable);
+        // Mode density converts coordinates to pixels. Content scale alone can
+        // represent a UI preference even on a desktop whose coordinates are pixels.
+        const auto* mode = SDL_GetDesktopDisplayMode(primary);
+        const float density = mode && mode->pixel_density > 0 ? mode->pixel_density : SDL_GetDisplayContentScale(primary);
+        const auto size = xc2::initial_window_size({width, height}, {display.width, display.height}, bounds, usable, density);
+        window.width = size.x;
+        window.height = size.y;
         if (!nxrt::platform::create_window(window)) return false;
         if (!create_device(false)) return false;
         std::string error;
@@ -220,6 +284,21 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     const char* ini = std::getenv("NXRT_INI");
     const bool loaded = nxrt::config_load_file(ini && *ini ? ini : "nxrt.ini");
     nxrt::log_init(logging);
+#ifdef XC2_NATIVE_GRAPHICS
+    WindowSignalHandler interrupt, terminate;
+    if (windowed) {
+        // Install before any SDL subsystem starts. SDL leaves existing handlers alone.
+        window_quit_signal.clear(std::memory_order_relaxed);
+        if (!interrupt.install(SIGINT) || !terminate.install(SIGTERM)) {
+            NXLOG_E("boot", "Cannot install window quit signal handlers");
+            return 1;
+        }
+    } else {
+        // The headless graphics path has no event pump. An SDL audio device
+        // must not divert terminal signals into an unread SDL event queue.
+        SDL_SetHintWithPriority(SDL_HINT_NO_SIGNAL_HANDLERS, "1", SDL_HINT_OVERRIDE);
+    }
+#endif
     NXLOG_I("config", "%s: %s", nxrt::config_file_path().c_str(), loaded ? "loaded" : "using defaults");
     if (!nxrt::config_has("nvn", "gob_switch1")) nxrt::config_set("nvn", "gob_switch1", "1");
     if (!nxrt::config_has("process", "program_id")) nxrt::config_set("process", "program_id", "0x0100E95004038000");
