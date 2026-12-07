@@ -193,7 +193,7 @@ if(NXRT_BUILD_GRAPHICS)
     add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_present_pass.cpp" "${runtime_tests}/gfx/test_nvn_scene_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_pool_import.cpp" "${runtime_tests}/gfx/test_nvn_bind_plan.cpp"
-        "${runtime_tests}/gfx/test_nvn_dlss.cpp")
+        "${runtime_tests}/gfx/test_nvn_dlss.cpp" quad_visibility.cpp)
     target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
     target_link_libraries(nxrt_graphics_tests PRIVATE nxrt_graphics)
     add_executable(xc2_staged_pool_test staged_pool.cpp)
@@ -209,6 +209,8 @@ if(NXRT_BUILD_GRAPHICS)
     add_test(NAME nvn_mask_clear COMMAND nxrt_graphics_tests gfx_nvn_mask_clear)
     add_test(NAME nvn_present_pass COMMAND nxrt_graphics_tests gfx_nvn_present_pass)
     add_test(NAME nvn_scene_clear COMMAND nxrt_graphics_tests gfx_nvn_scene_clear)
+    add_test(NAME nvn_quad_visibility COMMAND nxrt_graphics_tests gfx_nvn_quad_visibility)
+    set_tests_properties(nvn_quad_visibility PROPERTIES ENVIRONMENT "NXRT_NVN_QUAD_SPLIT=4" TIMEOUT 90)
     add_test(NAME nvn_taau_output_region COMMAND nxrt_graphics_tests gfx_nvn_dlss.output_region_follows_the_network_size_and_base)
     add_test(NAME nvn_taau_inputs COMMAND nxrt_graphics_tests gfx_nvn_dlss.only_transitions_temporal_inputs_that_are_used)
     set_tests_properties(nvn_present_pass nvn_mask_clear nvn_scene_clear nvn_taau_output_region nvn_taau_inputs PROPERTIES TIMEOUT 90)

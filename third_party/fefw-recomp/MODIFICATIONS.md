@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Measure read-only visibility boxes using their original triangles and keep isolated converted draws inside the active rendering pass. Subdivided color and depth draws use the same query, early-depth and profiling paths as other indexed draws.
+
 - 2026-12-07: Set the dynamic vertex stride when binding subdivided quad grids. This restores coverage for guest occlusion boxes and the actors they control on MoltenVK.
 
 - 2026-12-07: Allocate pass-timing queries in small pools shared by four submission slots. This keeps each Metal counter sample buffer within its limit and retains hardware timestamps during GPU profiling.

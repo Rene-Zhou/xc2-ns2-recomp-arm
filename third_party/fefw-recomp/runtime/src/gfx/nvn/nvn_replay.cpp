@@ -620,7 +620,8 @@ void draw_occ_frame_begin(VkCommandBuffer cb) {
     NXLOG_I(kTag, "draw_occ: query window reset on command buffer %p", static_cast<void*>(cb));
 }
 bool draw_occ_begin(uint32_t* q) {
-    if (!g_docc_on || !g_trace || !F || g_docc_pool == VK_NULL_HANDLE || g_docc_used >= kDrawOccMax) return false;
+    if (!g_docc_on || !g_trace || !F || g_docc_pool == VK_NULL_HANDLE || g_docc_used >= kDrawOccMax ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0) return false;
     *q = g_docc_used++;
     vkCmdBeginQuery(F->cb, g_docc_pool, *q, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     return true;
@@ -5630,6 +5631,10 @@ int quad_split_n() {
 // Does this QUADS draw qualify? Counted once per program so the log names the shaders the split would touch.
 bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
     if (mode != NVN_DRAW_PRIMITIVE_QUADS) return false;
+    // A read-only visibility box should count samples from the guest triangles.
+    // Color and depth-writing cloud surfaces still need their interpolated grid.
+    if ((g_occ_active >= 0 || g_occ_single_draw >= 0) && P.ncolor == 0 && !g_prog_writes &&
+        !g_xfb_active && !S.ds.stencil_test && !effective_depth(P).write) return false;
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) return false;
     const uint32_t quads = count / 4;
@@ -5655,24 +5660,24 @@ bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
 // 1-quad 40,000-unit horizontal raymarch/depth sheets (vs 818474df / vs 34fe41df) as huge QUADS spanning w=0; without subdivision,
 // AMD's triangle interpolator warps screen UV by +/-4..10 px across the sheet and jumps wildly on 1-ULP camera changes, creating
 // dark silhouette ghosts next to railings/objects. For 1..3 quads, we also require varying corner Z so 2D screen-space quads
-// (constant z=0.5) are left untouched. corner holds the 4 * quads vertex numbers, base vertex already added. False: draw as usual.
+// (constant z=0.5) are left untouched. corner holds the 4 * quads vertex numbers, base vertex already added. A zero index count selects the original geometry.
 struct QuadSplitGrid {
     std::vector<uint8_t> verts;
     std::vector<uint32_t> idx;
 };
 std::unordered_map<uint64_t, QuadSplitGrid> g_qs_grids;
 
-bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32_t base_instance) {
+uint32_t bind_quad_split_grid(uint32_t quads, const std::vector<uint32_t>& corner) {
     const int split = quad_split_n();
-    if (!split || quads < 1 || quads > 16 || corner.size() < size_t(quads) * 4) return false;
-    if (!S.attr_count || !S.stage[kVertex]) return false;
+    if (!split || quads < 1 || quads > 16 || corner.size() < size_t(quads) * 4) return 0;
+    if (!S.attr_count || !S.stage[kVertex]) return 0;
     const VertexAttribInfo& at = S.attr[0];
-    if (at.format != 0x22 || at.stream < 0 || at.stream >= 16) return false;   // 0x22 = R32G32B32_SFLOAT: a bare position
+    if (at.format != 0x22 || at.stream < 0 || at.stream >= 16) return 0;   // 0x22 = R32G32B32_SFLOAT: a bare position
     const VertexStreamInfo& si = S.stream[at.stream];
     const GState::Bind& vb = S.vtx[at.stream];
-    if (si.divisor || si.stride < at.relative_offset + 12) return false;
+    if (si.divisor || si.stride < at.relative_offset + 12) return 0;
     const uint8_t* base = vb.addr ? static_cast<const uint8_t*>(host_ptr(vb.addr)) : nullptr;
-    if (!base) return false;
+    if (!base) return 0;
     const size_t stride = static_cast<size_t>(si.stride);
     // For 1..3 quads, skip flat screen-space quads (constant Z across all 4 corners, e.g. z=0.5 NDC quads).
     if (quads < 4) {
@@ -5685,7 +5690,7 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
                 if (std::fabs(cj[2] - c0[2]) > 1e-4f) { has_3d_z = true; break; }
             }
         }
-        if (!has_3d_z) return false;
+        if (!has_3d_z) return 0;
     }
     const uint32_t g = uint32_t(split) + 1, nv = quads * g * g, ni = quads * uint32_t(split) * uint32_t(split) * 6;
     // The key covers everything the grid depends on: the grid size, the stream layout and the corner positions themselves.
@@ -5735,7 +5740,7 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
     const QuadSplitGrid& grid = found->second;
     UploadAlloc vbuf = F->upload(uint64_t(grid.verts.size()), 16);
     UploadAlloc ibuf = F->upload(uint64_t(grid.idx.size()) * 4, 4);
-    if (!vbuf || !ibuf) return false;
+    if (!vbuf || !ibuf) return 0;
     std::memcpy(vbuf.ptr, grid.verts.data(), grid.verts.size());
     std::memcpy(ibuf.ptr, grid.idx.data(), grid.idx.size() * 4);
     // The replay pipeline uses dynamic binding strides for generated grids too.
@@ -5745,11 +5750,10 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
                             &vbuf.offset, &grid_size, &grid_stride);
     if (at.stream < 16) { g_bound_vb[at.stream].valid = false; g_vb_dirty_mask |= static_cast<uint16_t>(1u << at.stream); }
     bind_index_buffer_cached(ibuf.buffer, ibuf.offset, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(F->cb, ni, 1, 0, 0, base_instance);
     g_dirty |= kVb;   // the next draw binds the game's own vertex buffers again
     static int told = 0;
     if (told < 8) { ++told; NXLOG_I(kTag, "quad_split: %u quads into %u triangles (n = %d)", quads, ni / 3, split); }
-    return true;
+    return ni;
 }
 
 std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vector<uint32_t>& in) {
@@ -5974,7 +5978,6 @@ void do_draw_arrays(const P_DrawArrays& p) {
     if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, false);
-    quad_split_candidate(p.mode, p.count, std::max<uint32_t>(1, p.instance_count));   // [nvn] quad_split: does this draw qualify?
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
     if (conv == PrimConversion::None) {
@@ -5991,12 +5994,12 @@ void do_draw_arrays(const P_DrawArrays& p) {
         // QUADS / QUAD_STRIP / POLYGON / LINE_LOOP: generate an index buffer
         std::vector<uint32_t> in(p.count);
         for (uint32_t k = 0; k < p.count; ++k) in[k] = p.first + k;
-        if (conv == PrimConversion::Quads && quad_split_candidate(p.mode, p.count, inst) &&
-            quad_split_draw(p.count / 4, in, p.base_instance)) return;   // [nvn] quad_split
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty()) return;
-        if (!bind_u32_indices(idx)) return;
-        const uint32_t n = static_cast<uint32_t>(idx.size());
+        uint32_t n = quad_split_candidate(p.mode, p.count, inst) ? bind_quad_split_grid(p.count / 4, in) : 0;
+        if (!n) {
+            const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
+            if (idx.empty() || !bind_u32_indices(idx)) return;
+            n = static_cast<uint32_t>(idx.size());
+        }
         auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, 0, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
@@ -6214,17 +6217,21 @@ void do_draw_elements(const P_DrawElements& p) {
             else std::memcpy(&v, src + i * 4, 4);
             in[i] = v;
         }
-        if (conv == PrimConversion::Quads && quad_split_candidate(p.mode, p.count, std::max<uint32_t>(1, p.instance_count))) {   // [nvn] quad_split: qualifies?
+        uint32_t n = 0;
+        const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
+        int32_t base_vertex = p.base_vertex;
+        if (quad_split_candidate(p.mode, p.count, inst)) {
             std::vector<uint32_t> corner(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(in.size(), 64)));
             for (uint32_t& v : corner) v += static_cast<uint32_t>(p.base_vertex);
-            if (quad_split_draw(static_cast<uint32_t>(in.size() / 4), corner, p.base_instance)) return;
+            n = bind_quad_split_grid(p.count / 4, corner);
+            if (n) base_vertex = 0;
         }
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty()) return;
-        if (!bind_u32_indices(idx)) return;
-        const uint32_t n = static_cast<uint32_t>(idx.size());
-        const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, p.base_vertex, p.base_instance); };
+        if (!n) {
+            const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
+            if (idx.empty() || !bind_u32_indices(idx)) return;
+            n = static_cast<uint32_t>(idx.size());
+        }
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
@@ -7486,7 +7493,7 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
     return false;
 }
 
-// Most visibility boxes have exactly one native draw between reset and report.
+// Most visibility boxes have exactly one direct draw between reset and report.
 // Starting and ending the query around that draw lets neighboring boxes share
 // their depth tiles. Multi-draw windows and nested lists keep the outer query.
 bool single_draw_occlusion_window(RecordReader look) {
@@ -7496,8 +7503,6 @@ bool single_draw_occlusion_window(RecordReader look) {
         if (op < Op::DrawArrays || op == Op::PushConstants || op == Op::PushDebugGroup || op == Op::PopDebugGroup) continue;
         if (op == Op::ReportCounter) return draw && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED;
         if (draw || (op != Op::DrawArrays && op != Op::DrawElements)) return false;
-        const auto mode = op == Op::DrawArrays ? look.payload<P_DrawArrays>().mode : look.payload<P_DrawElements>().mode;
-        if (prim_conversion(static_cast<int>(mode)) != PrimConversion::None) return false;
         draw = true;
     }
     return false;
