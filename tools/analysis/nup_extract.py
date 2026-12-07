@@ -21,21 +21,27 @@ only is what made an earlier pass report that the nup carried no exefs at all.
     python tools\\analysis\\nup_extract.py --nup FILE --pkg 7 --out DIR [--only bf2.arh] [--max-gb N]
 
 --verify checks every extent (offset + stored inside the file) and every SHA-256, so a truncated
-or bit-rotted archive is caught before the game is blamed. zstandard is imported only where it is
-needed, so --list and --files work on a machine without it.
+or bit-rotted archive is caught before the game is blamed. The zstd backend is loaded only for compressed files.
 """
+import os
+import sys
+
+# Direct script execution puts the sibling dis.py ahead of the standard library.
+if (__name__ == '__main__' and sys.path
+        and os.path.realpath(sys.path[0]) == os.path.dirname(os.path.realpath(__file__))):
+    sys.path.pop(0)
+
 import argparse
 import hashlib
-import os
 import struct
-import sys
+import tempfile
 import time
+from contextlib import suppress
 
 CHUNK = 8 << 20
 
 
-def load(path):
-    f = open(path, "rb")
+def load(f):
     sb = f.read(0x80)
     if sb[:4] != b"NUP\x01":
         sys.exit("not a .nup: %r" % sb[:4])
@@ -108,47 +114,91 @@ def walk(m, d, prefix, out, only):
             out.append((p, size, off, codec, stored, digest))
 
 
-def sha_region(f, off, stored):
-    """SHA-256 over `stored` bytes at `off`, streamed."""
-    h = hashlib.sha256()
-    f.seek(off)
+def extent_chunks(f, stored):
     left = stored
     while left:
-        b = f.read(min(CHUNK, left))
-        if not b:
-            return None
-        h.update(b)
-        left -= len(b)
-    return h.digest()
+        block = f.read(min(CHUNK, left))
+        if not block:
+            raise ValueError("short read")
+        left -= len(block)
+        yield block
 
 
-def verify_file(f, size, off, codec, stored, digest):
-    """(ok, note): extent, then the SHA-256 of the decompressed content."""
+def slices(block, limit):
+    view = memoryview(block)
+    for start in range(0, len(view), limit):
+        yield view[start:start + limit]
+
+
+def zstd_chunks(chunks):
+    try:
+        from compression import zstd
+    except ImportError:
+        try:
+            import zstandard as zstd
+        except ImportError:
+            sys.exit("Compressed .nup files require compression.zstd (Python 3.14+) "
+                     "or zstandard. Install it with: python3 -m pip install zstandard")
+        decoder = zstd.ZstdDecompressor().decompressobj()
+        # decompressobj has no output limit. Each 3-byte zstd block header
+        # can introduce up to 128 KiB of output (RFC 8878 section 3.1.1.2).
+        # Allow for one partially buffered block from the preceding call.
+        feed_size = max(1, (CHUNK // (128 << 10) - 1) * 3)
+        chunks = (piece for block in chunks for piece in slices(block, feed_size))
+        limit_output = False
+    else:
+        decoder = zstd.ZstdDecompressor()
+        limit_output = True
+
+    try:
+        for block in chunks:
+            if decoder.eof:
+                raise ValueError("trailing data after zstd frame")
+            if limit_output:
+                yield decoder.decompress(block, max_length=CHUNK)
+                while not decoder.eof and not decoder.needs_input:
+                    yield decoder.decompress(b"", max_length=CHUNK)
+            else:
+                yield from slices(decoder.decompress(block), CHUNK)
+            if decoder.unused_data:
+                raise ValueError("trailing data after zstd frame")
+    except zstd.ZstdError as e:
+        raise ValueError("zstd: %s" % e) from e
+    if not decoder.eof:
+        raise ValueError("truncated zstd frame")
+
+
+def verify_file(f, size, off, codec, stored, digest, output=None):
+    """Verify one extent and optionally copy its decoded bytes to a staging file."""
     total = os.fstat(f.fileno()).st_size
     if off + stored > total:
         return False, "extent runs past the end (%d + %d > %d)" % (off, stored, total)
-    if codec == 0:
-        if stored != size:
-            return False, "stored %d != size %d for a stored record" % (stored, size)
-        got = sha_region(f, off, stored)
-        if got is None:
-            return False, "short read"
-        return (got == digest), ("ok" if got == digest else "sha256 %s != %s" % (got.hex()[:16], digest.hex()[:16]))
+    f.seek(off)
+    chunks = extent_chunks(f, stored)
     if codec == 1:
-        import zstandard
-        f.seek(off)
-        blob = f.read(stored)
-        if len(blob) != stored:
-            return False, "short read"
-        try:
-            data = zstandard.ZstdDecompressor().decompress(blob, max_output_size=size or 0)
-        except Exception as e:
-            return False, "zstd: %s" % e
-        if size and len(data) != size:
-            return False, "inflated %d != size %d" % (len(data), size)
-        got = hashlib.sha256(data).digest()
-        return (got == digest), ("ok" if got == digest else "sha256 %s != %s" % (got.hex()[:16], digest.hex()[:16]))
-    return False, "unknown codec %d" % codec
+        chunks = zstd_chunks(chunks)
+    elif codec != 0:
+        return False, "unknown codec %d" % codec
+    elif stored != size:
+        return False, "stored %d != size %d for a stored record" % (stored, size)
+
+    h = hashlib.sha256()
+    count = 0
+    try:
+        for block in chunks:
+            count += len(block)
+            if count > size:
+                return False, "decoded data exceeds size %d" % size
+            h.update(block)
+            if output is not None:
+                output.write(block)
+    except ValueError as e:
+        return False, str(e)
+    if count != size:
+        return False, "decoded %d != size %d" % (count, size)
+    if h.digest() != digest:
+        return False, "sha256 %s != %s" % (h.hexdigest()[:16], digest.hex()[:16])
+    return True, "ok"
 
 
 def main():
@@ -163,7 +213,11 @@ def main():
     ap.add_argument('--verify', action='store_true')
     ap.add_argument('--max-gb', type=float, default=0.0)
     a = ap.parse_args()
-    m = load(a.nup)
+    with open(a.nup, 'rb') as f:
+        return run(a, load(f))
+
+
+def run(a, m):
     if a.list or (a.pkg < 0 and not a.verify and a.files is None):
         print("%-4s %-5s %-14s %-14s %8s %10s %10s" % ("pkg", "kind", "title id", "dirs", "files", "GB", "version"))
         for i in range(m['pkgs']):
@@ -222,39 +276,22 @@ def main():
     f = m['f']
     done = 0
     t0 = time.time()
-    dec = None
     for p, size, off, codec, stored, digest in out:
         dst = os.path.join(a.out, p.replace('/', os.sep))
         if os.path.exists(dst) and os.path.getsize(dst) == size:
             done += size
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        f.seek(off)
-        if codec == 1:
-            if dec is None:
-                import zstandard
-                dec = zstandard.ZstdDecompressor()
-            raw = f.read(stored)
-            data = dec.decompress(raw, max_output_size=size if size else 0)
-            if size and len(data) != size:
-                sys.exit("size mismatch at %s: %d != %d" % (p, len(data), size))
-            if hashlib.sha256(data).digest() != digest:
-                sys.exit("sha256 mismatch at %s" % p)
-            with open(dst, 'wb') as g:
-                g.write(data)
-        else:
-            h = hashlib.sha256()
-            left = size
-            with open(dst, 'wb') as g:
-                while left:
-                    b = f.read(min(CHUNK, left))
-                    if not b:
-                        sys.exit("short read at %s" % p)
-                    h.update(b)
-                    g.write(b)
-                    left -= len(b)
-            if h.digest() != digest:
-                sys.exit("sha256 mismatch at %s" % p)
+        tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(dst), delete=False)
+        try:
+            with tmp:
+                good, note = verify_file(f, size, off, codec, stored, digest, tmp)
+                if not good:
+                    sys.exit("%s: %s" % (p, note))
+            os.replace(tmp.name, dst)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp.name)
         done += size
         if a.max_gb and done >= a.max_gb * 1e9:
             print("  stop at %.2f GB (--max-gb)" % (done / 1e9))

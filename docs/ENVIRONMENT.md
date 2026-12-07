@@ -49,7 +49,7 @@ export VK_LOADER_DEBUG=error,warn
 |---|---|
 | `lz4`, `capstone` | `nxrecomp` NSO/jump-table lifting (`pip install -r _deps/xc2_nxrecomp-src/recomp/requirements.txt`) |
 | `ziglang==0.14.1` | Synthetic AArch64 ELF test fixture in `xc2/tests/lift` (`zig cc`) |
-| `zstandard` | Compressed `.nup` extraction (`tools/analysis/nup_extract.py`) |
+| `zstandard` (Python 3.13 and earlier) | Verify or extract compressed `.nup` files with `tools/analysis/nup_extract.py`. Python 3.14+ uses the built-in `compression.zstd`. |
 | `torch`, `transformers`, `av` | Optional local ASR subtitle tools (`tools/voice/`; see [VOICE-SUBTITLES.md](VOICE-SUBTITLES.md)) |
 
 ---
