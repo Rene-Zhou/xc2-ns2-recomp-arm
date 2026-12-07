@@ -51,6 +51,8 @@ constexpr size_t kStageBytes = sizeof(const ShaderInfo*) * 3;
 constexpr size_t kRestBytes = offsetof(GraphicsKey, tess) - kStageBytes;   // the tessellation stages are not recorded (tessellated keys never are)
 static_assert(offsetof(GraphicsKey, stage) == 0, "the shader pointers come first in GraphicsKey");
 static_assert(offsetof(GraphicsKey, color_format) == kStageBytes, "the plain key bytes follow the shader pointers");
+static_assert(offsetof(GraphicsKey, tess) == ((offsetof(GraphicsKey, single_mip_lod) + 1 + alignof(void*) - 1) & ~(alignof(void*) - 1)),
+              "volume_layer occupies former zeroed padding in keys2 files");
 constexpr size_t kMaxRecords = 400000;
 
 struct Rec {
@@ -135,6 +137,7 @@ bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl) {
         if (!k.stage[i]) return false;
     }
     std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
+    if (k.volume_layer > 1 || (k.volume_layer && !device().features().vertex_layer_ext)) return false;
     k.uint_samplers = r.uint_samplers;
     const ShaderInfo* st6[6] = {k.stage[0], k.stage[1], k.stage[2], nullptr, nullptr, nullptr};
     pl = prog_layout(st6);

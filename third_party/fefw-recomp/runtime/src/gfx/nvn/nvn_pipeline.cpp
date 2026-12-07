@@ -558,20 +558,28 @@ static std::vector<SpvOutputSlot> missing_outputs(const ShaderInfo* producer, co
 // consumer reads and the producer lacks (and for geometry shaders, with its input primitive execution mode rewritten to match `gs_topo`).
 // Null on a Vulkan error.
 static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderInfo* consumer, const std::vector<SpvIntSlot>& ints = {},
-                                      uint32_t gs_topo = 0xffu) {
+                                      uint32_t gs_topo = 0xffu, bool volume_layer = false) {
     const std::vector<SpvOutputSlot> missing = missing_outputs(producer, consumer);
     const bool check_gs = producer->stage == ShaderStage::Geometry && gs_topo != 0xffu;
-    if (missing.empty() && ints.empty() && !check_gs) return shader_module(producer);
+    if (missing.empty() && ints.empty() && !check_gs && !volume_layer) return shader_module(producer);
     std::vector<uint32_t> id;
     for (const SpvOutputSlot& m : missing) id.push_back(m.location * 4 + static_cast<uint32_t>(m.type));
     for (const SpvIntSlot& n : ints) id.push_back(0x80000000u | (n.location * 2 + (n.is_signed ? 1u : 0u)));
     if (check_gs) id.push_back(0x40000000u | gs_topo);
+    if (volume_layer) id.push_back(0x20000000u);
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_variants.find({producer, id});
     if (it != g_variants.end()) return it->second;
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> base_words;
     const std::vector<uint32_t>* words = &producer->spirv;
+    if (volume_layer) {
+        if (!device().features().vertex_layer_ext || !spirv_instance_layer(*words, base_words)) {
+            g_variants[{producer, id}] = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        words = &base_words;
+    }
     bool gs_patched = false;
     if (check_gs) {
         std::vector<uint32_t> topo_words;
@@ -594,7 +602,7 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
         words = &base_words;
     }
     if (missing.empty()) {
-        m = (gs_patched || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
+        m = (gs_patched || volume_layer || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
         g_variants[{producer, id}] = m;
         return m;
     }
@@ -606,7 +614,7 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
         NXLOG_D(kTag, "%s: %zu outputs added for the next stage%s", producer->hash.c_str(), missing.size(), pass ? " (copied from the input vertices)" : "");
     } else {
         NXLOG_W(kTag, "%s: the %zu varyings the next stage reads could not be added; the unpatched module is used", producer->hash.c_str(), missing.size());
-        m = (gs_patched || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
+        m = (gs_patched || volume_layer || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
     }
     g_variants[{producer, id}] = m;
     return m;
@@ -653,7 +661,25 @@ bool early_fragment_tests_active() {
     return on;
 }
 
+bool readonly_depth_early_enabled() {
+#ifdef __APPLE__
+    static const bool enabled = config_get_bool("nvn", "readonly_depth_early", true);
+    return enabled && device().properties().vendorID == 0x106b;
+#else
+    return false;
+#endif
+}
+
 uint64_t prog_layout_gen() { return g_layout_gen.load(std::memory_order_relaxed); }
+
+bool single_mip_lod_enabled() {
+#ifdef __APPLE__
+    static const bool enabled = config_get_bool("nvn", "single_mip_lod", true);
+    return enabled && device().properties().vendorID == 0x106b;
+#else
+    return false;
+#endif
+}
 
 const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     LayoutKey key;
@@ -948,7 +974,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         }
     }
 
-    if (!want_prune && !want_uint_smp && !uint_outputs) {
+    // Persisted keys can originate on another GPU or before a shader was reloaded.
+    const bool early_depth = key.readonly_depth_test && fs->readonly_depth_mode && readonly_depth_early_enabled() && !key.sdr_tone_map;
+    const bool lod_zero = key.single_mip_lod && fs->single_mip_bindings && single_mip_lod_enabled();
+    if (!want_prune && !want_uint_smp && !uint_outputs && !early_depth && !lod_zero) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -961,6 +990,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
                            (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
+    if (early_depth) id.push_back(0x70000000u);
+    if (lod_zero) id.push_back(0x80000000u);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
     if (uint_outputs) id.push_back(0x60000000u | uint_outputs);
     if (want_uint_smp) {
@@ -976,9 +1007,16 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     if (auto it = g_variants.find({fs, id}); it != g_variants.end()) return it->second;
 
-    std::vector<uint32_t> cur = fs->spirv;
+    std::vector<uint32_t> cur;
+    if (lod_zero) fs->use_explicit_lod_zero(cur);
+    else cur = fs->spirv;
     std::vector<uint32_t> tmp;
-    bool changed = false;
+    bool changed = lod_zero;
+    if (early_depth) {
+        const uint32_t at = fs->readonly_depth_mode, entry = cur[at + 1];
+        cur.insert(cur.begin() + at, {(3u << 16) | 16u, entry, 9u});  // OpExecutionMode EarlyFragmentTests
+        changed = true;
+    }
     if (key.no_out) {
         if (spirv_outputs_to_private(cur, tmp, 0)) { cur = std::move(tmp); changed = true; }
     } else if (want_prune) {
@@ -1029,7 +1067,8 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
             continue;
         }
         VkShaderModule m = (i == 2) ? producer_module(key.stage[2], (i == feeder && key.stage[1]) ? key.stage[1] : nullptr, {}, key.topology)
-                           : (i == feeder && key.stage[1]) ? producer_module(key.stage[i], key.stage[1], i == 0 ? int_slots : std::vector<SpvIntSlot>())
+                           : (i == feeder && key.stage[1]) ? producer_module(key.stage[i], key.stage[1], i == 0 ? int_slots : std::vector<SpvIntSlot>(),
+                                                                            0xffu, i == 0 && key.volume_layer)
                            : (i == 0 && !int_slots.empty()) ? producer_module(key.stage[i], nullptr, int_slots)
                            : (i == 1)                    ? fragment_module(key)
                                                          : shader_module(key.stage[i]);

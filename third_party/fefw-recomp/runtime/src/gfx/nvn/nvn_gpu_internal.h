@@ -37,9 +37,11 @@ VkDevice vkdev();
 
 struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
+    std::atomic<uint64_t> merged_indexed_draws{0};   // guest draw calls eliminated by joining adjacent index ranges
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
+    std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
 Counters& counters();
 Counters* counters_if();   // null before the GPU is up
@@ -50,6 +52,7 @@ std::string unsupported_report();
 // Hands the submissions recorded so far to the GPU ([nvn] submit_batch keeps them back). Call before a queue operation that must come after
 // them: the present, sparse binds.
 void submit_recorded();
+bool has_recorded_submissions();
 // The present: with [nvn] submit_batch = frame, the batch goes in the present's own vkQueueSubmit2 (one kernel submission a frame).
 // true: p is filled (cmds holds its command buffers); call present_batch_done(p) after Renderer::end_frame(p). false: the batch is
 // submitted already (submit_recorded), call end_frame without a prefix.
@@ -303,17 +306,29 @@ VkFormat tex_vk_format(Texture* t);
 VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
+bool single_mip_view(Texture* t, const TextureViewInfo* view);
+bool single_mip_sampler(const SamplerInfo& s);
 uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
+bool tex_copy_attachment_ok(Texture* t);
 bool tex_copy_source_ok(Texture* t);   // the image exists, holds content, is single-sampled and can be a copy source
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
+bool tex_needs_rg_copy(Texture* t, const ViewRequest& req);
+void tex_prepare_rg_copy(Texture* t, Frame& f);
+VkImageView tex_rg_copy_view(Texture* t, const ViewRequest& req);
+void replay_sample_view_changed();
 // Single-level, single-layer (or all layers when layer_count > 1) view for use as an attachment.
 VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format, bool keep_format = false);
 // The format colour attachments of this texture are rendered through (integer 32-bit formats as their float alias).
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_format = false);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
+enum class StorageImageUsage { Unsupported, Ready, NeedsUpgrade };
+// First storage use creates a storage-capable image directly; existing aliases share its current usages.
+StorageImageUsage tex_storage_usage(Texture* t);
+// Outside rendering: preserve current contents and views in flight while adding storage usage.
+bool tex_require_storage(Texture* t, Frame& f);
 // The image was created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (can be sampled in-place while bound as a colour attachment).
 bool tex_has_feedback_loop(Texture* t);
 VkFormat tex_storage_format(Texture* t, VkFormat requested);   // the view format a storage binding uses: the UNORM partner of an sRGB image

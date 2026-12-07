@@ -31,3 +31,15 @@ FetchContent_Declare(xc2_nxrecomp URL "${_url}" "${_url}?fetch=${XC2_NXRECOMP_FE
     PATCH_COMMAND "${XC2_PATCH}" -p1 -i "${_xc2_repo}/tools/lifter/patches/0003-native-arm64-build.patch")
 FetchContent_MakeAvailable(xc2_nxrecomp)
 include("${xc2_nxrecomp_SOURCE_DIR}/recomp/cmake/NxRecomp.cmake")
+
+# Apply these settings to the generated C++ only. The pinned SDK puts -O1
+# after the toolchain flags, including in already-populated build directories.
+function(xc2_configure_lifted_target target)
+    get_target_property(flags "${target}" COMPILE_OPTIONS)
+    list(TRANSFORM flags REPLACE "^-O1$" "$<$<CONFIG:>:-O1>")
+    set_property(TARGET "${target}" PROPERTY COMPILE_OPTIONS "${flags}")
+    get_filename_component(recomp_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    target_compile_definitions("${target}" PRIVATE NXRT_LIFT_INLINE_INDIRECT)
+    target_compile_options("${target}" PRIVATE
+        -include "${recomp_dir}/../../third_party/fefw-recomp/runtime/include/nxrt/flat_dispatch.h")
+endfunction()

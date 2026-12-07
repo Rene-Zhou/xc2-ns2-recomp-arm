@@ -57,12 +57,17 @@ struct TexGpu {
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
     bool float_tried = false;                           // tex_promote_float could not make the float16 image
     gfx::Image img;                                     // the image; created without a view (views are cached below)
+    gfx::Image rg_copy;                                 // optional RG8 sampled snapshot of a CPU-uploaded RGBA8 image
+    VkDeviceSize rg_bytes = 0;
+    bool rg_disabled = false;
     const FormatInfo* fmt = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;              // the image format: the NVN one, its fallback, or BC7 for ASTC
     VkImageType type = VK_IMAGE_TYPE_2D;
     VkExtent3D base = {1, 1, 1};                        // level 0 extent (depth for 3D images)
     uint32_t levels = 1, layers = 1;
     VkImageUsageFlags usage = 0;
+    bool extended_usage = false;  // an sRGB image may use its UNORM view for storage
+    bool storage_deferred = false;  // upgrade this image if a shader binds it for image load/store
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
     bool failed = false;                                // no image: the texture is not usable on the GPU (logged once)
@@ -125,6 +130,14 @@ Texture::~Texture() {
 
 namespace gpu {
 namespace {
+
+VkDeviceSize g_rg_bytes = 0;   // render thread; includes disabled snapshots until their owner retires
+constexpr VkDeviceSize kRgBudget = 16u << 20;
+
+void disable_rg_copy(TexGpu& g) {
+    if (g.rg_copy && !g.rg_disabled) replay_sample_view_changed();
+    g.rg_disabled = true;
+}
 
 constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
@@ -345,6 +358,13 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     d.array_layers = s.layers;
     d.usage = usage;
     d.flags = flags;
+    // These mutable formats only admit the native and its sRGB/linear partner
+    // in format_view_ok(). With both listed, MoltenVK can keep the losslessly
+    // compressed Metal layout while supporting both views and storage writes.
+    if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+        (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+         fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB))
+        d.alternate_view_format = srgb_partner(fmt);
     d.samples = static_cast<VkSampleCountFlagBits>(s.samples);
     d.create_view = false;
     d.name = "nvn texture";
@@ -566,8 +586,10 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 
 // ---- creation -------------------------------------------------------------------------------------------------------------
+enum class FirstUse { General, Storage };
+
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
-TexGpu* create_texture_gpu(Texture* t, float want_scale) {
+TexGpu* create_texture_gpu(Texture* t, float want_scale, FirstUse use) {
     auto* g = new TexGpu();
     { std::lock_guard<std::mutex> lk(g_live_mu); g_live_set.insert(g); }
     g_gauge_textures_live.add(1);
@@ -684,7 +706,18 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
             NXLOG_W(kTag, "texture %u (%s, image flag set): the GPU refuses storage usage with the other usages (flags 0x%x, usage 0x%x)", t->id, t->fmt ? t->fmt->name : "?",
                     static_cast<unsigned>(flags), static_cast<unsigned>(usage));
     }
+    // Metal ShaderWrite can preclude lossless texture compression. An ordinary 2D
+    // target can gain storage usage later with one same-format image copy. Keep
+    // the eager allocation for declared storage, mutable views and complex images.
+    constexpr VkImageUsageFlags upgrade_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (use != FirstUse::Storage && device().properties().vendorID == 0x106b && flags == 0 && (usage & upgrade_usage) == upgrade_usage &&
+        t->b.target == NVN_TEXTURE_TARGET_2D && !t->is_display && !t->vpool && !(t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) &&
+        s.levels == 1 && s.layers == 1 && s.samples == 1 && !g->promoted && !g->transcoded) {
+        g->storage_deferred = true;
+        usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     g->usage = usage;
+    g->extended_usage = (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;
     // [nvn] log_textures = 1: every image the game creates, with the size and the flags it asked for. The resolution work
     // needs the classification (output-sized post/UI vs scene vs half-size effect) from data, not from a guess.
     if (nxrt::config_get_bool("nvn", "log_textures", false))
@@ -717,7 +750,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
 }
 
 // The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
-TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
+TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f, FirstUse use = FirstUse::General) {
     if (!t || !active()) return nullptr;
     if (t->gpu) return t->gpu->failed ? nullptr : t->gpu;
     if (Ref<Texture> alias = texture_registry_find_alias(t)) {
@@ -726,6 +759,7 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // the same bytes under another texture object: one image (the object rendered to and the one that is sampled are not the same
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
+            disable_rg_copy(*ag);
             ++ag->refs;
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
@@ -734,7 +768,7 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
         }
     }
     NXFT_MIN("tex.create", 30000);
-    TexGpu* g = create_texture_gpu(t, want_scale);
+    TexGpu* g = create_texture_gpu(t, want_scale, use);
     return g->failed ? nullptr : g;
 }
 
@@ -1602,6 +1636,25 @@ float tex_scale_wanted(Texture* t) {
     return attachment_scale(*t);
 }
 
+// The old image and its descriptor views remain alive for previously recorded work.
+static void install_image(Texture* t, TexGpu& gpu, const gfx::Image& ni, VkExtent3D extent, VkImageLayout layout) {
+    disable_rg_copy(gpu);
+    gfx::Image old = gpu.img;
+    std::vector<VkImageView> views;
+    for (auto& kv : gpu.views) views.push_back(kv.second);
+    gpu.views.clear();
+    gpu.last_view = VK_NULL_HANDLE;
+    gpu.last_req_valid = false;
+    defer_destroy([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    gpu.img = ni;
+    gpu.base = extent;
+    gpu.layout = layout;
+    pool_texture_remade(t);
+}
+
 // Puts `ni` (shape s, format nf) in place of the texture's image, the content blitted over when the formats allow it. The old image and its
 // views are destroyed after the frames that use them.
 static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gfx::Image& ni, VkFormat nf) {
@@ -1632,20 +1685,7 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
                        regions.data(), filter);
         nl = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     }
-    gfx::Image old = g->img;
-    std::vector<VkImageView> views;
-    for (auto& kv : g->views) views.push_back(kv.second);
-    g->views.clear();
-    g->last_view = VK_NULL_HANDLE;
-    g->last_req_valid = false;
-    defer_destroy([old, views]() mutable {
-        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
-        device().destroy_image(old);
-    });
-    g->img = ni;
-    g->base = s.base;
-    g->layout = nl;
-    pool_texture_remade(t);
+    install_image(t, *g, ni, s.base, nl);
 }
 
 // Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
@@ -1662,7 +1702,8 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     }
     gfx::Image ni;
     std::string err;
-    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
+    const VkImageCreateFlags flags = base_flags(s, g->format) | (g->extended_usage ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0);
+    if (device().create_image(make_desc(s, g->format, g->usage, flags), &ni, &err) != VK_SUCCESS) {
         NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
         if (to == 1.0f) g->scale_blocked = true;
         return false;
@@ -1696,6 +1737,7 @@ bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     swap_image(t, g, f, s, ni, kFloat);
     g->format = kFloat;
     g->promoted = true;
+    g->extended_usage = false;
     g->mutable_fmt = srgb_partner(kFloat) != VK_FORMAT_UNDEFINED || bit_alias_class(kFloat);
     g->sampled_formats.clear();
     g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
@@ -1929,6 +1971,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         t->cpu_dirty.store(true);
     }
     const bool dirty = t->cpu_dirty.load();
+    if (dirty && g->uploaded) disable_rg_copy(*g);
     ++g->h_ensure;
     if (g->uploaded && !dirty) { ++g->h_skip_uploaded; return; }   // the image already holds the storage's content
     nxrt::HitchTimer ht_upload(nxrt::kHpRenderUpload);   // the hitch line: an upload (or its GPU untile) on the render thread
@@ -2111,6 +2154,7 @@ void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level) {
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
+    disable_rg_copy(*g);
     ++g->h_gpu_writes;
     g->gpu_written = true;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
@@ -2135,9 +2179,96 @@ VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
 
+static bool plain_rg_view(const ViewRequest& req) {
+    const auto identity = [](VkComponentSwizzle s, VkComponentSwizzle component) { return s == VK_COMPONENT_SWIZZLE_IDENTITY || s == component; };
+    return req.type == VK_IMAGE_VIEW_TYPE_2D && !req.depth_compare && req.component == 1 && !req.base_level && req.level_count <= 1 &&
+           !req.base_layer && req.layer_count <= 1 && (req.format == VK_FORMAT_UNDEFINED || req.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+           identity(req.swizzle.r, VK_COMPONENT_SWIZZLE_R) && identity(req.swizzle.g, VK_COMPONENT_SWIZZLE_G) &&
+           identity(req.swizzle.b, VK_COMPONENT_SWIZZLE_B) && identity(req.swizzle.a, VK_COMPONENT_SWIZZLE_A);
+}
+
+bool tex_needs_rg_copy(Texture* t, const ViewRequest& req) {
+    TexGpu* g = t->gpu;
+    return g && !g->rg_disabled && !g->rg_copy && !g->failed && !g->sparse && g->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           g->uploaded && (g->h_uploads || g->untiled) &&
+           !g->gpu_written && !g->streamed && g->refs == 1 && !t->is_display && t->mem && !t->vpool && !t->overflow &&
+           !(t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) && t->b.target == NVN_TEXTURE_TARGET_2D && t->b.samples <= 1 &&
+           t->b.format == NVN_FORMAT_RGBA8 && g->format == VK_FORMAT_R8G8B8A8_UNORM && g->scale == 1 &&
+           g->levels == 1 && g->layers == 1 && (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+           !t->cpu_dirty.load() && uint64_t{g->base.width} * g->base.height * 2 <= kRgBudget - g_rg_bytes && plain_rg_view(req);
+}
+
+void tex_prepare_rg_copy(Texture* t, Frame& f) {
+    TexGpu& g = *t->gpu;
+    if (g.rg_disabled || t->cpu_dirty.load()) return;
+    VkFormatProperties src{}, dst{};
+    vkGetPhysicalDeviceFormatProperties(device().physical(), g.format, &src);
+    vkGetPhysicalDeviceFormatProperties(device().physical(), VK_FORMAT_R8G8_UNORM, &dst);
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    gfx::ImageDesc desc;
+    desc.width = g.base.width;
+    desc.height = g.base.height;
+    desc.format = VK_FORMAT_R8G8_UNORM;
+    desc.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    desc.name = "NVN sampled RG channels";
+    if (!(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || (dst.optimalTilingFeatures & required) != required ||
+        device().create_image(desc, &g.rg_copy) != VK_SUCCESS) {
+        g.rg_disabled = true;
+        return;
+    }
+    VkMemoryRequirements memory{};
+    vkGetImageMemoryRequirements(vkdev(), g.rg_copy.image, &memory);
+    if (memory.size > kRgBudget - g_rg_bytes) {
+        device().destroy_image(g.rg_copy);
+        g.rg_disabled = true;
+        return;
+    }
+    g_rg_bytes += memory.size;
+    g.rg_bytes = memory.size;
+    const VkImageLayout restore = g.layout;
+    tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(f.cb, g.rg_copy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = blit.dstOffsets[1] = {static_cast<int32_t>(g.base.width), static_cast<int32_t>(g.base.height), 1};
+    vkCmdBlitImage(f.cb, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.rg_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    image_barrier(f.cb, g.rg_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+    tex_transition(t, f, restore);
+    NXLOG_I(kTag, "sampled RG channels: texture %u (%ux%u), %llu KiB", t->id, desc.width, desc.height, static_cast<unsigned long long>(memory.size / 1024));
+}
+
+VkImageView tex_rg_copy_view(Texture* t, const ViewRequest& req) {
+    TexGpu* g = t->gpu;
+    return g && !g->rg_disabled && g->rg_copy && !t->cpu_dirty.load() && plain_rg_view(req) ? g->rg_copy.view : VK_NULL_HANDLE;
+}
+
+bool single_mip_view(Texture* t, const TextureViewInfo* view) {
+    const TexGpu* g = tex_or_null(t);
+    if (!g) return false;
+    if (!view || !view->has_levels) return g->levels == 1;
+    const uint32_t base = static_cast<uint32_t>(view->min_level);
+    return base < g->levels && (view->num_levels == 1 || (!view->num_levels && base == g->levels - 1));
+}
+
+bool single_mip_sampler(const SamplerInfo& s) {
+    // create_sampler clamps these two filters to LOD 0; tuned_sampler only
+    // overrides anisotropy and LOD bias on mipmapped filters. Depth/integer
+    // format fallbacks can only force both filters to nearest.
+    return ((s.min_filter == NVN_MIN_FILTER_NEAREST && s.mag_filter == NVN_MAG_FILTER_NEAREST) ||
+            (s.min_filter == NVN_MIN_FILTER_LINEAR && s.mag_filter == NVN_MAG_FILTER_LINEAR)) &&
+           s.max_anisotropy <= 1.0f && s.lod_bias == 0 && s.compare_mode == NVN_COMPARE_MODE_NONE &&
+           s.reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
+}
+
 uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }
+
+bool tex_copy_attachment_ok(Texture* t) {
+    const auto* g = t ? t->gpu : nullptr;
+    constexpr auto required = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    return g && (g->usage & required) == required && g->layout != VK_IMAGE_LAYOUT_UNDEFINED;
+}
 
 bool tex_copy_source_ok(Texture* t) {
     TexGpu* g = tex_or_null(t);
@@ -2316,6 +2447,44 @@ VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_forma
 bool tex_has_storage(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+}
+
+StorageImageUsage tex_storage_usage(Texture* t) {
+    TexGpu* g = tex_or_null(t, 1.0f, FirstUse::Storage);
+    if (g && g->storage_deferred) return StorageImageUsage::NeedsUpgrade;
+    if (g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return StorageImageUsage::Ready;
+    return StorageImageUsage::Unsupported;
+}
+
+bool tex_require_storage(Texture* t, Frame& f) {
+    TexGpu* g = tex_or_null(t, 1.0f, FirstUse::Storage);
+    if (!g || !g->storage_deferred) return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    Shape shape = shape_of(*t);
+    shape.base = g->base;
+    gfx::Image next;
+    std::string error;
+    const VkImageUsageFlags usage = g->usage | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (device().create_image(make_desc(shape, g->format, usage, 0), &next, &error) != VK_SUCCESS) {
+        if (first_time("storage-upgrade " + std::to_string(t->id)))
+            NXLOG_W(kTag, "texture %u: cannot add storage usage (%s)", t->id, error.c_str());
+        return false;
+    }
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        // Bit-preserving copy, including previous draws and uploads in this
+        // command buffer. Every object aliasing the old image shares this TexGpu.
+        move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        image_barrier(f.cb, next.image, VK_IMAGE_LAYOUT_UNDEFINED, layout, g->aspect, 0, 1, 0, 1);
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {g->aspect, 0, 0, 1};
+        copy.extent = g->base;
+        vkCmdCopyImage(f.cb, g->img.image, g->layout, next.image, layout, 1, &copy);
+    }
+    install_image(t, *g, next, shape.base, layout);
+    g->usage = usage;
+    g->storage_deferred = false;
+    return true;
 }
 
 bool tex_has_feedback_loop(Texture* t) {
@@ -2501,6 +2670,10 @@ void tex_destroy(TexGpu* g) {
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);
+    if (g->rg_copy) {
+        device().destroy_image(g->rg_copy);
+        g_rg_bytes -= g->rg_bytes;
+    }
     device().destroy_image(g->img);
     if (g->sparse) {
         for (VkDeviceMemory m : g->sparse->chunks) vkFreeMemory(vkdev(), m, nullptr);

@@ -11,6 +11,7 @@
 #include "api_dlss.h"
 #include "nvn_app.h"
 #include "nvn_cmd.h"
+#include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
 NXTEST_GROUP(gfx_nvn_dlss)
 
@@ -133,6 +134,7 @@ struct Pass {
     alignas(16) uint8_t builder[0xC0] = {};
     alignas(16) uint8_t params[0xC0] = {};
     int frames = 0;
+    bool supply_motion = true;
     void* net() { return object + 0x28; }
 
     Pass(App& a, int iw, int ih, int ow, int oh, int out_format = NVN_FORMAT_RGBA16F, int tex_w = 0, int tex_h = 0)
@@ -193,7 +195,7 @@ struct Pass {
         d.p_color_base(params, 0, 0);
         d.p_depth(params, depth->obj.get(), nullptr);
         d.p_depth_base(params, 0, 0);
-        d.p_motion(params, motion->obj.get(), nullptr);
+        d.p_motion(params, supply_motion ? motion->obj.get() : nullptr, nullptr);
         d.p_mv_base(params, 0, 0);
         d.p_mv_scale(params, static_cast<float>(in_w), static_cast<float>(in_h));
         d.p_output(params, out->obj.get(), nullptr);
@@ -496,6 +498,45 @@ NXTEST(evaluate_records_one_command) {
 }
 
 // ---- the evaluation on the GPU ---------------------------------------------------------------------------------------------------------
+#ifndef _WIN32
+NXTEST(only_transitions_temporal_inputs_that_are_used) {
+    App app;
+    App::Opts opts;
+    REQUIRE(app.init(opts));
+    for (bool low_res_vectors : {false, true}) {
+        Pass ps(app, 16, 16, 16, 16);
+        REQUIRE(ps.ok());
+        REQUIRE(ps.init(0, low_res_vectors ? be::kDlssFlagMvLowRes : 0));
+        ps.set_color(std::vector<float>(16 * 16 * 4, 0.25f));
+        auto* depth = be::host_of<be::Texture>(ps.depth->obj.get());
+        auto* motion = be::host_of<be::Texture>(ps.motion->obj.get());
+        const auto sampled = [](be::Texture* tex) {
+            bool result = false;
+            be::gpu::run_on_render_thread([&] { result = be::gpu::tex_layout(tex) == be::gpu::tex_sampled_layout(tex); });
+            return result;
+        };
+        // evaluate clears both attachments before every dispatch. No history yet.
+        ps.evaluate(0, 0, false);
+        CHECK(!sampled(depth));
+        CHECK(!sampled(motion));
+        ps.evaluate(0, 0, false);
+        CHECK(sampled(depth) == low_res_vectors);
+        CHECK(sampled(motion));
+        if (!low_res_vectors) {
+            ps.supply_motion = false;
+            ps.evaluate(0, 0, false);
+            CHECK(sampled(depth));   // missing output motion selects the input-resolution fallback
+            CHECK(!sampled(motion));
+        }
+        ps.evaluate(0, 0, true);
+        CHECK(!sampled(depth));
+        CHECK(!sampled(motion));
+        ps.d.n_finalize(ps.net());
+    }
+    CHECK_EQ(app.validation().errors, 0ull);
+}
+#endif
+
 NXTEST(constant_picture_fills_the_output) {
     App app;
     App::Opts o;
@@ -553,8 +594,8 @@ NXTEST(output_region_follows_the_network_size_and_base) {
                 float px[4];
                 ps.at(x, y, px);
                 const bool inside = x >= bx && x < bx + w && y >= by && y < by + h;
-                if (inside) *in_ok += std::fabs(px[0] - 1.0f) < 1e-3f;
-                else *out_ok += std::fabs(px[0] - 0.25f) < 1e-3f;
+                if (inside) *in_ok += std::all_of(px, px + 3, [](float v) { return std::fabs(v - 1.0f) < 1e-3f; });
+                else *out_ok += std::all_of(px, px + 4, [](float v) { return v == 0.25f; });
             }
     };
     size_t in_ok, out_ok;
@@ -570,6 +611,7 @@ NXTEST(output_region_follows_the_network_size_and_base) {
     CHECK_EQ(in_ok, size_t(48 * 27));
     CHECK_EQ(out_ok, size_t(80 * 48 - 48 * 27));
     ps.d.n_finalize(ps.net());
+    CHECK_EQ(app.validation().errors, 0ull);
 }
 
 namespace {

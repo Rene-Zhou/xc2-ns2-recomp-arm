@@ -234,26 +234,60 @@ const char* import_name(uint32_t import_id) {
     return nx && sym < static_cast<uint32_t>(nx->nsyms) && nx->syms[sym].name ? nx->syms[sym].name : "";
 }
 
-uint64_t import_resolve(uint32_t import_id) {
-    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
-    uint32_t sym = NX_IMPORT_SYM(import_id);
-    if (!e || sym >= e->ncache || !e->nx->syms[sym].name) return 0;
-    uint64_t hit = e->cache[sym].load(std::memory_order_acquire);
-    if (hit) return hit;
-    const char* name = e->nx->syms[sym].name;
+namespace {
+struct ResolvedImport {
+    uint64_t target;
+    const char* name;
+};
+
+[[gnu::cold]] uint64_t resolve_import_miss(Entry& e, uint32_t sym, const char* name) {
     uint64_t target = 0;
     if (module_symbol_overridden(name)) {
         target = hle_address(name);                                    // the host replaces this symbol everywhere
     } else {
-        target = nxmodule_find_export(name, e->nx);                    // a lifted function of another module
+        target = nxmodule_find_export(name, e.nx);                    // a lifted function of another module
         if (!target) {
             uint64_t a = module_find_symbol(name);                     // an ELF symbol of another mapped image that is a registered function
             if (a && fn_lookup(a)) target = a;
         }
         if (!target) target = hle_address(name);                       // HLE handler, else a logging stub
     }
-    e->cache[sym].store(target, std::memory_order_release);
+    e.cache[sym].store(target, std::memory_order_release);
     return target;
+}
+
+ResolvedImport lookup_import(uint32_t import_id) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache) return {};
+    const char* name = e->nx->syms[sym].name;
+    if (!name) return {};
+    uint64_t target = e->cache[sym].load(std::memory_order_acquire);
+    if (!target) target = resolve_import_miss(*e, sym, name);
+    return {target, name};
+}
+[[noreturn, gnu::cold]] void trap_unknown_import(uint32_t import_id) {
+    char what[96];
+    snprintf(what, sizeof what, "host_import with an unknown import id (module %u, symbol %u)", NX_IMPORT_MODULE(import_id), NX_IMPORT_SYM(import_id));
+    trap(what, import_id);
+}
+}  // namespace
+
+uint64_t import_resolve(uint32_t import_id) { return lookup_import(import_id).target; }
+
+// The lifted PLT supplies the calling module and symbol in one id. Resolve it
+// once so the callee and the guest diagnostics use the same registry entry.
+extern "C" void host_import(Ctx* c, uint32_t import_id) {
+    const ResolvedImport resolved = lookup_import(import_id);
+    if (!resolved.target) trap_unknown_import(import_id);
+    g_import_counts.add(0);
+    const char* saved_name = c->in_import;
+    const uint64_t saved_from = c->import_from;
+    c->in_import = resolved.name;
+    c->import_from = c->x[30] - 4;
+    dispatch_call(c, resolved.target);
+    c->in_import = saved_name;
+    c->import_from = saved_from;
 }
 
 void import_cache_invalidate() {
@@ -262,9 +296,5 @@ void import_cache_invalidate() {
 }
 
 uint64_t import_calls() { return g_import_counts.total(); }
-
-namespace detail {
-void count_import() { g_import_counts.add(0); }
-}  // namespace detail
 
 }  // namespace nxrt

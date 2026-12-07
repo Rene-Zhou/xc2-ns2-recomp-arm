@@ -1,5 +1,65 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Include <algorithm> in test_nvn_scene_clear.cpp for std::none_of on libstdc++ (Linux Arm64).
+
+- 2026-12-07: Group compatible Apple GPU draws to a small cube array's faces and mip levels in one layered pass. Preserve each mip's loaded pixels and copy back the touched layers before the guest can read them.
+
+- 2026-12-07: Skip an occlusion query when the same command list resets the counter again before reporting it. Nested lists and windows that may be reported still use hardware queries.
+
+- 2026-12-07: Render consecutive slices of compatible 3D color targets in a shared layered pass. Each eligible draw keeps its uniforms, geometry and scissor, with the ordinary slice pipeline available when the device or shader cannot select the layer.
+
+- 2026-12-07: Join contiguous indexed triangle lists with identical observable state, rechecking index backing and excluding draw-sensitive shaders, queries, side effects and diagnostics. Preserve guest primitive counts and index order.
+
+- 2026-12-07: Extend Apple base-level sampling to loops using single-mip 3D volumes alongside 2D textures when every sampler meets the existing fixed-level filtering rules.
+
+- 2026-12-07: Reuse a converted four-index quad within its submission when the guest supplies the same indices. Direct and indirect indexed draws share the small-array decoding path and retain their own base vertex.
+
+- 2026-12-07: Resolve a lifted import's target and diagnostic name from the same module record. Cached calls retain the dispatch table, import accounting and caller context.
+
+- 2026-12-07: Request the pre-UI HDR scene snapshot using the output shader's effective highlight expansion and UI white level. Accurate HDR on an encoded floating-point window skips a full-image copy when neither adjustment uses the scene.
+
+- 2026-12-07: Use the source and destination image transitions to synchronize the pre-UI scene copy, avoiding an additional global GPU barrier.
+
+- 2026-12-07: Rank GPU pass timings by cost and split long reports into numbered lines so small and large rendering passes both survive the logger's length limit.
+
+- 2026-12-07: Reuse immutable GPU buffers for subdivided quad meshes with matching corner data and vertex layout. The bounded cache retains the same subdivision on temporary uploads and releases its buffers at device teardown.
+
+- 2026-12-07: Measure read-only visibility boxes using their original triangles and keep isolated converted draws inside the active rendering pass. Subdivided color and depth draws use the same query, early-depth and profiling paths as other indexed draws.
+
+- 2026-12-07: Set the dynamic vertex stride when binding subdivided quad grids. This restores coverage for guest occlusion boxes and the actors they control on MoltenVK.
+
+- 2026-12-07: Allocate pass-timing queries in small pools shared by four submission slots. This keeps each Metal counter sample buffer within its limit and retains hardware timestamps during GPU profiling.
+
+- 2026-12-07: Batch independent full color clears and preserve read-only depth tiles while stencil is written. Reevaluate depth layout on dynamic state changes and keep partial clears, aliases and stencil sampling ordered.
+
+- 2026-12-07: Describe both permitted UNORM/sRGB views when querying and allocating mutable RGBA8/BGRA8 textures. MoltenVK can omit Metal pixel-format-view usage while retaining both views and shader writes.
+
+- 2026-12-07: Avoid preparing depth and motion images the built-in temporal reconstruction does not use. Preserve motion readback for captures and the missing-view fallback.
+
+- 2026-12-07: Measure isolated visibility draws inside their rendering pass so adjacent boxes can keep their attachments. Multi-draw windows keep their outer queries. Depth rejection follows the effective per-draw write state, including shader overrides.
+
+- 2026-12-07: Bind a compact RG8 copy for looped fragment shaders that only sample the red and green channels of an eligible static RGBA8 texture. GPU writes, host reuploads and aliasing revoke the copy.
+
+- 2026-12-07: Batch dirty-page uploads to GPU pool mirrors, restrict traversal to intersecting chunks including overlap tails, and propagate cross-boundary buffer updates to every resident copy of the affected bytes.
+
+- 2026-12-07: Publish buffered NVN submissions when presentation is skipped or about to wait for a busy frame slot or drawable. Immediately available frames keep the combined submission.
+
+- 2026-12-07: Specialize eligible Apple fragment pipelines for read-only depth rejection and explicit base-level sampling when all referenced texture views and samplers are single-mip. Preserve the original variants for other draws and keep compatible read-only depth attachments across draws.
+
+- 2026-12-07: Track pending attachment writes by mip and layer in NVN replay. Independent subresources can render without an intervening global dependency, while overlapping writes retain ordering.
+
+- 2026-12-07: On Apple GPUs, allocate eligible 2D color textures without shader storage usage until a storage binding is needed. First-use storage allocations request it directly. Later upgrades copy the exact image bits and refresh views for aliases.
+
+- 2026-12-07: Expose the synchronized main-module function table lookup to lifted call sites. The normal runtime dispatcher and the inline fast path observe the same registered functions and replacement hooks.
+
+- 2026-12-07: The built-in temporal upscaler writes compatible RGBA16F output regions alongside history in one dispatch, saving an image blit while preserving pixels outside the region and keeping aliased inputs on the existing path.
+
+- 2026-12-07: Group independent feedback snapshot copies before transitioning them back to sampling. Preserve fragment ordering across ordinary attachment passes without stalling unrelated stages or repeating an attachment dependency.
+
+- 2026-12-07: Prepare the overlay color dependency and scene depth view on demand. Standard 2D overlays skip the navigation depth transition, and an empty overlay records no overlay barrier.
+
+- 2026-12-07: Reset retired presentation and replay timestamps on the host when supported, and batch command-buffer resets of consecutive occlusion and statistics query slots while preserving pending guest reports.
+
 - 2026-12-07: POSIX pool mirrors reuse the submission's captured page state across binds, hash the actual upload bytes with XXH3-128, and read registered guest pages under the memory mapping lock. Dirty uploads use bounded scratch storage and remapped pages are refilled in command order. Apple GPUs batch submissions through present. Replay folds full clears into attachment loads, omits unused attachments for rasterizer-discard draws and avoids read-only depth stores. MoltenVK replay enables supported portability features, keeps compatible vertex/fragment stages on unsupported geometry pipelines, aligns read-only compute storage inputs and retypes unsigned fragment outputs by attachment.
 
 - 2026-12-07: Enabled a conservative automatic `pool_mirror` budget (an eighth of unified memory up to 4096 MiB) on 16+ GiB unified-memory GPUs while keeping software CPU renderers and under-16 GiB integrated GPUs at 0 MiB so `mirror_capture=auto` and `present_ahead=auto` activate cleanly on Apple Silicon.

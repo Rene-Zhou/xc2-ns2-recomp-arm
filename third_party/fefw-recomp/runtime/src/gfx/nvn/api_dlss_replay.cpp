@@ -450,7 +450,7 @@ float half_to_float(uint16_t h) {
 // (_mv.bin: rg16f, when the texture is) and _frame.txt (sizes, jitter, motion vector scale). [dlss] dump_max pairs at most.
 // Debugging: the game hands over pre-exposure HDR, too dark to see as it is.
 void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const Region& rm, const gfx::Image& result,
-                Texture* final_tex, const Region& ro) {
+                Texture* final_tex, const Region& ro, bool motion_prepared) {
     static const int64_t every = config_get_int("dlss", "dump_every", 0);
     // [dlss] dump_max = N (default 8): how many pairs a run may write. A screen that only appears later in a
     // session (the blade tuning screen of issue #96) needs a cap high enough to still be reached.
@@ -493,6 +493,8 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
     b.dstOffsets[1] = {static_cast<int32_t>(in.width), static_cast<int32_t>(in.height), 1};
     vkCmdBlitImage(f.cb, gpu::tex_image(color), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, n.dump.img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
     if (mv_ok) {
+        // A reset or spatial evaluation may not have read this texture.
+        if (!motion_prepared) gpu::tex_ensure_current(motion, f);
         gpu::tex_transition(motion, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy r = {};
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, rm.level, rm.layer, 1};
@@ -764,9 +766,33 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
                                             mv_low ? c.h : ro.h)
                                 : Region();
     const Region rk = e->mask ? region_of(e->mask.get(), e->mask_view, e->has_mask_view, p.mask_base[0], p.mask_base[1], c.w, c.h) : Region();
-    tf.depth = e->depth && gpu::tex_gpu(e->depth.get()) ? sampled_view(f, e->depth.get(), e->depth_view, e->has_depth_view, rd) : VK_NULL_HANDLE;
-    tf.motion = e->motion && gpu::tex_gpu(e->motion.get()) ? sampled_view(f, e->motion.get(), e->motion_view, e->has_motion_view, rm) : VK_NULL_HANDLE;
-    tf.mask = e->mask && gpu::tex_gpu(e->mask.get()) ? sampled_view(f, e->mask.get(), e->mask_view, e->has_mask_view, rk) : VK_NULL_HANDLE;
+    bool reset = p.reset != 0 || !h.valid || h.size.width != out_img.width || h.size.height != out_img.height;
+    const auto generation = g_upscaler_gen.load();   // a hot_file upscaler change invalidates the old history
+    if (n.gen != generation) {
+        n.gen = generation;
+        reset = true;
+        h.valid = false;
+        n.sdk_valid = false;
+    }
+    // The SDK input pass also feeds frame generation on Windows, including on a reset.
+#ifdef _WIN32
+    constexpr bool sdk_inputs = true;
+#else
+    constexpr bool sdk_inputs = false;
+#endif
+    const bool reproject = !reset && u != Upscaler::Bilinear;
+    const bool prepare_motion = sdk_inputs || reproject;
+    const auto depth_view = [&]() {
+        return e->depth && gpu::tex_gpu(e->depth.get()) ? sampled_view(f, e->depth.get(), e->depth_view, e->has_depth_view, rd) : VK_NULL_HANDLE;
+    };
+    if (sdk_inputs || (reproject && mv_low)) tf.depth = depth_view();
+    if (prepare_motion && e->motion && gpu::tex_gpu(e->motion.get()))
+        tf.motion = sampled_view(f, e->motion.get(), e->motion_view, e->has_motion_view, rm);
+    // Output-resolution vectors use the output coordinate directly. A missing motion
+    // view still takes the existing input-resolution fallback in the shader.
+    if (!sdk_inputs && reproject && !mv_low && !tf.motion) tf.depth = depth_view();
+    if (u != Upscaler::Bilinear && e->mask && gpu::tex_gpu(e->mask.get()))
+        tf.mask = sampled_view(f, e->mask.get(), e->mask_view, e->has_mask_view, rk);
     if (tf.depth) {
         tf.depth_layout = gpu::tex_sampled_layout(e->depth.get());
         aux_map(rd, tf.in_size[0], tf.in_size[1], tf.depth_base, tf.depth_ratio);
@@ -802,15 +828,6 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     }
     tf.depth_inverted = (net.flags & kDlssFlagDepthInverted) != 0;
     tf.max_weight = s.max_weight;
-
-    bool reset = p.reset != 0 || !h.valid || h.size.width != out_img.width || h.size.height != out_img.height;
-    // the upscaler was swapped through [dlss] hot_file: the history came from another one, so it starts over
-    if (n.gen != g_upscaler_gen.load()) {
-        n.gen = g_upscaler_gen.load();
-        reset = true;
-        h.valid = false;
-        n.sdk_valid = false;
-    }
 
 #ifdef _WIN32
     const auto now = std::chrono::steady_clock::now();
@@ -850,7 +867,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             h.valid = false;   // the built-in history is not kept meanwhile
             ++n.evals;
             g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
-            maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);
+            maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro, prepare_motion);
             feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
             gpu::hudless_note_scene_drawn();
             return;
@@ -877,6 +894,27 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     }
     VkDescriptorSet set = f.alloc_set(t->set_layout());
     if (!set) return;
+    // Write the game's output alongside the independent history when the
+    // region maps one-to-one. Cropped blits resample, and aliased inputs
+    // must remain readable until every workgroup finishes.
+    const int ox = static_cast<int>(std::lround(ro.x * ro.sc)), oy = static_cast<int>(std::lround(ro.y * ro.sc));
+    const VkFormat out_format = gpu::tex_vk_format(out);
+    const auto separate = [&](Texture* input) { return !input || input->gpu != out->gpu; };
+    if (out_format == VK_FORMAT_R16G16B16A16_SFLOAT && out->b.target == NVN_TEXTURE_TARGET_2D && out->b.samples <= 1 &&
+        ox >= 0 && oy >= 0 && ox + static_cast<int>(out_img.width) <= ro.img_w &&
+        oy + static_cast<int>(out_img.height) <= ro.img_h && separate(color) && separate(e->depth.get()) &&
+        separate(e->motion.get()) && separate(e->mask.get()) && gpu::tex_require_storage(out, f)) {
+        gpu::tex_ensure_current(out, f);
+        tf.output_view = gpu::tex_attachment_view(out, ro.level, ro.layer, 1, out_format, true);
+        if (tf.output_view) {
+            gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_GENERAL);
+            tf.output_base[0] = ox;
+            tf.output_base[1] = oy;
+        }
+    }
+    if (n.evals == 0)
+        NXLOG_I(kTag, "TAAU output texture %u, Vulkan format %d: %s", out->id, static_cast<int>(out_format),
+                tf.output_view ? "written with history" : "blitted from history");
     gpu::memory_barrier(f.cb);
     to_general(f, h.img[0]);
     to_general(f, h.img[1]);
@@ -889,7 +927,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     tf.spatial = u == Upscaler::Bilinear;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
-    blit_out(f, dst.img, out, ro);
+    if (tf.output_view) gpu::tex_mark_gpu_written(out);
+    else blit_out(f, dst.img, out, ro);
     h.cur ^= 1u;
     h.valid = !tf.spatial;
     n.sdk_valid = false;
@@ -900,7 +939,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     const Upscaler active = tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
     g_in_use.store(static_cast<int>(active), std::memory_order_relaxed);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
-    maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
+    maybe_dump(f, n, *e, c, rm, dst.img, out, ro, prepare_motion);
 #ifdef _WIN32
     feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
 #endif

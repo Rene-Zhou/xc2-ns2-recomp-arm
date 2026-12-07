@@ -194,7 +194,7 @@ struct Renderer::Impl {
     bool in_frame = false;
     FrameInfo info;
 
-    std::function<void(const FrameInfo&)> overlay;
+    OverlayRecorder overlay;
 
     // pending capture
     // set by the thread that asks for a screenshot, read by end_frame and by capture_pending() (overlay, presenting thread)
@@ -701,7 +701,7 @@ Renderer::~Renderer() {
     }
 }
 
-bool Renderer::begin_frame(FrameInfo* out) {
+bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
     Impl& s = *impl_;
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
     if (s.dev->device_lost()) {
@@ -734,9 +734,12 @@ bool Renderer::begin_frame(FrameInfo* out) {
     Impl::Slot& slot = s.slots[s.cur_slot];
     for (;;) {
         if (s.dev->device_lost()) { s.st.skipped++; return false; }
-        const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
+        const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, before_wait ? 0 : 2000000000ull);
         if (fr == VK_SUCCESS) break;
-        if (fr == VK_TIMEOUT) continue;
+        if (fr == VK_TIMEOUT) {
+            if (before_wait) { before_wait(); before_wait = nullptr; }
+            continue;
+        }
         s.dev->note_device_lost(fr, "Renderer::begin_frame(vkWaitForFences)");
         s.st.skipped++;
         return false;
@@ -752,7 +755,12 @@ bool Renderer::begin_frame(FrameInfo* out) {
         VkResult r = VK_TIMEOUT;
         for (;;) {
             if (s.dev->device_lost()) { s.st.skipped++; return false; }
-            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
+            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, before_wait ? 0 : 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
+            if (before_wait && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
+                before_wait();
+                before_wait = nullptr;
+                continue;
+            }
             if (r != VK_TIMEOUT) break;
             ++timeouts;
         }
@@ -791,7 +799,11 @@ bool Renderer::begin_frame(FrameInfo* out) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(slot.cmd, &bi);
     if (slot.queries) {
-        vkCmdResetQueryPool(slot.cmd, slot.queries, 0, 2);
+        // The slot fence completed and read_timestamps consumed the old pair above.
+        if (s.dev->features().host_query_reset)
+            vkResetQueryPool(s.vk(), slot.queries, 0, 2);
+        else
+            vkCmdResetQueryPool(slot.cmd, slot.queries, 0, 2);
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
     }
     Impl::Target& t = s.targets[idx];
@@ -804,15 +816,17 @@ bool Renderer::begin_frame(FrameInfo* out) {
     return true;
 }
 
-void Renderer::end_frame(SubmitPrefix* prefix) {
+void Renderer::end_frame(SubmitPrefix* prefix, void (*prepare_depth)(FrameInfo&)) {
     Impl& s = *impl_;
     if (!s.in_frame) return;
     s.in_frame = false;
     Impl::Slot& slot = s.slots[s.cur_slot];
     Impl::Target& t = s.targets[s.cur_image];
     if (s.overlay) {
-        barrier(slot.cmd, t.image, kColorAtt, kColorAtt);
-        s.overlay(s.info);
+        s.overlay(s.info, [&s, prepare_depth](bool sample_depth) {
+            if (sample_depth && prepare_depth) prepare_depth(s.info);
+            barrier(s.info.cmd, s.info.image, kColorAtt, kColorAtt);
+        });
     }
     s.info.scene_depth_view = VK_NULL_HANDLE;
     s.info.scene_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1055,7 +1069,14 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     }
 }
 
-void Renderer::set_overlay_hook(std::function<void(const FrameInfo&)> hook) { impl_->overlay = std::move(hook); }
+void Renderer::set_overlay_hook(std::function<void(const FrameInfo&)> hook) {
+    if (!hook) { impl_->overlay = {}; return; }
+    impl_->overlay = [draw = std::move(hook)](const FrameInfo& f, const PrepareOverlay& prepare) {
+        prepare(true);
+        draw(f);
+    };
+}
+void Renderer::set_overlay_recorder(OverlayRecorder hook) { impl_->overlay = std::move(hook); }
 void Renderer::set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode) {
     impl_->info.scene_depth_view = view;
     impl_->info.scene_depth_layout = layout;

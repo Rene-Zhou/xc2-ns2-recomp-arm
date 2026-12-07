@@ -106,6 +106,9 @@ struct GraphicsKey {
     uint8_t dual_src = 0;                       // a blend factor of an enabled attachment reads the second source (fragment output moved to Location 0, Index 1)
     uint8_t no_out = 0;                         // the pass has no colour attachment: the fragment shader's outputs become private variables
     uint8_t sdr_tone_map = 0;                   // HDR scene shown as SDR: a patched tone-map shader runs as the game's own (extras/hdr_live.h)
+    uint8_t readonly_depth_test = 0;            // former zero-initialized padding in persisted pipeline records
+    uint8_t single_mip_lod = 0;                 // also uses former zero-initialized padding
+    uint8_t volume_layer = 0;                   // vertex stage routes a single-instance draw to its 3D target slice
     // Tessellation control and evaluation stages (null: none). Last, so that the prewarm key file keeps its record layout (it records the bytes
     // before these and never a tessellated key). A key with them has topology PATCH_LIST and patch_control_points = the NVN patch size.
     const ShaderInfo* tess[2] = {};
@@ -257,6 +260,8 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* r);       // false: not
 void module_cache_clear();                                          // destroys every cached shader module and variant (nothing may be creating pipelines)
 
 bool early_fragment_tests_active();   // true when hardware EarlyFragmentTests is injected for all storage-image fragment shaders
+bool readonly_depth_early_enabled();
+bool single_mip_lod_enabled();
 void pipeline_shutdown();
 size_t pipeline_count();
 

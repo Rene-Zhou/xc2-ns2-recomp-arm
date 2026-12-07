@@ -26,6 +26,8 @@ struct TaauFrame {
     VkImageLayout color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                   motion_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageView history_in = VK_NULL_HANDLE, history_out = VK_NULL_HANDLE;
+    VkImageView output_view = VK_NULL_HANDLE;             // optional storage view of a separate game output in GENERAL
+    int32_t output_base[2] = {};
     VkExtent2D out = {};
     float in_size[2] = {}, in_base[2] = {};               // the colour region
     float jitter[2] = {};                                 // texel t of the region shows the scene at t + 0.5 - jitter (+y down)

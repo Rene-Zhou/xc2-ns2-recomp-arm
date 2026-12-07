@@ -121,6 +121,28 @@ void frame_csv_line(int64_t n, uint64_t start_ns, uint64_t end_ns, uint64_t wait
                  static_cast<double>(end_ns - g_csv.t0) * 1e-6, static_cast<double>(wait_ns) * 1e-6, game_fps);
     if ((n & 255) == 0) std::fflush(g_csv.f);
 }
+void prepare_overlay_depth(gfx::FrameInfo& fi) {
+    int mode = 0;
+    Ref<Texture> depth = take_scene_depth(&mode);
+    if (!depth || !tex_gpu(depth.get())) return;
+    Frame f;
+    f.cb = fi.cmd;
+    f.serial = current_serial();
+    tex_ensure_current(depth.get(), f);
+    const VkImageLayout layout = tex_sampled_layout(depth.get());
+    tex_transition(depth.get(), f, layout);
+    ViewRequest view;
+    view.type = VK_IMAGE_VIEW_TYPE_2D;
+    view.base_level = 0;
+    view.level_count = 1;
+    view.base_layer = 0;
+    view.layer_count = 1;
+    view.depth_aspect = true;
+    fi.scene_depth_view = tex_sampled_view(depth.get(), view);
+    fi.scene_depth_layout = layout;
+    fi.scene_depth_flip_y = window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    fi.scene_depth_mode = mode;
+}
 }  // namespace
 
 void present_on_render_thread(Window* w, int index, bool again) {
@@ -129,9 +151,10 @@ void present_on_render_thread(Window* w, int index, bool again) {
     CaptureEnd capture_end;
     gfx::Renderer* rend = renderer();
     PresentPass* pp = present_pass();
-    if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return;
+    // A skipped present must still publish its guest commands and signal their timeline.
+    if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return submit_recorded();
     Texture* t = w->textures[index].get();
-    if (!t) return;
+    if (!t) return submit_recorded();
     if (!again) counters().presents.fetch_add(1, std::memory_order_relaxed);
     // the freeze watchdog counts presented frames (and the test runner its frames); a frame shown again while the game waits on the player counts too
     { NXFT("present.frame_tick"); diag_frame_tick(); }
@@ -139,8 +162,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // the frame loop instead of depending on a signal only its previous call could have sent (the Switch 1 port's movie_tick).
     { NXFT("present.movie_tick"); if (const auto tick = present_movie_tick.load()) tick(); }
     if (!again) { NXFT("present.cheats"); nxrt::cheats::tick(); }
-    if (!rend || !pp) return;
-    { NXFT("present.tex"); if (!tex_gpu(t)) return; }
+    if (!rend || !pp) return submit_recorded();
+    { NXFT("present.tex"); if (!tex_gpu(t)) return submit_recorded(); }
     extras::pace_note_present();
     uint64_t frame_wait = 0;
     double frame_rate = 0;
@@ -166,7 +189,11 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     }
     gfx::FrameInfo fi;
-    { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
+    {
+        NXFT("present.acquire");
+        nxrt::HitchTimer ht(nxrt::kHpRenderAcquire);
+        if (!rend->begin_frame(&fi, has_recorded_submissions() ? submit_recorded : nullptr)) return submit_recorded();
+    }
     ft::frame();
     Frame f;
     f.cb = fi.cmd;
@@ -213,7 +240,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // HDR scene / HDR swapchain / FSR 1 or NIS / picture controls go through the output pass (S14); everything else is the plain present pass of the SDR path
     const extras::PictureLive pic = extras::picture_live();
     extras::OutputPass* op = output_pass();
-    const HdrUiFrame hdr_ui = hdr_ui_frame(t, f, again, hs, decoded || encoded);
+    const HdrUiFrame hdr_ui = hdr_ui_frame(t, f, again, hs, decoded, encoded);
     auto draw_picture = [&](VkImageView from, VkImageView to) {   // also frame generation's HUD-less colour (nvn_framegen.h)
         if (op && (hs.scene_hdr || hs.output != extras::OutputKind::Sdr8 || extras::upscale_mode() == extras::UpscaleMode::Fsr1 ||
                    extras::upscale_mode() == extras::UpscaleMode::Nis || pic.active)) {
@@ -227,11 +254,9 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.out = hs.output;
             prm.paper_white_nits = hs.paper_white_nits;
             prm.peak_nits = hs.peak_nits;
-            const bool vivid = extras::settings().hdr.style == extras::HdrStyle::Vivid;
-            const bool stretch = decoded || (encoded && vivid);   // the 8-bit picture stretched (also from the float window)
-            prm.expand_ratio = (stretch && hs.scene_hdr && hs.output != extras::OutputKind::Sdr8) ? hs.peak_ratio : 1.0f;
+            prm.expand_ratio = hdr_ui.expand_ratio;
             prm.src_encoded = encoded;
-            prm.clip_encoded = encoded && vivid;
+            prm.clip_encoded = hdr_ui.clip_encoded;
             // Accurate: the game's highlights as they are, up to the display's peak
             prm.highlight_ratio = hs.paper_white_nits > 0.0f ? std::max(hs.peak_nits / hs.paper_white_nits, 1.0f) : 1.0f;
             prm.scene = from == src ? hdr_ui.scene : VK_NULL_HANDLE;
@@ -263,27 +288,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
 #ifdef _WIN32
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
 #endif
-    {
-        int dmode = 0;
-        Ref<Texture> dtex = take_scene_depth(&dmode);
-        if (dtex && tex_gpu(dtex.get())) {
-            tex_ensure_current(dtex.get(), f);
-            const VkImageLayout dlay = tex_sampled_layout(dtex.get());
-            tex_transition(dtex.get(), f, dlay);
-            ViewRequest dq;
-            dq.type = VK_IMAGE_VIEW_TYPE_2D;
-            dq.base_level = 0;
-            dq.level_count = 1;
-            dq.base_layer = 0;
-            dq.layer_count = 1;
-            dq.depth_aspect = true;
-            VkImageView dv = tex_sampled_view(dtex.get(), dq);
-            const bool dflip = (window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);
-            rend->set_scene_depth(dv, dlay, dflip, dmode);
-        }
-    }
     // pre carries the wait for the frame's own submission when it was not merged (see take_batch_for_present)
-    { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }
+    { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre, prepare_overlay_depth); }
 #ifdef _WIN32
     extras::framegen_present_end();
 #endif

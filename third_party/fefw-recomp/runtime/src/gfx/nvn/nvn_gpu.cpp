@@ -49,6 +49,7 @@ constexpr uint32_t kSlots = 72;                  // about six frames of submissi
                                                  // the GPU for a submission of a recent frame and the CPU cannot get frames ahead. 36 wrapped on XC2 NS2's
                                                  // heavy frames (texture streaming): slot.acquire waited 22 ms for the GPU in the middle of a replay
 constexpr uint32_t kGpMax = 1024;      // GPU pass profiler: timestamps per submission
+constexpr uint32_t kGpSlotsPerPool = 4;  // 4 x 1024 Metal timestamps = 32 KiB
 constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per slot; larger uploads get their own staging buffer (made and freed per submission: the
                                                     // replay-time snapshots of [nvn] mirror_cpu_snapshot / snapshot_instances need 10-25 MiB a frame)
 
@@ -75,6 +76,8 @@ struct Slot {
     bool timed = false;                   // frame trace: the submission wrote GPU timestamps (query pair index = slot index * 2)
     uint64_t cpu_t0 = 0;
     uint64_t sets_live = 0;               // descriptor sets allocated from this slot's pools since the last reset (vk.descriptor_sets)
+    VkQueryPool gp_pool = VK_NULL_HANDLE; // the pool and disjoint query range reserved for this slot
+    uint32_t gp_base = 0;
     uint32_t gp_n = 0;                    // GPU pass profiler: timestamps written by the submission
     std::vector<std::pair<std::string, uint32_t>> gp_labels;   // label and argument of each interval (stamp i closes interval i)
     // [nvn] tex_prologue (Frame::prologue): command buffers allocated from `pool` and reused after its reset; the open one, and the ended one
@@ -124,7 +127,8 @@ struct Gpu {
     Slot slots[kSlots];
     std::vector<gfx::Buffer> upload_pool;   // render-thread pool of reusable kUploadBytes chunks (eliminates per-frame vkAllocateMemory/vkFreeMemory)
     VkQueryPool qpool = VK_NULL_HANDLE;   // frame trace: two timestamps per slot
-    VkQueryPool gpool = VK_NULL_HANDLE;   // GPU pass profiler ([prof] gpu_passes): kGpMax timestamps per slot
+    std::atomic<bool> profile_passes{false};
+    VkQueryPool gp_pools[(kSlots + kGpSlotsPerPool - 1) / kGpSlotsPerPool] = {};
     uint32_t next_slot = 0;
     Counters ctr;
 
@@ -454,11 +458,10 @@ Slot& acquire_slot() {
             }
         }
     }
-    if (s.gp_n >= 2 && g->gpool) {      // GPU pass profiler: one event per interval between two timestamps, named gp:<label>, arg = draws
+    if (s.gp_n >= 2 && s.gp_pool) {     // GPU pass profiler: one event per interval between two timestamps, named gp:<label>, arg = draws
         uint64_t ts[kGpMax];
         const uint32_t n = std::min(s.gp_n, kGpMax);
-        const uint32_t base = static_cast<uint32_t>(&s - g->slots) * kGpMax;
-        if (vkGetQueryPoolResults(g->dev->device(), g->gpool, base, n, sizeof(uint64_t) * n, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        if (vkGetQueryPoolResults(g->dev->device(), s.gp_pool, s.gp_base, n, sizeof(uint64_t) * n, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             static std::map<std::string, uint16_t> zones;
             const double period = g->dev->properties().limits.timestampPeriod;
             uint64_t t = s.cpu_t0;
@@ -470,7 +473,7 @@ Slot& acquire_slot() {
                     ft::event(it->second, t, t + d, s.gp_labels[i].second);
                     t += d;
                 }
-            } else {   // [prof] gpu_passes without the frame trace: one summary line every 60 submissions
+            } else {   // [prof] gpu_passes without the frame trace: a summary every 60 submissions
                 static std::map<std::string, double> sum;
                 static uint64_t frames = 0;
                 for (uint32_t i = 1; i < n && i < s.gp_labels.size(); i++) {
@@ -478,13 +481,21 @@ Slot& acquire_slot() {
                     sum[s.gp_labels[i].first] += d;
                 }
                 if (++frames >= 60) {
+                    std::vector<std::pair<std::string, double>> ranked(sum.begin(), sum.end());
+                    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
                     std::string line;
-                    for (const auto& kv : sum) {
+                    unsigned part = 1;
+                    for (const auto& kv : ranked) {
                         char b[96];
                         snprintf(b, sizeof b, "%s %.2f | ", kv.first.c_str(), kv.second / static_cast<double>(frames));
+                        if (line.size() + std::strlen(b) > 1200) {
+                            NXLOG_I("gpu", "gpu pass ms avg over %llu submissions (part %u): %s", static_cast<unsigned long long>(frames), part, line.c_str());
+                            ++part;
+                            line.clear();
+                        }
                         line += b;
                     }
-                    NXLOG_I("gpu", "gpu pass ms avg over %llu submissions: %s", static_cast<unsigned long long>(frames), line.c_str());
+                    NXLOG_I("gpu", "gpu pass ms avg over %llu submissions (part %u): %s", static_cast<unsigned long long>(frames), part, line.c_str());
                     sum.clear();
                     frames = 0;
                 }
@@ -732,13 +743,13 @@ void run_on_render_thread(const std::function<void()>& fn) {
     cv.wait(lk, [&] { return done; });
 }
 
-bool gpass_on() { return g && g->gpool != VK_NULL_HANDLE; }
+bool gpass_on() { return g && g->profile_passes.load(std::memory_order_relaxed); }
 
 void gpass_stamp(Frame& f, const char* label, uint32_t arg) {
-    if (!g || !g->gpool || !f.slot) return;
+    if (!gpass_on() || !f.slot) return;
     Slot& s = *static_cast<Slot*>(f.slot);
-    if (s.gp_n >= kGpMax) return;
-    vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g->gpool, static_cast<uint32_t>(&s - g->slots) * kGpMax + s.gp_n);
+    if (!s.gp_pool || s.gp_n >= kGpMax) return;
+    vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.gp_pool, s.gp_base + s.gp_n);
     s.gp_labels.emplace_back(label, arg);
     s.gp_n++;
 }
@@ -775,6 +786,11 @@ void layout_scope(VkImageLayout layout, bool src, VkPipelineStageFlags2* stage, 
             *stage = kDepthStages;
             *access = src ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                           : (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            return;
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+            *stage = kDepthStages | kShaderStages;
+            *access = src ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                          : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
             return;
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
             *stage = kDepthStages | kShaderStages;
@@ -893,6 +909,31 @@ VkCommandBuffer end_prologue(Slot& s) {
     return vkEndCommandBuffer(c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
 }
 
+// On M5, one pool for the full ring exceeds the 32 KiB Metal counter-buffer
+// limit, and one per slot exhausts the available buffers. Each slot owns a disjoint
+// range in a pool of four, reset only after that slot's submission retires.
+bool ensure_pass_query_pool(Slot& s) {
+    if (s.gp_pool) return true;
+    const uint32_t index = static_cast<uint32_t>(&s - g->slots);
+    VkQueryPool& pool = g->gp_pools[index / kGpSlotsPerPool];
+    if (!pool) {
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = kGpSlotsPerPool * kGpMax;
+        const VkResult result = vkCreateQueryPool(g->dev->device(), &qi, nullptr, &pool);
+        if (result != VK_SUCCESS) {
+            pool = VK_NULL_HANDLE;
+            NXLOG_W(kTag, "GPU pass profiling disabled: vkCreateQueryPool failed (%d)", static_cast<int>(result));
+            g->profile_passes.store(false, std::memory_order_relaxed);
+            return false;
+        }
+        vk_gauge_query_pools().add(1);
+    }
+    s.gp_pool = pool;
+    s.gp_base = (index % kGpSlotsPerPool) * kGpMax;
+    return true;
+}
+
 uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0) {
     if (g->dev->device_lost()) {
         if (!serial) {
@@ -929,15 +970,21 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s.cb, &bi);
+    // acquire_slot waited for the slot's serial and consumed its previous timestamps.
+    // A host reset here saves a GPU blit encoder on MoltenVK.
+    auto reset_timestamps = [&](VkQueryPool pool, uint32_t first, uint32_t count) {
+        if (g->dev->features().host_query_reset)
+            vkResetQueryPool(g->dev->device(), pool, first, count);
+        else
+            vkCmdResetQueryPool(s.cb, pool, first, count);
+    };
     const uint32_t qi = static_cast<uint32_t>(&s - g->slots) * 2;
-    if (g->gpool) {
-        vkCmdResetQueryPool(s.cb, g->gpool, static_cast<uint32_t>(&s - g->slots) * kGpMax, kGpMax);
-        s.gp_n = 0;
-        s.gp_labels.clear();
+    if (gpass_on() && ensure_pass_query_pool(s)) {
+        reset_timestamps(s.gp_pool, s.gp_base, kGpMax);
         gpass_stamp(f, "(start)", 0);
     }
     if (g->qpool) {
-        vkCmdResetQueryPool(s.cb, g->qpool, qi, 2);
+        reset_timestamps(g->qpool, qi, 2);
         vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->qpool, qi);
         s.timed = true;
         s.cpu_t0 = ft::now_ns();
@@ -976,7 +1023,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         dep.pMemoryBarriers = &host;
         vkCmdPipelineBarrier2(s.cb, &dep);
     }
-    if (g->gpool && !aborted) gpass_stamp(f, "tail", 0);
+    if (!aborted && s.gp_n) gpass_stamp(f, "tail", 0);
     if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
     vkEndCommandBuffer(s.cb);
     s.pro_final = end_prologue(s);
@@ -1107,6 +1154,10 @@ bool split_flush(Frame& f) {
 
 void submit_recorded() {
     if (g) flush_batch();
+}
+
+bool has_recorded_submissions() {
+    return g && !g->batch.empty();
 }
 
 bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p) {
@@ -1561,15 +1612,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
         if (vkCreateQueryPool(dev.device(), &qi, nullptr, &gp->qpool) != VK_SUCCESS) gp->qpool = VK_NULL_HANDLE;
         else vk_gauge_query_pools().add(1);
     }
-    // [prof] gpu_passes alone is enough: without the frame trace the intervals are summarised per second instead of
-    // going into ft::event (2026-11-16: the open plain is GPU-bound, so the pass times are what we need to see).
-    if (config_get_bool("prof", "gpu_passes", false)) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = kSlots * kGpMax;
-        if (vkCreateQueryPool(dev.device(), &qi, nullptr, &gp->gpool) != VK_SUCCESS) gp->gpool = VK_NULL_HANDLE;
-        else vk_gauge_query_pools().add(1);
-    }
+    gp->profile_passes.store(dev.timestamps_supported() && config_get_bool("prof", "gpu_passes", false), std::memory_order_relaxed);
     if (ft::on()) extras::lowlat_set_backlog_fn([]() -> uint64_t {      // latency probe: submissions the GPU has not finished
         if (!g || !g->timeline) return 0;
         uint64_t v = 0;
@@ -1677,7 +1720,9 @@ void tear_down() {
     for (auto& b : gp->upload_pool) d.destroy_buffer(b);
     gp->upload_pool.clear();
     if (gp->qpool) { vkDestroyQueryPool(d.device(), gp->qpool, nullptr); vk_gauge_query_pools().sub(1); }
-    if (gp->gpool) { vkDestroyQueryPool(d.device(), gp->gpool, nullptr); vk_gauge_query_pools().sub(1); }
+    for (VkQueryPool pool : gp->gp_pools) {
+        if (pool) { vkDestroyQueryPool(d.device(), pool, nullptr); vk_gauge_query_pools().sub(1); }
+    }
     if (gp->timeline) { vkDestroySemaphore(d.device(), gp->timeline, nullptr); vk_gauge_semaphores().sub(1); }
     g = nullptr;
     delete gp;

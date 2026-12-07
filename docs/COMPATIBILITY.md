@@ -16,7 +16,7 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 | Target / Environment | CI / Synthetic Status | Retail 3.0.1 Status & Notes |
 |---|---|---|
-| **Apple Silicon (`macos-arm64` + MoltenVK)** | **74/74 graphics-enabled and 34/34 headless CTests passed locally on M5**, including three Vulkan render/readback tests with Khronos validation. | Retail 3.0.1 boots through the opening cutscene on M5. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
+| **Apple Silicon (`macos-arm64` + MoltenVK)** | **77/77 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
 | **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | **Passing CI** on `ubuntu-24.04-arm` (74-target graphics-enabled CTest suite under Mesa `lavapipe` + Khronos validation; tests requiring a live display/import skip cleanly with exit 77) | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. **Hardware Arm64 GPU retail playtesting pending.** |
 
 ## What is verified on CI & local Arm64 harnesses
@@ -28,9 +28,37 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 ## Known Limits & Open Bring-Up Items
 
-* **Retail 3.0.1 hardware performance**: An Apple M5 averaged 51.80 FPS in the title cloud sea (12–26 s) and 47.96 FPS during the opening (40–58 s) at 1080p. Later gameplay, boss encounters and Linux Arm64 hardware still need coverage.
+* **Retail 3.0.1 hardware performance**: An earlier 1080p M5 run averaged 51.80 FPS in the title cloud sea and 47.96 FPS during the opening. The [native 1080p measurements](#native-1080p-on-apple-m5) include the first fight with visible actors and Goldmouth Return Port. Later gameplay, boss encounters and Linux Arm64 hardware still need coverage.
 * **Apple Silicon VAMM 2×60 GiB reservations**: XNU's commpage + GPU carve-out leave ~49–57 GiB below `0x1000000000`. Option 1 clamping of `VammManager::AllocateAddressRegion` (`xc2/src/xc2_sdk_boot.h` with `XC2_301_VAMM=1`) is verified on Apple M5 retail 3.0.1 through the opening cutscene: both `nninitStartup` and `nnMain` fit cleanly inside `nxrt::mem::alias_size()` with `0` live-pool escapes (see [ARM64.md](ARM64.md)). Linux Arm64 uses the full 128 GiB 39-bit window without clamping.
 * **Metal / MoltenVK feature differences**: The M5 driver lacks Vulkan `logicOp`, `geometryShader` and `transformFeedback`. For guest geometry pipelines, replay can link the preceding stage directly to the fragment shader when their interfaces match. Two incompatible pipelines were skipped during retail prewarm.
 * **UMA `[nvn] pool_mirror` tuning**: The Apple M5 1080p retail walkthrough exercises `mirror_capture=on` and `present_ahead=1`. Captured pages can serve multiple draws in a submission.
 * **Desktop input, overlay & hooks**: Native SDL3 controller input, `controls.ini` keyboard/mouse remapping, the F1 Dear ImGui overlay, `XC2_PRESS` scripted input, and 60 fps / resolution / adaptive 16:10+ultrawide hooks ([`xc2_play_posix.h`](../xc2/src/xc2_play_posix.h), [`xc2_press_posix.h`](../xc2/src/xc2_press_posix.h), [`xc2_hooks_301.h`](../xc2/src/xc2_hooks_301.h)) are wired and verified on Apple Silicon macOS; on-hardware Linux Arm64 Vulkan GPU playtesting remains pending.
 * **Shader cache completeness**: Installing from `bf2.ard` alone yields 12,132 shaders (missing the 5 runtime-generated shaders); full **12,137**-shader prefill must complete on a real 3.0.1 dump to avoid a black title screen.
+
+## Native 1080p on Apple M5
+
+Retail 3.0.1 at revision `7439de5`, with a warm cache, 1920×1080 scene and swapchain, 60 FPS target, and Accurate HDR. Each row uses complete intervals between successive present returns within the specified time since launch. Screenshots and scene transitions fall outside the four windows. Per-pass GPU profiling was disabled.
+
+| Scene | Time (s) | Intervals | Mean FPS | P95 (ms) | P99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Title cloud sea | 12–26 | 703 | 50.23 | 21.52 | 28.58 |
+| Opening cutscene | 40–58 | 917 | 51.03 | 23.07 | 23.83 |
+| Rex and King Crustip | 125–145 | 1,198 | 59.97 | 17.31 | 18.12 |
+| Goldmouth Return Port | 212–222 | 566 | 56.64 | 19.64 | 22.01 |
+
+The first fight uses normal GPU visibility queries. A separate run at the same resolution measured 59.93 FPS and an 18.24 ms P99 for that fight. The route advances with A every three seconds from 12 s, skips the opening at 100 s and later cutscenes at 168 and 190 s, then moves Rex at the port from 204 s.
+
+### Layered cube rendering on M5
+
+Revision `169b125` completed the same 225-second route with a warm cache, native 1920×1080 scene and HDR10 swapchain, immediate presentation and a 60 FPS target. The production build ran without validation or per-pass GPU probes. Screen captures fell outside the four timing windows. Rex and King Crustip were visible in combat, and Rex reached Goldmouth Return Port.
+
+| Scene | Time (s) | Intervals | Mean FPS | P95 (ms) | P99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Title cloud sea | 12–26 | 547 | 39.11 | 31.47 | 35.88 |
+| Opening cutscene | 40–58 | 669 | 37.25 | 33.25 | 35.57 |
+| Rex and King Crustip | 125–145 | 1,095 | 54.81 | 26.90 | 43.95 |
+| Goldmouth Return Port | 212–222 | 475 | 47.55 | 28.05 | 39.54 |
+
+An earlier 62-second run with cube grouping enabled, before the final sampler-alias guard, averaged 53.29 FPS in the title and 53.86 FPS in the opening. Desktop workload varied independently of the benchmark. During the 225-second route macOS showed the battle window as a thumbnail while the renderer continued at 1920×1080. The source of the whole-frame difference remains unresolved.
+
+In a separate retail run, GPU timestamps covered the same 36 cube-array draws, including attachment loads and writeback, with the original and grouped paths alternating every 20 submissions. The grouped path kept the first draw in its original pass and rendered the remaining 35 in one pass. Mean GPU time for the group fell from 0.359 to 0.224 ms in the title and from 0.530 to 0.130 ms in the opening. Opening P95 fell from 2.716 to 0.283 ms. All four production timing windows exceeded the 16.67 ms budget at P99.

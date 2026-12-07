@@ -85,6 +85,7 @@ struct ImageDesc {
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     bool create_view = true;              // a view of the whole image (2D / 2D array / 3D / cube by flags and layer count)
     const char* name = nullptr;           // debug name
+    VkFormat alternate_view_format = VK_FORMAT_UNDEFINED;  // when set, views use only format and this partner
 };
 
 struct Image {
@@ -120,6 +121,7 @@ struct DeviceFeatures {
     bool geometry_shader = false, shader_float64 = false, shader_int64 = false, dual_src_blend = false, logic_op = false;
     bool multi_viewport = false, depth_bounds = false, depth_bias_clamp = false, wide_lines = false, large_points = false;
     bool image_cube_array = false, shader_draw_parameters = false, sampler_mirror_clamp_to_edge = false;
+    bool vertex_layer_ext = false;     // SPV_EXT_shader_viewport_index_layer for translated vertex modules
     bool descriptor_indexing = false, host_query_reset = false;
     bool fragment_shader_interlock = false, depth_clip_control = false, depth_clip_enable = false, custom_border_color = false;
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
@@ -298,7 +300,8 @@ public:
     // Starts a frame: waits for the frame slot, picks up a window resize (recreates the swapchain), acquires an image, starts
     // the command buffer (GPU timestamp 0) and puts the image in COLOR_ATTACHMENT_OPTIMAL. Returns false when there is nothing
     // to draw (window minimised / zero extent, swapchain being recreated): the caller waits for events and tries again.
-    bool begin_frame(FrameInfo* out);
+    // If supplied, release pending offscreen work before blocking on a slot or drawable.
+    bool begin_frame(FrameInfo* out, void (*before_wait)() = nullptr);
     // Command buffers that go to the GPU in end_frame's own vkQueueSubmit2, before the frame's command buffer, and a timeline value
     // that submission signals: one kernel submission for a frame's work and its present. They wait for the swapchain image with the rest.
     struct SubmitPrefix {
@@ -316,11 +319,16 @@ public:
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.
-    void end_frame(SubmitPrefix* prefix = nullptr);
+    void end_frame(SubmitPrefix* prefix = nullptr, void (*prepare_depth)(FrameInfo&) = nullptr);
 
     // Called from end_frame, after the caller's drawing, with the image still in COLOR_ATTACHMENT_OPTIMAL: record draws that
     // go on top (the ImGui overlay) with a dynamic-rendering pass that loads the image.
     void set_overlay_hook(std::function<void(const FrameInfo&)> hook);
+    // An optional overlay calls prepare immediately before its first GPU draw.
+    // Passing true also requests the scene depth for that frame.
+    using PrepareOverlay = std::function<void(bool)>;
+    using OverlayRecorder = std::function<void(const FrameInfo&, const PrepareOverlay&)>;
+    void set_overlay_recorder(OverlayRecorder hook);
     // Optional per-frame read-only 3D scene depth view handed to the overlay hook (cleared after end_frame).
     void set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode);
 

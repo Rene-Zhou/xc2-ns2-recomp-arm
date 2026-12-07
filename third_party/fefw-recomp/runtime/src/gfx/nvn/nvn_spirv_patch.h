@@ -30,6 +30,9 @@ namespace nxrt::nvn::be::gpu {
 
 enum class SpvScalar : uint8_t { Float, Sint, Uint };
 
+// Make a single-instance vertex draw write its host InstanceIndex to Layer.
+bool spirv_instance_layer(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 struct SpvOutputSlot {
     uint32_t location = 0;
     SpvScalar type = SpvScalar::Float;

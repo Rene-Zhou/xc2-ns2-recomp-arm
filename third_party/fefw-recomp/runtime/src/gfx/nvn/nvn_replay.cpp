@@ -8,6 +8,8 @@
 // handles never dropped by count, deferred bind arrays read at record time.
 #include <atomic>
 #include <algorithm>
+#include <array>
+#include <span>
 #include <bit>
 #include <deque>
 #include <mutex>
@@ -43,6 +45,7 @@
 #include "nvn_format.h"
 #include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_cube_mips.h"
 #include "nvn_tess_gen.h"
 #include "nxrt/lowlat.h"
 #include "extras/hdr_live.h"
@@ -130,6 +133,7 @@ struct Target {
 
 struct Pass {
     bool open = false;
+    uint32_t volume_layers = 0;   // full mip bound as 2D array views; the vertex shader selects the guest slice
     bool discard_only = false;   // attachmentless pass for vertex storage writes with rasterization disabled
     bool targets_clean = false; // true once P.color/P.depth match S (cleared on Op::SetRenderTargets / end_pass)
     bool int_outputs = false;   // int_outputs_wanted() when targets_clean was verified
@@ -141,7 +145,7 @@ struct Pass {
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
     bool has_stencil = false;
     bool depth_ro = false;      // the depth attachment is in DEPTH_STENCIL_READ_ONLY_OPTIMAL (it is also sampled by the draws of this pass)
-    bool depth_general = false; // ... and the pass also writes its stencil: GENERAL, the only layout that is both (see depth_pass_layout)
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
     uint32_t samples = 1;
@@ -149,6 +153,7 @@ struct Pass {
 };
 
 Pass P;
+CubeMipBatch g_cube_mips;
 uint16_t g_vb_dirty_mask = 0xFFFF; // bit k: vertex stream k changed since last draw (skip resolve_read on unchanged streams)
 uint16_t g_ubo_dirty_mask[6] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF}; // bit k: stage UBO slot k changed since last set 0 bind/push (NS1 XC2_BIND_SKIP)
 uint64_t g_ubo_bind_gen = 1;       // bumped on UBO binds; fb_memo ignores it for the layouts with !has_handle_in_ubo
@@ -158,8 +163,14 @@ uint64_t g_wm_last_addr = 0, g_wm_last_size = 0;
 // does not end with a barrier: its written attachments are remembered here, and the next command that could depend on them gets one. A
 // layout change of such an image is that barrier for the image (narrow masks, set_narrow_barriers); a later pass that renders to it again in
 // the same layout, and every command other than a pass or a layout change, get a full barrier first (end_pass).
-struct PendingWrite { Ref<Texture> tex; VkImageLayout layout; };
+struct PendingWrite {
+    Ref<Texture> tex;
+    VkImageLayout layout;
+    uint32_t level, first_layer;
+    uint64_t layer_end;
+};
 std::vector<PendingWrite> g_pending;
+bool g_pending_attachment_access_ordered = false;
 bool g_tracked = false;         // this submission uses tracked barriers
 bool g_pass_unsafe = false;     // a draw of the open pass may write memory other than its attachments
 bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
@@ -177,7 +188,6 @@ inline void flush_write_mem_barrier() {
 }
 void flush_pending_reports();
 void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size);
-void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
 // This submission's descriptor sets by content key: open addressing, emptied by moving the generation (an unordered_map's node per set
 // and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
 struct SetCache {
@@ -283,6 +293,7 @@ VkPipeline g_earlyz_pipe = VK_NULL_HANDLE;
 GraphicsKey g_pipe_key;             // the key the bound pipeline was made from (the pre-pass uses it with the colour writes masked off)
 bool g_pipe_key_valid = false;
 uint64_t g_draw_uint_samplers = 0;  // fragment refl.bindings bitmask bound to colour integer textures in this draw
+bool g_draw_single_mip = false;
 uint64_t g_earlyz_draws = 0;        // draws emulated this session (trace summary)
 
 // [nvn] earlyz_mask (default 1, HANDOVER 45.2): derive the registration mask from the list after every light-list draw. The OR
@@ -391,8 +402,13 @@ uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is 
 constexpr uint32_t kOccSlots = 2048;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
-uint32_t g_occ_next = 0;
+struct QueryRing {
+    uint32_t next = 0;
+    uint32_t reset_remaining = 0;
+};
+QueryRing g_occ_ring;
 int32_t g_occ_active = -1, g_occ_last = -1;
+int32_t g_occ_single_draw = -1;  // reserved slot, begun and ended around one draw in its render pass
 
 bool occ_ready() {
     if (g_occ_pool) return true;
@@ -406,22 +422,12 @@ bool occ_ready() {
 }
 
 uint8_t g_key_dummy_binding = 0;      // 1 + the binding that feeds the defaults of unset vertex attributes (0: none)
-bool g_want_depth_ro = false;         // some texture this draw samples is the current depth attachment
-bool g_depth_general = false;         // ... and the draw writes that attachment's stencil too, so it needs GENERAL
+VkImageAspectFlags g_depth_samples = 0;  // aspects sampled through explicit bindings on the current depth attachment
 uint32_t g_color_general = 0;         // bit i: colour attachment i is also a storage image of this draw (image load/store to a render target)
 uint32_t g_color_feedback = 0;        // bit i: colour attachment i is sampled in-place via VK_EXT_attachment_feedback_loop_layout
 std::vector<Texture*> g_storage_bound;   // the storage images prepare_textures moved to GENERAL for this draw
 std::vector<Texture*> g_storage_unscale; // of those, the ones that must be unscaled ([gfx] render_scale: written, or bound to compute)
 
-// The layout the depth-stencil attachment has for a pass. A pass that only samples it can leave it read-only; one that
-// samples it AND writes its stencil cannot, because Vulkan has no "sampled and writable" depth layout - the descriptor
-// would say DEPTH_STENCIL_READ_ONLY_OPTIMAL while the attachment is DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-// (VUID-vkCmdDrawIndexed-imageLayout-00344). GENERAL is the one layout valid for both uses.
-VkImageLayout depth_pass_layout(bool depth_ro, bool depth_general) {
-    return depth_ro      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-           : depth_general ? VK_IMAGE_LAYOUT_GENERAL
-                           : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-}
 bool g_vb_bound_in_cb = false;        // vkCmdBindVertexBuffers2 was called in this command buffer (dynamic strides need one)
 
 // [nvn] trace_frame = N (NXRT_NVN_TRACE_FRAME): every draw, clear, copy and dispatch of the frame that is presented as number N is logged
@@ -441,7 +447,7 @@ bool g_xfb_slot_written[kXfbSlots] = {};
 // (up to the matching ReportCounter, in the same list) holds an indirect or feedback draw starts a query the GPU counts those draws with;
 // the CPU counts the other draws exactly (count_primitives) but cannot know the primitives of a draw whose arguments the GPU holds.
 // [0] pipeline statistics (input assembly primitives; a converted quad counts as its two triangles), [1] transform feedback stream 0 query.
-struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false; uint32_t next = 0; int32_t active = -1, last = -1; };
+struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false; QueryRing ring; int32_t active = -1, last = -1; };
 constexpr uint32_t kCounterSlots = 64;
 CounterWindow g_cw[2];
 int g_dbg_depth = 0;                  // debug labels open in this submission (PushDebugGroup / PopDebugGroup)
@@ -619,7 +625,8 @@ void draw_occ_frame_begin(VkCommandBuffer cb) {
     NXLOG_I(kTag, "draw_occ: query window reset on command buffer %p", static_cast<void*>(cb));
 }
 bool draw_occ_begin(uint32_t* q) {
-    if (!g_docc_on || !g_trace || !F || g_docc_pool == VK_NULL_HANDLE || g_docc_used >= kDrawOccMax) return false;
+    if (!g_docc_on || !g_trace || !F || g_docc_pool == VK_NULL_HANDLE || g_docc_used >= kDrawOccMax ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0) return false;
     *q = g_docc_used++;
     vkCmdBeginQuery(F->cb, g_docc_pool, *q, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     return true;
@@ -631,10 +638,22 @@ void draw_occ_end(uint32_t q) {
     g_docc_list.push_back({g_trace_n, q});
 }
 struct DrawOccScope {
-    bool on;
     uint32_t q = 0;
-    DrawOccScope() : on(draw_occ_begin(&q)) {}
-    ~DrawOccScope() { if (on) draw_occ_end(q); }
+    bool trace;
+    const int32_t guest = g_occ_single_draw;
+    DrawOccScope() : trace(draw_occ_begin(&q)) {
+        if (guest >= 0) {
+            vkCmdBeginQuery(F->cb, g_occ_pool, guest, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        }
+    }
+    ~DrawOccScope() {
+        if (guest >= 0) {
+            vkCmdEndQuery(F->cb, g_occ_pool, guest);
+            g_occ_last = guest;
+            g_occ_single_draw = -1;
+        }
+        if (trace) draw_occ_end(q);
+    }
 };
 void draw_occ_report() {
     if (!g_docc_on || !g_docc_pool || g_docc_list.empty()) return;
@@ -921,24 +940,49 @@ bool end_pass(bool to_pass = false) {
         char b[112];
         std::snprintf(b, sizeof b, "pass %ux%u c%u:%d d%d%s", P.extent.width, P.extent.height, P.ncolor, static_cast<int>(P.color_fmt[0]), static_cast<int>(P.depth_fmt),
                       P.depth_ro ? " ro" : "");
+        if (g_cube_mips.active()) {
+            const auto extent = tex_image_extent(P.color[0].tex);
+            std::snprintf(b, sizeof b, "cube mip draws %ux%u c1:%d", extent.width, extent.height, static_cast<int>(P.color_fmt[0]));
+        }
         gpass_stamp(*F, b, g_pass_draws);
         char vb[128];
         std::snprintf(vb, sizeof vb, "gv:%s", b);
         ft::mark(vb, static_cast<uint32_t>(std::min<uint64_t>(g_pass_verts, 0xffffffffull)));
     }
+    if (g_cube_mips.active()) {
+        static bool reported = false;
+        if (!reported && g_cube_mips.touched_layers() > 1) {
+            reported = true;
+            NXLOG_I(kTag, "grouped %u cube mip draws across %u subresources in one rendering pass",
+                    g_pass_draws, g_cube_mips.touched_layers());
+        }
+        g_cube_mips.publish(*F);
+        gstamp("cube mip stores");
+        g_pass_unsafe = true;  // order transfer writes to all published subresources
+    }
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
-        auto remember = [](Texture* t, VkImageLayout l) {
+        g_pending_attachment_access_ordered = false;
+        auto remember = [](const Target& target, VkImageLayout l) {
+            Texture* t = target.tex;
             if (!t || !tex_gpu(t)) return;
-            for (const PendingWrite& w : g_pending) if (w.tex.get() == t) return;
-            g_pending.push_back({Ref<Texture>::share(t), l});
+            const uint64_t end = uint64_t(target.layer) + target.layers;
+            for (PendingWrite& w : g_pending) {
+                if (w.tex.get() != t || w.layout != l || w.level != target.level) continue;
+                // Cover disjoint writes with a conservative interval to bound
+                // the record count independently of the array's layer count.
+                w.first_layer = std::min(w.first_layer, target.layer);
+                w.layer_end = std::max(w.layer_end, end);
+                return;
+            }
+            g_pending.push_back({Ref<Texture>::share(t), l, target.level, target.layer, end});
         };
         for (uint32_t i = 0; i < P.ncolor; ++i)
-            remember(P.color[i].tex, (P.color_general >> i & 1u)
+            remember(P.color[i], (P.color_general >> i & 1u)
                                          ? VK_IMAGE_LAYOUT_GENERAL
                                          : ((P.color_feedback >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                          : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
-        if (!P.depth_ro) remember(P.depth.tex, depth_pass_layout(P.depth_ro, P.depth_general));
+        if (!P.depth_ro) remember(P.depth, P.depth_layout);
     } else {
         memory_barrier(F->cb);
         g_pending.clear();
@@ -953,6 +997,35 @@ bool end_pass(bool to_pass = false) {
     g_vb_dirty_mask = 0xFFFF;
     split_maybe();
     return barrier_emitted;
+}
+
+// Guest fragment-order barriers order raster work. Texture invalidation also
+// applies to samples in the pre-raster shader stages. Keep compute and transfer
+// consumers in scope and keep the source global, including earlier submissions.
+bool end_fragment_ordered_pass(uint32_t bits) {
+    constexpr uint32_t order = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT;
+    if (!g_tracked || g_pass_unsafe || P.color_general || P.depth_layout == VK_IMAGE_LAYOUT_GENERAL ||
+        P.depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL || P.color_feedback ||
+        !(bits & order) || (bits & ~(order | NVN_BARRIER_INVALIDATE_TEXTURE_BIT))) return false;
+
+    end_pass(true);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    if (bits & NVN_BARRIER_INVALIDATE_TEXTURE_BIT)
+        mb.dstStageMask |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(F->cb, &di);
+    // Reusing the same attachment needs no second attachment-to-attachment
+    // barrier. Retain the records for callers that need a stronger dependency.
+    g_pending_attachment_access_ordered = true;
+    return true;
 }
 
 // [nvn] split_draws = N (0 = off): after N draws, at this pass boundary, the commands recorded so far go to the GPU (nvn_gpu.cpp
@@ -985,10 +1058,23 @@ void split_maybe() {
 
 // A pass is about to use `t` as an attachment in `layout`. An earlier pass that ended without a barrier wrote it, and no layout change
 // (which would carry the dependency) happens in between: the two passes need a barrier.
-bool pending_conflict(Texture* t, VkImageLayout layout) {
+bool pending_conflict(const Target& target, VkImageLayout layout) {
+    Texture* t = target.tex;
     if (!t || g_pending.empty()) return false;
-    for (const PendingWrite& w : g_pending)
-        if (same_image(w.tex.get(), t) && tex_layout(t) == w.layout && layout == w.layout) return true;
+    const bool attachment_only = layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (g_pending_attachment_access_ordered && attachment_only) return false;
+    // An attachment first used through an alias may not have resolved its GPU
+    // backing yet. Layout transitions still cover the whole image.
+    if ((!t->gpu && !tex_gpu_attachment(t)) || tex_layout(t) != layout) return false;
+    for (const PendingWrite& w : g_pending) {
+        if (w.layout != layout || !same_image(w.tex.get(), t)) continue;
+        if (!attachment_only || t->vpool || w.tex.get() != t) return true;
+        if (w.level != target.level) continue;
+        // A 3D mip is one Vulkan subresource: attachment load/store may touch
+        // the whole mip even when its 2D view selects one depth slice.
+        if (t->b.target == NVN_TEXTURE_TARGET_3D ||
+            (target.layer < w.layer_end && w.first_layer < uint64_t(target.layer) + target.layers)) return true;
+    }
     return false;
 }
 
@@ -997,7 +1083,7 @@ bool pending_conflict(Texture* t, VkImageLayout layout) {
 bool logic_op_active() { return S.color.logic_op != 0 && S.color.logic_op != NVN_LOGIC_OP_COPY && device().features().logic_op; }
 bool int_outputs_wanted() { return logic_op_active() && S.stage[kFragment] && fs_int_outputs_available(S.stage[kFragment]); }
 
-Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
+Target target_subresources(Texture* t, const TextureViewInfo& v, bool has_view) {
     Target tg;
     tg.tex = t;
     if (has_view) {
@@ -1007,24 +1093,33 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
             tg.layers = std::max(1, v.num_layers);
         }
         else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) tg.layers = t->layers;   // a view without layers
-        if (v.has_format) {
-            const FormatInfo* fi = format_info(v.format);
-            if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = fi->vk;
-        }
     } else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) {
         // no view: an array or cube map target is attached with all its layers (layered rendering: a geometry shader picks the layer with
         // gl_Layer; without it the shaders draw to layer 0)
         tg.layers = t->layers;
+    }
+    return tg;
+}
+
+Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
+    Target tg = target_subresources(t, v, has_view);
+    if (has_view && v.has_format) {
+        const FormatInfo* fi = format_info(v.format);
+        if (fi) tg.view_format = fi->vk;
     }
     // the resolved attachment format is part of the target's identity, so a pass is restarted when it changes
     if (tg.tex && int_outputs_wanted()) tg.view_format = tex_attachment_format(tg.tex, tg.view_format, true);
     return tg;
 }
 
-bool targets_match() {
+bool targets_match(uint32_t volume_layers = 0) {
     if (P.ncolor != S.ncolor) return false;
-    for (uint32_t i = 0; i < S.ncolor; ++i)
-        if (!(P.color[i] == make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]))) return false;
+    if (P.volume_layers != volume_layers) return false;
+    for (uint32_t i = 0; i < S.ncolor; ++i) {
+        Target target = make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]);
+        if (volume_layers) { target.layer = 0; target.layers = volume_layers; }
+        if (!(P.color[i] == target)) return false;
+    }
     return P.depth == make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view);
 }
 
@@ -1073,17 +1168,33 @@ VkClearRect full_rect();
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
-bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool writes = false, bool depth_general = false,
-                 uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false) {
+bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, bool writes = false,
+                 uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false,
+                 const VkClearValue* full_color_clears = nullptr, uint32_t volume_layers = 0, bool cube_run = false) {
+    if (g_cube_mips.active()) {
+        const Target t = make_target(S.color_tex[0].get(), S.color_view[0], S.color_has_view[0]);
+        if (cube_run && g_cube_mips.contains(t.tex, t.layer)) {
+            P.color[0] = t;
+            const auto extent = tex_image_extent(t.tex, t.level);
+            P.extent = {extent.width, extent.height};
+            P.targets_clean = true;
+            g_cube_mips.attach(t.layer, t.level);
+            g_dirty |= kDynVp;
+            return true;
+        }
+        end_pass(true);
+    }
+    const bool depth_ro = depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const bool mixed = depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
     if (P.open && P.discard_only && !discard_draw) end_pass(true);
     const bool want_int_out = int_outputs_wanted();
-    if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
+    if (P.open && P.volume_layers == volume_layers && P.targets_clean && P.int_outputs == want_int_out && P.depth_layout == depth_layout &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
         (!writes || S.ncolor || S.depth_tex))
         return true;
     const VkExtent2D bare = writes && !S.ncolor && !S.depth_tex ? viewport_extent() : VkExtent2D{0, 0};
-    const bool matched = P.open && targets_match();
-    if (matched && P.depth_ro == depth_ro && P.depth_general == depth_general && P.color_general == color_general &&
+    const bool matched = P.open && targets_match(volume_layers);
+    if (matched && P.depth_layout == depth_layout && P.color_general == color_general &&
         (P.color_feedback & color_feedback) == color_feedback &&
         bare.width <= P.extent.width && bare.height <= P.extent.height) {
         P.targets_clean = true;
@@ -1098,16 +1209,17 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
         for (uint32_t i = 0; i < S.ncolor && !conflict; ++i) {
             const VkImageLayout want_cl = (color_general >> i & 1u) ? VK_IMAGE_LAYOUT_GENERAL
                 : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            conflict = pending_conflict(S.color_tex[i].get(), want_cl);
+            conflict = pending_conflict(target_subresources(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]), want_cl);
         }
         if (!conflict && S.depth_tex)
-            conflict = pending_conflict(S.depth_tex.get(), depth_pass_layout(depth_ro, depth_general));
+            conflict = pending_conflict(target_subresources(S.depth_tex.get(), S.depth_view, S.depth_has_view), depth_layout);
         if (conflict) {
             VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
             mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            if (mixed) mb.dstStageMask |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
             mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -1123,8 +1235,9 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
     g_pass_verts = 0;
     const float pass_scale = attach_targets(true);
     P = Pass();
+    P.volume_layers = volume_layers;
     P.depth_ro = depth_ro;
-    P.depth_general = depth_general;
+    P.depth_layout = depth_layout;
     P.color_general = color_general;
     P.color_feedback = cf;
     P.scale = pass_scale;
@@ -1138,6 +1251,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
         colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         Texture* t = S.color_tex[i].get();
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
+        if (volume_layers) { P.color[i].layer = 0; P.color[i].layers = volume_layers; }
         if (!t || !tex_gpu(t)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         // a render target that the same draw writes through a storage image has to be GENERAL: the descriptor says
@@ -1161,6 +1275,10 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
             TRACE("    pass begin: color %u t%u load %s fresh %d fmt %u level %u layer %u draws since the last pass %d", i, t->id,
                   fresh ? "CLEAR" : "LOAD", fresh ? 1 : 0, static_cast<unsigned>(P.color[i].view_format), P.color[i].level, P.color[i].layer, g_pass_draws);
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (full_color_clears) {
+            colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            colors[i].clearValue = full_color_clears[i];
+        }
         P.color_fmt[i] = tex_attachment_format(t, P.color[i].view_format, int_outputs_wanted());
         if (g_trace)
             TRACE("    pass color %u t%u requested %u resolved %u (image %u) mutable %d", i, t->id, static_cast<unsigned>(P.color[i].view_format),
@@ -1175,17 +1293,21 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
     bool have_depth = false;
     if (dt && tex_gpu(dt)) {
         const bool fresh = tex_layout(dt) == VK_IMAGE_LAYOUT_UNDEFINED;
-        const VkImageLayout dlayout = depth_pass_layout(depth_ro, depth_general);
-        tex_transition(dt, *F, dlayout);
+        tex_transition(dt, *F, depth_layout);
         if (!depth_ro) tex_mark_gpu_written(dt);
         VkImageView v = tex_attachment_view(dt, P.depth.level, P.depth.layer, P.depth.layers, P.depth.view_format);
         if (v) {
             depth.imageView = stencil.imageView = v;
-            depth.imageLayout = stencil.imageLayout = dlayout;
+            depth.imageLayout = stencil.imageLayout = depth_layout;
             depth.loadOp = stencil.loadOp = (fresh && !depth_ro) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             // A read-only depth/stencil attachment keeps its backing contents.
             // STORE_OP_NONE avoids a tile write-back when it was only tested.
-            depth.storeOp = stencil.storeOp = depth_ro && !depth_general ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+            if (mixed) {
+                static bool reported = false;
+                if (!reported) { reported = true; NXLOG_I(kTag, "sampling read-only depth while the pass writes stencil"); }
+            }
+            depth.storeOp = (depth_ro || mixed) ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+            stencil.storeOp = depth_ro ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
             depth.clearValue.depthStencil = {1.0f, 0};
             stencil.clearValue.depthStencil = {1.0f, 0};
             P.depth_fmt = tex_vk_format(dt);
@@ -1257,7 +1379,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
     // but avoid loading and storing the preceding draw's G-buffer on tile GPUs.
     // A fresh attachment still needs the implicit clear above. The window may
     // receive an aspect-ratio clear independently of the guest draw.
-    if (discard_draw && !cf && !color_general && !depth_general && !depth_ro && P.samples == 1 &&
+    if (discard_draw && !cf && !color_general && depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && P.samples == 1 &&
         !(S.color_tex[0] && S.color_tex[0]->is_display) && (!have_depth || depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) &&
         std::none_of(colors, colors + S.ncolor, [](const auto& a) { return a.imageView && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; })) {
         P.discard_only = true;
@@ -1269,6 +1391,14 @@ bool ensure_pass(VkClearAttachment* initial_clear, bool depth_ro = false, bool w
         ri.pColorAttachments = ri.pDepthAttachment = ri.pStencilAttachment = nullptr;
         ri.renderArea.extent = {1, 1};
         ri.layerCount = 1;
+    }
+    if (cube_run && colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && colors[0].imageView &&
+        g_cube_mips.begin(*F, P.color[0].tex, P.color[0].layer, P.color_fmt[0])) {
+        g_cube_mips.attach(P.color[0].layer, P.color[0].level);
+        colors[0].imageView = g_cube_mips.view();
+        const auto base = tex_image_extent(P.color[0].tex);
+        ri.renderArea.extent = {base.width, base.height};
+        ri.layerCount = g_cube_mips.layers();
     }
     gstamp("pass setup");
     {
@@ -1625,7 +1755,7 @@ uint32_t read_handle_word(int stage, int bank, int word) {
     return v;
 }
 
-// [nvn] resolve_memo (default on): within one draw or dispatch each texture and image binding is resolved once. samples_depth_target,
+// [nvn] resolve_memo (default on): within one draw or dispatch each texture and image binding is resolved once. sampled_depth_aspects,
 // vol3d_prepare, prepare_textures, feedback_prepare, support_for_draw and build_set each resolved every binding again, each time under the
 // pool locks (notes/rt.md). Nothing between those calls changes what a binding resolves to: no op runs inside a draw's setup.
 bool memo_on() {
@@ -1821,16 +1951,24 @@ bool shares_image(Texture* a, const Texture* b) {
     return a->gpu != nullptr && a->gpu == b->gpu;
 }
 
-// True when a texture the program samples is the depth attachment of the current target set: the draw then runs in a pass whose depth
-// attachment is read-only (DEPTH_STENCIL_READ_ONLY_OPTIMAL serves as attachment and as sampled layout).
-bool samples_depth_target(const ProgLayout& pl) {
-    if (!S.depth_tex || pl.sampler_binding_idx.empty()) return false;
+// A combined depth/stencil image can be bound through multiple NVN aliases.
+// Only select a depth-only sampling layout when every matching view is known
+// to select depth. Integer, ambiguous and bindless reads retain GENERAL when
+// a draw writes stencil.
+VkImageAspectFlags sampled_depth_aspects(const ProgLayout& pl) {
+    if (!S.depth_tex) return 0;
+    VkImageAspectFlags aspects = 0;
     for (uint32_t bi : pl.sampler_binding_idx) {
         const BindingDesc& d = pl.bindings[bi];
         TexResolved tmp;
-        if (shares_image(resolve_texture_ref(d, tmp).tex, S.depth_tex.get())) return true;
+        const auto& r = resolve_texture_ref(d, tmp);
+        if (!shares_image(r.tex, S.depth_tex.get())) continue;
+        aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        const auto& request = make_request(d.shader->refl.bindings[d.index], r);
+        if (pl.has_set[kPoolSet] || request.component != 1 || !(request.depth_aspect || request.depth_compare))
+            return aspects | VK_IMAGE_ASPECT_STENCIL_BIT;
     }
-    return false;
+    return aspects;
 }
 
 // A colour attachment cannot be sampled in the pass that renders to it (no feedback loops): the binding gets the dummy view.
@@ -1919,6 +2057,41 @@ Texture* feedback_clone(Texture* t) {
     return tex_gpu_scaled(c.get(), tex_scale(t)) ? c.get() : nullptr;
 }
 
+struct FeedbackCopy {
+    Texture* src;
+    Texture* dst;
+};
+
+// The destinations are private snapshot images. Prepare independent attachments first,
+// keep the blits together, then make the results visible to the sampling draw.
+void record_feedback_copies(const std::vector<FeedbackCopy>& copies) {
+    if (copies.empty()) return;
+    end_pass(true);    // image layout transitions synchronize tracked attachment writes
+    flush_write_mem_barrier();
+    for (const FeedbackCopy& copy : copies) {
+        tex_ensure_current(copy.src, *F);
+        tex_transition(copy.src, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        tex_transition(copy.dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    static std::vector<VkImageCopy> regions;
+    for (const FeedbackCopy& copy : copies) {
+        regions.clear();
+        for (uint32_t lv = 0; lv < tex_levels(copy.src); ++lv) {
+            VkImageCopy rc = {};
+            rc.srcSubresource = {tex_aspect(copy.src), lv, 0, tex_layers(copy.src)};
+            rc.dstSubresource = {tex_aspect(copy.dst), lv, 0, tex_layers(copy.dst)};
+            rc.extent = tex_image_extent(copy.src, lv);
+            regions.push_back(rc);
+        }
+        vkCmdCopyImage(F->cb, tex_image(copy.src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(copy.dst),
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+        tex_mark_gpu_written(copy.dst);
+        gstamp("feedback copy");
+    }
+    for (const FeedbackCopy& copy : copies) tex_transition(copy.dst, *F, tex_sampled_layout(copy.dst));
+    counters().copies.fetch_add(copies.size(), std::memory_order_relaxed);
+}
+
 void feedback_prepare(const ProgLayout& pl) {
     g_fb_use.clear();
     g_color_feedback = 0;
@@ -1962,6 +2135,8 @@ void feedback_prepare(const ProgLayout& pl) {
             rt_gpu[i] = a->gpu;
         }
     }
+    static std::vector<FeedbackCopy> copies;
+    copies.clear();
     bool any = false;
     for (uint32_t bi : pl.sampler_binding_idx) {
         const BindingDesc& d = pl.bindings[bi];
@@ -2046,22 +2221,13 @@ void feedback_prepare(const ProgLayout& pl) {
             g_fb_use[r.tex] = c;
             continue;
         }
-        end_pass();
-        tex_ensure_current(r.tex, *F);                                    // storage the game wrote since the image was made reaches the copy too
-        tex_transition(r.tex, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);   // the next pass moves it back to the attachment layout and loads it
-        tex_transition(c, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        std::vector<VkImageCopy> regions;
-        for (uint32_t lv = 0; lv < tex_levels(r.tex); ++lv) {
-            const VkExtent3D e = tex_image_extent(r.tex, lv);
-            VkImageCopy rc = {};
-            rc.srcSubresource = {tex_aspect(r.tex), lv, 0, tex_layers(r.tex)};
-            rc.dstSubresource = {tex_aspect(c), lv, 0, tex_layers(c)};
-            rc.extent = e;
-            regions.push_back(rc);
+        // Two guest texture objects may alias one source image. Its second
+        // tex_ensure_current can upload different bytes; finish the first copy first.
+        if (std::any_of(copies.begin(), copies.end(), [&](const FeedbackCopy& copy) { return same_image(copy.src, r.tex); })) {
+            record_feedback_copies(copies);
+            copies.clear();
         }
-        vkCmdCopyImage(F->cb, tex_image(r.tex), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
-        tex_mark_gpu_written(c);
-        tex_transition(c, *F, tex_sampled_layout(c));
+        copies.push_back({r.tex, c});
         g_fb_valid.insert(r.tex);
         g_fb_use[r.tex] = c;
         {   // one line per fragment shader that samples its own colour attachment (HANDOVER 51: which draws the copy covers)
@@ -2071,9 +2237,8 @@ void feedback_prepare(const ProgLayout& pl) {
                 NXLOG_I(kTag, "feedback copy: fs %s samples its own colour attachment %u (%s %dx%d): the copy is bound for this draw", fsh, r.tex->id,
                         r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
         }
-        counters().copies.fetch_add(1, std::memory_order_relaxed);
-        gstamp("feedback copy");
     }
+    record_feedback_copies(copies);
     // [nvn] fb_memo = 2, or the sampled check of mode 1: a hit was recomputed - the two answers must agree (xc2-recomp's
     // XC2_TEX_MEMO=2 does the same check).
     if (recheck && g_fb_key_any != any && g_fb_memo_bad++ < 8)
@@ -2184,6 +2349,21 @@ void vol3d_prepare(const ProgLayout& pl) {
 
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
+static bool uses_sampled_rg(const BindingDesc& d, const TexResolved& r) {
+#ifdef __APPLE__
+    static const bool enabled = config_get_bool("nvn", "compact_rg_textures", true);
+    if (!enabled || d.stages != VK_SHADER_STAGE_FRAGMENT_BIT || d.index < 0 || d.index >= 64 ||
+        !(d.shader->rg_sample_bindings & (uint64_t{1} << d.index)) || !r.has_sampler || !r.smp_ptr || !r.vk_sampler ||
+        (r.has_view && r.view.has_format && r.view.format != NVN_FORMAT_RGBA8))
+        return false;
+    const SamplerInfo& s = *r.smp_ptr;
+    return (s.min_filter == NVN_MIN_FILTER_NEAREST || s.min_filter == NVN_MIN_FILTER_LINEAR) &&
+           s.max_anisotropy <= 1 && s.compare_mode == NVN_COMPARE_MODE_NONE && s.reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
+#else
+    return false;
+#endif
+}
+
 void prepare_textures(const ProgLayout& pl) {
     vol3d_prepare(pl);
     // kept from call to call (render thread; never re-entered): three heap allocations a draw otherwise
@@ -2194,6 +2374,9 @@ void prepare_textures(const ProgLayout& pl) {
     g_storage_unscale.clear();
     bool written_gfx = false;   // a draw (not a dispatch) writes a storage image, which stays unscaled
     uint64_t uint_samplers = 0;
+    const ShaderInfo* fs = S.stage[kFragment];
+    const uint64_t wanted_mips = fs && fs->single_mip_bindings && single_mip_lod_enabled() ? fs->single_mip_bindings : 0;
+    uint64_t matched_mips = 0;
     static const bool uint_tex_patch = nxrt::config_get_bool("nvn", "uint_tex_patch", true);
     static const bool ui_probe = nxrt::config_get_bool("fs", "tag_textures", false);
     for (uint32_t bi : pl.prep_tex_idx) {
@@ -2201,7 +2384,8 @@ void prepare_textures(const ProgLayout& pl) {
         TexResolved tmp;
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             const TexResolved& r = resolve_image_ref(d, tmp);
-            if (!r.tex || !tex_gpu(r.tex) || !tex_has_storage(r.tex)) continue;
+            const StorageImageUsage usage = tex_storage_usage(r.tex);
+            if (usage == StorageImageUsage::Unsupported) continue;
             g_storage_bound.push_back(r.tex);
             // [gfx] render_scale: an image a fragment shader only reads (imageLoad at its own pixel, XC2 NS2's decals reading the G-buffer
             // normals) keeps its scale: the translator scales imageLoad coordinates like texelFetch (TexelFetchScale), and support_for_draw
@@ -2221,7 +2405,8 @@ void prepare_textures(const ProgLayout& pl) {
                     }
                 }
             }
-            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep)) need_storage.push_back(r.tex);
+            if (usage == StorageImageUsage::NeedsUpgrade || r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL ||
+                (tex_scale(r.tex) != 1.0f && !keep)) need_storage.push_back(r.tex);
             if (!keep) g_storage_unscale.push_back(r.tex);
             if (!keep && d.nvn_stage != kCompute) written_gfx = true;
             continue;
@@ -2242,6 +2427,15 @@ void prepare_textures(const ProgLayout& pl) {
         if (!tex_gpu(r.tex)) continue;
         const bool depth_owned = shares_image(r.tex, S.depth_tex.get());
         const bool fb_owned = d.nvn_stage != kCompute && is_color_feedback(r.tex);
+        if (!fb_owned && !depth_owned && uses_sampled_rg(d, r) && tex_needs_rg_copy(r.tex, make_request(b, r))) {
+            end_pass(true);
+            tex_prepare_rg_copy(r.tex, *F);
+        }
+        if (wanted_mips && d.shader == fs && d.nvn_stage == kFragment && d.index >= 0 && d.index < 64 && !fb_owned &&
+            r.has_sampler && r.vk_sampler && r.smp_ptr && single_mip_sampler(*r.smp_ptr) &&
+            single_mip_view(r.tex, r.has_view ? &r.view : nullptr)) {
+            matched_mips |= uint64_t{1} << d.index;
+        }
         if (uint_tex_patch && d.nvn_stage == kFragment && d.index >= 0 && d.index < 64 &&
             b.image.component == ScalarType::Float && !b.image.depth) {
             bool want_uint = false;
@@ -2276,6 +2470,7 @@ void prepare_textures(const ProgLayout& pl) {
         }
     }
     g_draw_uint_samplers = uint_samplers;
+    g_draw_single_mip = wanted_mips && matched_mips == wanted_mips && !uint_samplers;
     if (pl.has_set[kPoolSet]) {
         // a shader indexing the pools may sample any registered texture: those not ready, except what the pass renders to (their pool
         // elements hold the dummy meanwhile, nvn_pipeline.cpp)
@@ -2359,6 +2554,7 @@ void prepare_textures(const ProgLayout& pl) {
         if (tex_scale(t) != 1.0f && std::find(g_storage_unscale.begin(), g_storage_unscale.end(), t) != g_storage_unscale.end())
             tex_rescale(t, *F, 1.0f, "bound as a storage image");   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
         if (t->is_display && extras::hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
+        if (!tex_require_storage(t, *F)) continue;
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_GENERAL);
         tex_mark_gpu_written(t);
@@ -3313,8 +3509,16 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 VkImageView v = tex_sampled_view(r.tex, vr);
                 if (v) {
                     ii.imageView = v;
-                    ii.imageLayout = hw_fb_loop ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-                                                : (tex_layout(r.tex) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : tex_sampled_layout(r.tex));
+                    const VkImageLayout layout = tex_layout(r.tex);
+                    if (hw_fb_loop) ii.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+                    else if (layout == VK_IMAGE_LAYOUT_GENERAL || layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ii.imageLayout = layout;
+                    else ii.imageLayout = tex_sampled_layout(r.tex);
+                    if (!hw_fb_loop && r.tex == r_ref.tex && uses_sampled_rg(d, r)) {
+                        if (VkImageView narrow = tex_rg_copy_view(r.tex, vr)) {
+                            ii.imageView = narrow;
+                            ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        }
+                    }
                     if (r.has_sampler && r.smp_ptr) {
                         const SamplerInfo& s0 = *r.smp_ptr;
                         static const bool clamp_rt = nxrt::config_get_bool("nvn", "rt_sampler_clamp", true);
@@ -4725,7 +4929,87 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
 }
 const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_gen_tcs; }
 
-bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out) {
+// A run of direct draws to adjacent slices of the same 3D targets can keep
+// those targets attached. Keep the first draw in its original single-slice
+// pass so a fresh target gets its normal load/clear, and isolated slices pay
+// no extra cost. The shader variant only borrows an otherwise unused instance ID.
+bool can_route_layers(const ProgLayout& pl) {
+    if (S.depth_tex || P.depth.tex || S.rasterizer_discard || S.stage[kGeometry] || S.stage[kTessCtl] || S.stage[kTessEval] ||
+        g_xfb_active || pl.has_storage_writes || g_color_general || g_color_feedback || !g_fb_use.empty() ||
+        g_trace || g_docc_on || g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return false;
+    const auto& vs = S.stage[kVertex]->refl;
+    const auto* fs = S.stage[kFragment];
+    if (!fs || !vs.builtins_in.empty() || !fs->refl.builtins_out.empty() ||
+        std::any_of(vs.builtins_out.begin(), vs.builtins_out.end(), [](uint32_t id) { return id == 9 || id == 10; }) ||
+        std::any_of(fs->refl.builtins_in.begin(), fs->refl.builtins_in.end(), [](uint32_t id) { return id != 15; })) return false;
+    for (uint32_t i = 0; i < S.attr_count; ++i) {
+        const int stream = S.attr[i].stream;
+        if (stream < 0 || stream >= 16 || S.stream[stream].divisor) return false;
+    }
+    return true;
+}
+
+uint32_t volume_draw_layers(const ProgLayout& pl) {
+    if (!P.open || !S.ncolor || P.ncolor != S.ncolor || !S.color_tex[0] ||
+        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_3D || !device().features().vertex_layer_ext || !can_route_layers(pl)) return 0;
+    const uint32_t slice = S.color_layer[0];
+    if (!P.volume_layers && slice != P.color[0].layer + 1) return 0;
+    uint32_t layers = 0;
+    for (uint32_t i = 0; i < S.ncolor; ++i) {
+        Texture* t = S.color_tex[i].get();
+        const Target& prev = P.color[i];
+        if (!t || t != prev.tex || t->b.target != NVN_TEXTURE_TARGET_3D || t->vpool || !S.color_has_view[i] ||
+            !S.color_view[i].has_layers || S.color_layers[i] != 1 || S.color_layer[i] != slice ||
+            S.color_level[i] != prev.level || tex_layout(t) != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return 0;
+        const Target target = make_target(t, S.color_view[i], true);
+        const uint32_t depth = tex_image_extent(t, target.level).depth;
+        if (depth < 2 || slice >= depth || (i && layers != depth) || target.view_format != prev.view_format ||
+            depth > device().properties().limits.maxFramebufferLayers) return 0;
+        layers = depth;
+        if (!P.volume_layers && !tex_attachment_view(t, target.level, 0, depth, target.view_format, int_outputs_wanted())) return 0;
+        for (uint32_t j = 0; j < i; ++j) if (same_image(t, S.color_tex[j].get())) return 0;
+    }
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || d.shader->refl.bindings[d.index].count != 1) return 0;
+        const TexResolved r = resolve_texture(d);
+        for (uint32_t i = 0; i < S.ncolor; ++i)
+            if (same_image(r.tex, S.color_tex[i].get())) return 0;
+    }
+    return layers;
+}
+
+// A cube array with adjacent mip draws can share a layered attachment even
+// when the mip dimensions differ. Keep the first draw on its original image.
+bool cube_mip_draw(const ProgLayout& pl) {
+    if (!P.open || S.ncolor != 1 || P.ncolor != 1 || !S.color_tex[0] ||
+        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY || device().properties().vendorID != 0x106b ||
+        !device().features().vertex_layer_ext || !can_route_layers(pl)) return false;
+    Texture* t = S.color_tex[0].get();
+    if (t != P.color[0].tex || !t->gpu || !t->mem || !t->storage_size || t->vpool || t->b.samples > 1 ||
+        static_cast<uint32_t>(t->b.width) > CubeMipBatch::max_side ||
+        t->b.width != t->b.height || t->levels < 3 || t->levels > CubeMipBatch::max_levels ||
+        !S.color_has_view[0] || !S.color_view[0].has_layers || S.color_layers[0] != 1 ||
+        !tex_copy_attachment_ok(t) || tex_scale(t) != 1.0f || tex_scale_wanted(t) != 1.0f) return false;
+    const Target cur = make_target(t, S.color_view[0], true);
+    if (cur.level >= t->levels || cur.layer >= t->layers || t->layers - cur.layer / 6 * 6 < 6 ||
+        tex_attachment_format(t, cur.view_format, int_outputs_wanted()) != tex_vk_format(t)) return false;
+    if (g_cube_mips.active()) {
+        if (!g_cube_mips.contains(t, cur.layer)) return false;
+    } else if (cur.layer != P.color[0].layer || cur.level != P.color[0].level + 1 || cur.level != 1) {
+        return false;
+    }
+    for (const BindingDesc& b : pl.bindings) {
+        if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+        if (b.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.shader->refl.bindings[b.index].count != 1) return false;
+        TexResolved tmp;
+        Texture* input = resolve_texture_ref(b, tmp).tex;
+        if (!input || !input->gpu || same_image(input, t) || !CubeMipBatch::disjoint_storage(*t, *input)) return false;
+    }
+    return true;
+}
+
+bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out, bool single_quad = false) {
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) { log_once("draw-no-vs", "draw without a vertex shader skipped"); return false; }
@@ -4788,6 +5072,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (!pl) return false;
     MemoScope memo(*pl);
     if (pl->has_set[kPoolSet] && pool_state_moved(S.tpool.get(), S.spool.get())) { g_dirty |= kDesc; ++g_bind_gen; }   // registrations or layout moves since
+    if (g_cube_mips.active() && (!single_quad || !cube_mip_draw(*pl))) end_pass(true);
     // Only uniform buffers changed: set 0 is pushed again below and the sets this program bound in this command buffer stay (the textures
     // and storage buffers they hold are what the draw would resolve again). Anything else since then (a bind, a new pass or command
     // buffer, another program, a feedback loop) takes the full path.
@@ -4809,17 +5094,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.draws_desc;
         g_prog_writes = pl->has_storage_writes;
         attach_targets(false);
-        // Keep the depth-stencil attachment read-write when this draw writes stencil, even though it samples the depth:
-        // XC2 samples the depth plane and writes the stencil plane in one pass and the console's GPU keeps them apart
-        // (HANDOVER 20). With the attachment read-only the stencil write mask below is zeroed and every stencil mark the
-        // deferred lighting's class mask reads back is lost, which is what rendered those objects black.
-        static const bool stencil_under_ro = nxrt::config_get_bool("nvn", "stencil_under_ro", true);
-        const bool stencil_writes = stencil_under_ro && S.ds.stencil_test && (S.stencil_wmask[0] || S.stencil_wmask[1]);
-        const bool samples_depth = samples_depth_target(*pl);
-        g_want_depth_ro = samples_depth && !stencil_writes;
-        // sampled and stencil-written in the same pass: the attachment has to be GENERAL, or the sampler's layout and the
-        // attachment's disagree (VUID-vkCmdDrawIndexed-imageLayout-00344). The stencil write itself is unaffected.
-        g_depth_general = samples_depth && stencil_writes;
+        g_depth_samples = sampled_depth_aspects(*pl);
         rs_mark(kRsPrepAttach);
         prepare_textures(*pl);
         // A colour attachment that this draw also writes through a storage image (image load/store to a render
@@ -4899,7 +5174,33 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     rs_mark(kRsFb);
     const bool discard_draw = S.rasterizer_discard && !S.stage[kFragment] && g_prog_writes && !g_xfb_active;
-    if (!ensure_pass(nullptr, g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback, discard_draw)) {
+    // Depth and stencil state can change between draws with identical descriptors.
+    // Choose the attachment layout from this draw's dynamic state each time.
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (g_depth_samples) {
+        static const bool stencil_under_ro = nxrt::config_get_bool("nvn", "stencil_under_ro", true);
+        bool stencil_writes = false;
+        if (stencil_under_ro && S.ds.stencil_test) {
+            for (unsigned face = 0; face < 2; ++face) {
+                stencil_writes |= (S.stencil_wmask[face] & 0xff) &&
+                    (vk_stencil_op(S.ds.stencil_fail[face]) != VK_STENCIL_OP_KEEP ||
+                     vk_stencil_op(S.ds.depth_fail[face]) != VK_STENCIL_OP_KEEP || vk_stencil_op(S.ds.depth_pass[face]) != VK_STENCIL_OP_KEEP);
+            }
+        }
+        const bool force_depth_write = fs_list_matches("depth_write_fs");
+        if (!stencil_writes && !force_depth_write) depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        else if (g_depth_samples == VK_IMAGE_ASPECT_DEPTH_BIT && !force_depth_write && !(S.ds.depth_test && S.ds.depth_write) &&
+                 !pl->has_storage_writes && tex_layout(S.depth_tex.get()) != VK_IMAGE_LAYOUT_UNDEFINED &&
+                 tex_aspect(S.depth_tex.get()) == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            depth_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+        } else depth_layout = VK_IMAGE_LAYOUT_GENERAL;
+    } else if (!S.ds.stencil_test && !(S.ds.depth_test && S.ds.depth_write) && !fs_list_matches("depth_write_fs") &&
+               tex_layout(S.depth_tex.get()) == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+        depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    }
+    const uint32_t volume_layers = single_quad ? volume_draw_layers(*pl) : 0;
+    const bool cube_run = single_quad && cube_mip_draw(*pl);
+    if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw, nullptr, volume_layers, cube_run)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -4919,13 +5220,46 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
+    bool readonly_depth_test = false;
+#ifdef __APPLE__
+    if (P.ncolor && P.samples == 1 && S.stage[kFragment] && S.stage[kFragment]->readonly_depth_mode &&
+        S.ds.depth_test && !S.ds.stencil_test && !S.ms.alpha_to_coverage && !g_prog_writes && !g_xfb_active &&
+        g_occ_active < 0 && g_occ_single_draw < 0 && !g_docc_on && g_cw[0].active < 0 && g_cw[1].active < 0 && readonly_depth_early_enabled()) {
+        // A writable attachment can still be read-only for this draw. Use the
+        // depth state actually submitted, including any per-shader overrides.
+        const EffectiveDepth depth = effective_depth(P);
+        readonly_depth_test = depth.test && !depth.write && depth.func != NVN_DEPTH_FUNC_ALWAYS;
+    }
+#endif
+    if (g_pipe_key_valid && readonly_depth_test != g_pipe_key.readonly_depth_test) g_dirty |= kPipe;
+    const bool layered_geometry = volume_layers != 0 || g_cube_mips.active();
+    if (g_pipe_key_valid && layered_geometry != bool(g_pipe_key.volume_layer)) g_dirty |= kPipe;
+    const bool single_mip = g_draw_single_mip && !g_su_view && g_fb_use.empty();
+    if (single_mip) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            NXLOG_I(kTag, "single_mip_lod: using explicit base-level samples for looped fragment shader %s", S.stage[kFragment]->hash.c_str());
+        }
+    }
+    if (g_pipe_key_valid && single_mip != g_pipe_key.single_mip_lod) g_dirty |= kPipe;
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
     if (g_dirty & kPipe) ++g_rs.draws_pipe;
     if ((g_dirty & kPipe) || topo != g_pipe_topo || !g_pipe) {
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
+        key.readonly_depth_test = readonly_depth_test;
+        key.single_mip_lod = single_mip;
+        key.volume_layer = layered_geometry;
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        if (key.volume_layer && !g_pipe) {
+            if (first_time_key("volume layer fallback"))
+                NXLOG_I(kTag, "volume slices: using the original slice pipeline for an unavailable layered variant");
+            if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw)) return false;
+            key.volume_layer = 0;
+            g_pipe = graphics_pipeline(key, *pl);
+        }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -4941,6 +5275,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     if (!g_pipe) return false;
+    if (P.volume_layers) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NXLOG_I(kTag, "volume slices: layered rendering for %u targets at %ux%ux%u",
+                    P.ncolor, P.extent.width, P.extent.height, P.volume_layers);
+        }
+    }
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
     if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) return false;
     if (g_trace) {
@@ -5437,6 +5779,10 @@ int quad_split_n() {
 // Does this QUADS draw qualify? Counted once per program so the log names the shaders the split would touch.
 bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
     if (mode != NVN_DRAW_PRIMITIVE_QUADS) return false;
+    // A read-only visibility box should count samples from the guest triangles.
+    // Color and depth-writing cloud surfaces still need their interpolated grid.
+    if ((g_occ_active >= 0 || g_occ_single_draw >= 0) && P.ncolor == 0 && !g_prog_writes &&
+        !g_xfb_active && !S.ds.stencil_test && !effective_depth(P).write) return false;
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) return false;
     const uint32_t quads = count / 4;
@@ -5462,101 +5808,143 @@ bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
 // 1-quad 40,000-unit horizontal raymarch/depth sheets (vs 818474df / vs 34fe41df) as huge QUADS spanning w=0; without subdivision,
 // AMD's triangle interpolator warps screen UV by +/-4..10 px across the sheet and jumps wildly on 1-ULP camera changes, creating
 // dark silhouette ghosts next to railings/objects. For 1..3 quads, we also require varying corner Z so 2D screen-space quads
-// (constant z=0.5) are left untouched. corner holds the 4 * quads vertex numbers, base vertex already added. False: draw as usual.
+// (constant z=0.5) are left untouched. The corner indices are relative to the draw's base vertex.
+// A zero index count selects the original geometry.
 struct QuadSplitGrid {
-    std::vector<uint8_t> verts;
-    std::vector<uint32_t> idx;
+    uint32_t quads = 0;
+    size_t stride = 0;
+    int offset = 0;
+    float corners[16][4][3];
+    gfx::Buffer buffer;
 };
-std::unordered_map<uint64_t, QuadSplitGrid> g_qs_grids;
+// The cached buffers are immutable until device teardown. New shapes beyond either
+// limit still use the submission's upload buffers with the same subdivision.
+QuadSplitGrid g_qs_grids[32] = {};
+size_t g_qs_count = 0;
+VkDeviceSize g_qs_bytes = 0;
+constexpr VkDeviceSize kQuadGridBudget = 8u << 20;
 
-bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32_t base_instance) {
+uint32_t bind_quad_split_grid(uint32_t quads, std::span<const uint32_t> corner, int32_t base_vertex) {
     const int split = quad_split_n();
-    if (!split || quads < 1 || quads > 16 || corner.size() < size_t(quads) * 4) return false;
-    if (!S.attr_count || !S.stage[kVertex]) return false;
+    if (!split || quads < 1 || quads > 16 || corner.size() < size_t(quads) * 4) return 0;
+    if (!S.attr_count || !S.stage[kVertex]) return 0;
     const VertexAttribInfo& at = S.attr[0];
-    if (at.format != 0x22 || at.stream < 0 || at.stream >= 16) return false;   // 0x22 = R32G32B32_SFLOAT: a bare position
+    if (at.format != 0x22 || at.stream < 0 || at.stream >= 16) return 0;   // 0x22 = R32G32B32_SFLOAT: a bare position
     const VertexStreamInfo& si = S.stream[at.stream];
     const GState::Bind& vb = S.vtx[at.stream];
-    if (si.divisor || si.stride < at.relative_offset + 12) return false;
+    if (si.divisor || si.stride < 12 || at.relative_offset < 0 || at.relative_offset > si.stride - 12) return 0;
     const uint8_t* base = vb.addr ? static_cast<const uint8_t*>(host_ptr(vb.addr)) : nullptr;
-    if (!base) return false;
+    const uint64_t position_end = static_cast<uint64_t>(at.relative_offset) + 12;
+    if (!base || vb.size < position_end) return 0;
     const size_t stride = static_cast<size_t>(si.stride);
+    const uint64_t last_vertex = (vb.size - position_end) / stride;
+    float positions[16][4][3];
+    for (uint32_t k = 0; k < quads; ++k) {
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t vertex = corner[4 * k + j] + static_cast<uint32_t>(base_vertex);
+            if (vertex > last_vertex) return 0;
+            std::memcpy(positions[k][j], base + uint64_t(vertex) * stride + at.relative_offset, sizeof positions[k][j]);
+        }
+    }
     // For 1..3 quads, skip flat screen-space quads (constant Z across all 4 corners, e.g. z=0.5 NDC quads).
     if (quads < 4) {
         bool has_3d_z = false;
         for (uint32_t k = 0; k < quads && !has_3d_z; ++k) {
-            float c0[3], cj[3];
-            std::memcpy(c0, base + uint64_t(corner[4 * k]) * stride + at.relative_offset, 12);
             for (int j = 1; j < 4; ++j) {
-                std::memcpy(cj, base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
-                if (std::fabs(cj[2] - c0[2]) > 1e-4f) { has_3d_z = true; break; }
+                if (std::fabs(positions[k][j][2] - positions[k][0][2]) > 1e-4f) { has_3d_z = true; break; }
             }
         }
-        if (!has_3d_z) return false;
+        if (!has_3d_z) return 0;
     }
     const uint32_t g = uint32_t(split) + 1, nv = quads * g * g, ni = quads * uint32_t(split) * uint32_t(split) * 6;
-    // The key covers everything the grid depends on: the grid size, the stream layout and the corner positions themselves.
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&h](const void* d, size_t n) {
-        const uint8_t* q = static_cast<const uint8_t*>(d);
-        for (size_t i = 0; i < n; ++i) { h ^= q[i]; h *= 1099511628211ull; }
-    };
-    mix(&quads, sizeof quads);
-    mix(&split, sizeof split);
-    mix(&stride, sizeof stride);
-    const int32_t roff = static_cast<int32_t>(at.relative_offset);
-    mix(&roff, sizeof roff);
-    for (uint32_t k = 0; k < quads; ++k)
-        for (int j = 0; j < 4; ++j) mix(base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
-    auto found = g_qs_grids.find(h);
-    if (found == g_qs_grids.end()) {
-        if (g_qs_grids.size() >= 32) g_qs_grids.clear();   // a handful of cloud-sea draws; never grow without bound
-        QuadSplitGrid gr;
-        gr.verts.assign(static_cast<size_t>(nv) * stride, 0);
+    const VkDeviceSize grid_size = static_cast<VkDeviceSize>(nv) * stride;
+    const VkDeviceSize index_size = static_cast<VkDeviceSize>(ni) * sizeof(uint32_t);
+    const VkDeviceSize index_offset = (grid_size + 3) & ~VkDeviceSize(3);
+    const VkDeviceSize total = index_offset + index_size;
+
+    // Compare the actual corner bits: the guest may rewrite the same vertex buffer.
+    // The split count is fixed by quad_split_n() for the life of the process.
+    const size_t corner_bytes = quads * sizeof positions[0];
+    VkBuffer vertex_buffer = VK_NULL_HANDLE, index_buffer = VK_NULL_HANDLE;
+    VkDeviceSize vertex_bind_offset = 0, index_bind_offset = index_offset;
+    for (size_t i = 0; i < g_qs_count; ++i) {
+        const auto& grid = g_qs_grids[i];
+        if (grid.quads == quads && grid.stride == stride && grid.offset == at.relative_offset &&
+            std::memcmp(grid.corners, positions, corner_bytes) == 0) {
+            vertex_buffer = index_buffer = grid.buffer.buffer;
+            break;
+        }
+    }
+    if (!vertex_buffer) {
+        gfx::Buffer resident;
+        if (g_qs_count < std::size(g_qs_grids) && total <= kQuadGridBudget - g_qs_bytes) {
+            device().create_buffer(total, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                   gfx::MemoryUse::Upload, &resident, "nvn quad grid");
+            if (resident && !resident.mapped) device().destroy_buffer(resident);
+        }
+        uint8_t* vertices;
+        uint32_t* indices;
+        if (resident) {
+            vertices = static_cast<uint8_t*>(resident.mapped);
+            indices = reinterpret_cast<uint32_t*>(vertices + index_offset);
+            vertex_buffer = index_buffer = resident.buffer;
+        } else {
+            const UploadAlloc vbuf = F->upload(grid_size, 16);
+            const UploadAlloc ibuf = F->upload(index_size, 4);
+            if (!vbuf || !ibuf) return 0;
+            vertices = vbuf.ptr;
+            indices = reinterpret_cast<uint32_t*>(ibuf.ptr);
+            vertex_buffer = vbuf.buffer;
+            index_buffer = ibuf.buffer;
+            vertex_bind_offset = vbuf.offset;
+            index_bind_offset = ibuf.offset;
+        }
+        std::memset(vertices, 0, grid_size);
         for (uint32_t k = 0; k < quads; ++k) {
-            float c[4][3];
-            for (int j = 0; j < 4; ++j)
-                std::memcpy(c[j], base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
+            const auto& c = positions[k];
             for (uint32_t y = 0; y < g; ++y) {
                 for (uint32_t x = 0; x < g; ++x) {
                     const double u = static_cast<double>(x) / split, w = static_cast<double>(y) / split;
                     float q[3];
                     for (int a = 0; a < 3; ++a)
                         q[a] = static_cast<float>((1 - u) * (1 - w) * c[0][a] + u * (1 - w) * c[1][a] + u * w * c[2][a] + (1 - u) * w * c[3][a]);
-                    std::memcpy(gr.verts.data() + (static_cast<size_t>(k) * g * g + static_cast<size_t>(y) * g + x) * stride + at.relative_offset, q, 12);
+                    std::memcpy(vertices + (static_cast<size_t>(k) * g * g + static_cast<size_t>(y) * g + x) * stride + at.relative_offset, q, 12);
                 }
             }
         }
-        gr.idx.resize(ni);
         uint32_t m = 0;
         for (uint32_t k = 0; k < quads; ++k)
             for (uint32_t y = 0; y < uint32_t(split); ++y)
                 for (uint32_t x = 0; x < uint32_t(split); ++x) {
                     const uint32_t a = k * g * g + y * g + x, b = a + 1, cc = a + g + 1, dd = a + g;
-                    gr.idx[m++] = a; gr.idx[m++] = b; gr.idx[m++] = cc; gr.idx[m++] = a; gr.idx[m++] = cc; gr.idx[m++] = dd;
+                    indices[m++] = a; indices[m++] = b; indices[m++] = cc; indices[m++] = a; indices[m++] = cc; indices[m++] = dd;
                 }
-        found = g_qs_grids.emplace(h, std::move(gr)).first;
-        NXLOG_I(kTag, "quad_split: grid built for %u quads (vs %s, n = %d): %u vertices, %u triangles",
-                quads, S.stage[kVertex]->hash.c_str(), split, nv, ni / 3);
+        if (resident) {
+            device().flush_buffer(resident);
+            auto& grid = g_qs_grids[g_qs_count++];
+            grid.quads = quads;
+            grid.stride = stride;
+            grid.offset = at.relative_offset;
+            std::memcpy(grid.corners, positions, corner_bytes);
+            grid.buffer = resident;
+            g_qs_bytes += resident.size;
+            NXLOG_I(kTag, "quad_split: grid built for %u quads (vs %s, n = %d): %u vertices, %u triangles",
+                    quads, S.stage[kVertex]->hash.c_str(), split, nv, ni / 3);
+        }
     }
-    const QuadSplitGrid& grid = found->second;
-    UploadAlloc vbuf = F->upload(uint64_t(grid.verts.size()), 16);
-    UploadAlloc ibuf = F->upload(uint64_t(grid.idx.size()) * 4, 4);
-    if (!vbuf || !ibuf) return false;
-    std::memcpy(vbuf.ptr, grid.verts.data(), grid.verts.size());
-    std::memcpy(ibuf.ptr, grid.idx.data(), grid.idx.size() * 4);
-    const VkDeviceSize off = vbuf.offset;
-    vkCmdBindVertexBuffers(F->cb, static_cast<uint32_t>(at.stream), 1, &vbuf.buffer, &off);
+    // The replay pipeline uses dynamic binding strides for generated grids too.
+    const VkDeviceSize grid_stride = stride;
+    vkCmdBindVertexBuffers2(F->cb, static_cast<uint32_t>(at.stream), 1, &vertex_buffer,
+                            &vertex_bind_offset, &grid_size, &grid_stride);
     if (at.stream < 16) { g_bound_vb[at.stream].valid = false; g_vb_dirty_mask |= static_cast<uint16_t>(1u << at.stream); }
-    bind_index_buffer_cached(ibuf.buffer, ibuf.offset, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(F->cb, ni, 1, 0, 0, base_instance);
+    bind_index_buffer_cached(index_buffer, index_bind_offset, VK_INDEX_TYPE_UINT32);
     g_dirty |= kVb;   // the next draw binds the game's own vertex buffers again
     static int told = 0;
     if (told < 8) { ++told; NXLOG_I(kTag, "quad_split: %u quads into %u triangles (n = %d)", quads, ni / 3, split); }
-    return true;
+    return ni;
 }
 
-std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vector<uint32_t>& in) {
+std::vector<uint32_t> convert_prim_indices(PrimConversion conv, std::span<const uint32_t> in) {
     std::vector<uint32_t> idx;
     const size_t n = in.size();
     switch (conv) {
@@ -5570,21 +5958,62 @@ std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vecto
             for (size_t k = 1; k + 1 < n; ++k) idx.insert(idx.end(), {in[0], in[k], in[k + 1]});
             break;
         case PrimConversion::LineLoop:
-            idx = in;
+            idx.assign(in.begin(), in.end());
             if (!in.empty()) idx.push_back(in[0]);
             break;
-        default: idx = in; break;
+        default: idx.assign(in.begin(), in.end()); break;
     }
     return idx;
 }
 
-// Binds an index list of 32-bit indices from the upload buffer. False: no room.
-bool bind_u32_indices(const std::vector<uint32_t>& idx) {
-    UploadAlloc u = F->upload(idx.size() * 4, 4);
-    if (!u) return false;
-    std::memcpy(u.ptr, idx.data(), idx.size() * 4);
+// A fullscreen quad is often replayed hundreds of times with the same four guest
+// indices. The uploaded triangles are immutable until this submission retires.
+std::array<uint32_t, 4> g_quad_indices{};
+UploadAlloc g_quad_upload;
+
+uint32_t bind_converted_indices(PrimConversion conv, std::span<const uint32_t> in) {
+    if (conv == PrimConversion::Quads && in.size() == 4) {
+        if (!g_quad_upload || !std::equal(in.begin(), in.end(), g_quad_indices.begin())) {
+            const uint32_t triangles[] = {in[0], in[1], in[2], in[0], in[2], in[3]};
+            g_quad_upload = F->upload(sizeof triangles, alignof(uint32_t));
+            if (!g_quad_upload) return 0;
+            std::memcpy(g_quad_upload.ptr, triangles, sizeof triangles);
+            std::copy(in.begin(), in.end(), g_quad_indices.begin());
+        }
+        bind_index_buffer_cached(g_quad_upload.buffer, g_quad_upload.offset, VK_INDEX_TYPE_UINT32);
+        return 6;
+    }
+    const auto idx = convert_prim_indices(conv, in);
+    if (idx.empty()) return 0;
+    UploadAlloc u = F->upload(idx.size() * sizeof(uint32_t), alignof(uint32_t));
+    if (!u) return 0;
+    std::memcpy(u.ptr, idx.data(), idx.size() * sizeof(uint32_t));
     bind_index_buffer_cached(u.buffer, u.offset, VK_INDEX_TYPE_UINT32);
-    return true;
+    return static_cast<uint32_t>(idx.size());
+}
+
+uint32_t bind_draw_indices(PrimConversion conv, uint32_t count, const uint8_t* src, uint32_t index_size,
+                           uint32_t first, int32_t& base_vertex, bool split_quads) {
+    std::array<uint32_t, 16 * 4> small;   // covers all direct quad grids and ordinary small draws
+    std::vector<uint32_t> large;
+    if (count > small.size()) large.resize(count);
+    const std::span<uint32_t> in(count > small.size() ? large.data() : small.data(), count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!src) in[i] = first + i;
+        else if (index_size == 1) in[i] = src[i];
+        else if (index_size == 2) {
+            uint16_t value;
+            std::memcpy(&value, src + size_t(i) * 2, sizeof value);
+            in[i] = value;
+        } else std::memcpy(&in[i], src + size_t(i) * 4, sizeof in[i]);
+    }
+    if (split_quads) {
+        if (uint32_t n = bind_quad_split_grid(count / 4, in, base_vertex)) {
+            base_vertex = 0;
+            return n;
+        }
+    }
+    return bind_converted_indices(conv, in);
 }
 
 // [nvn] draw_ring = N (default 32, 0 = off): the last N draws/dispatches/blits the replay submitted, printed by the freeze watchdog and
@@ -5778,7 +6207,6 @@ void do_draw_arrays(const P_DrawArrays& p) {
     if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, false);
-    quad_split_candidate(p.mode, p.count, std::max<uint32_t>(1, p.instance_count));   // [nvn] quad_split: does this draw qualify?
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
     if (conv == PrimConversion::None) {
@@ -5793,15 +6221,10 @@ void do_draw_arrays(const P_DrawArrays& p) {
         earlyz_mask_rebuild();   // [nvn] earlyz_mask: the registration mask, derived from what the list just got
     } else {
         // QUADS / QUAD_STRIP / POLYGON / LINE_LOOP: generate an index buffer
-        std::vector<uint32_t> in(p.count);
-        for (uint32_t k = 0; k < p.count; ++k) in[k] = p.first + k;
-        if (conv == PrimConversion::Quads && quad_split_candidate(p.mode, p.count, inst) &&
-            quad_split_draw(p.count / 4, in, p.base_instance)) return;   // [nvn] quad_split
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty()) return;
-        if (!bind_u32_indices(idx)) return;
-        const uint32_t n = static_cast<uint32_t>(idx.size());
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, 0, p.base_instance); };
+        int32_t base_vertex = 0;
+        const uint32_t n = bind_draw_indices(conv, p.count, nullptr, 0, p.first, base_vertex, quad_split_candidate(p.mode, p.count, inst));
+        if (!n) return;
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
@@ -5929,10 +6352,14 @@ static int trace_attr_components(const uint8_t* p, int fmt, double out[4], const
     }
 }
 
-void do_draw_elements(const P_DrawElements& p) {
+static uint32_t adjacent_index_count(RecordReader& reader, const P_DrawElements& first, const BufRef& indices, uint32_t index_size);
+
+void do_draw_elements(RecordReader& reader) {
+    const auto& p = reader.payload<P_DrawElements>();
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
-    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo)) { counters().draws_skipped.fetch_add(1); return; }
+    const bool single_quad = p.mode == NVN_DRAW_PRIMITIVE_QUADS && p.count == 4 && p.instance_count == 1 && !p.base_instance;
+    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo, single_quad)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, true);
     if (g_trace) {   // the indices and the first attributes of the first vertices
@@ -6007,28 +6434,17 @@ void do_draw_elements(const P_DrawElements& p) {
     }
     const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
+    uint32_t submitted_indices = p.count;
     if (conv != PrimConversion::None || isz == 1) {
         const uint8_t* src = host_ptr(p.index_address);
-        // widen to 32 bit and/or convert the primitive
-        std::vector<uint32_t> in(p.count);
-        for (uint32_t i = 0; i < p.count; ++i) {
-            uint32_t v = 0;
-            if (isz == 1) v = src[i];
-            else if (isz == 2) { uint16_t t; std::memcpy(&t, src + i * 2, 2); v = t; }
-            else std::memcpy(&v, src + i * 4, 4);
-            in[i] = v;
-        }
-        if (conv == PrimConversion::Quads && quad_split_candidate(p.mode, p.count, std::max<uint32_t>(1, p.instance_count))) {   // [nvn] quad_split: qualifies?
-            std::vector<uint32_t> corner(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(in.size(), 64)));
-            for (uint32_t& v : corner) v += static_cast<uint32_t>(p.base_vertex);
-            if (quad_split_draw(static_cast<uint32_t>(in.size() / 4), corner, p.base_instance)) return;
-        }
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty()) return;
-        if (!bind_u32_indices(idx)) return;
-        const uint32_t n = static_cast<uint32_t>(idx.size());
+        if (!src) return;
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, p.base_vertex, p.base_instance); };
+        int32_t base_vertex = p.base_vertex;
+        const uint32_t n = bind_draw_indices(conv, p.count, src, isz, 0, base_vertex, quad_split_candidate(p.mode, p.count, inst));
+        if (!n) return;
+        const uint32_t first_instance = g_cube_mips.active() ? g_cube_mips.layer(S.color_layer[0], S.color_level[0]) :
+                                        P.volume_layers ? S.color_layer[0] : p.base_instance;
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, first_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
@@ -6037,9 +6453,10 @@ void do_draw_elements(const P_DrawElements& p) {
         earlyz_mask_rebuild();   // [nvn] earlyz_mask: the registration mask, derived from what the list just got
     } else {
         BufRef br = resolve_read(p.index_address, static_cast<uint64_t>(p.count) * isz, kReadIndex);
+        submitted_indices = adjacent_index_count(reader, p, br, isz);
         bind_index_buffer_cached(br.buffer, br.offset, vk_index_type(static_cast<int>(p.type)));
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
-        auto geo = [&] { vkCmdDrawIndexed(F->cb, p.count, inst, 0, p.base_vertex, p.base_instance); };
+        auto geo = [&] { vkCmdDrawIndexed(F->cb, submitted_indices, inst, 0, p.base_vertex, p.base_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
@@ -6050,7 +6467,7 @@ void do_draw_elements(const P_DrawElements& p) {
     rs_mark(kRsCall);
     ++g_sub_draws;
     g_pass_draws++;
-    g_pass_verts += static_cast<uint64_t>(p.count) * std::max<uint32_t>(1, p.instance_count);
+    g_pass_verts += static_cast<uint64_t>(submitted_indices) * std::max<uint32_t>(1, p.instance_count);
     trace_snap_after_draw();
 }
 
@@ -6099,29 +6516,18 @@ void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, uint32_t is
         std::memcpy(v, a, cmd_size);
         const uint32_t count = v[0], instances = v[1];
         if (!count || !instances) continue;
-        std::vector<uint32_t> in(count);
-        int32_t base_vertex = 0;
-        uint32_t base_instance = v[3];
+        const uint8_t* src = nullptr;
         if (indexed) {
-            base_vertex = static_cast<int32_t>(v[3]);
-            base_instance = v[4];
-            const uint8_t* src = cpu_view(p.index_address + static_cast<uint64_t>(v[2]) * isz, static_cast<uint64_t>(count) * isz);
+            src = cpu_view(p.index_address + static_cast<uint64_t>(v[2]) * isz, static_cast<uint64_t>(count) * isz);
             if (!src) { note_unsupported("indirect draw conversion: the indices are not readable by the CPU (written by the GPU)"); break; }
-            for (uint32_t k = 0; k < count; ++k) {
-                uint32_t x = 0;
-                if (isz == 1) x = src[k];
-                else if (isz == 2) { uint16_t t; std::memcpy(&t, src + k * 2, 2); x = t; }
-                else std::memcpy(&x, src + k * 4, 4);
-                in[k] = x;
-            }
-        } else {
-            for (uint32_t k = 0; k < count; ++k) in[k] = v[2] + k;
         }
+        int32_t base_vertex = indexed ? static_cast<int32_t>(v[3]) : 0;
+        const uint32_t base_instance = indexed ? v[4] : v[3];
         count_primitives(p.mode, count, instances);
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty() || !bind_u32_indices(idx)) continue;
+        const uint32_t index_count = bind_draw_indices(conv, count, src, isz, v[2], base_vertex, false);
+        if (!index_count) continue;
         DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
-        vkCmdDrawIndexed(F->cb, static_cast<uint32_t>(idx.size()), instances, 0, base_vertex, base_instance);
+        vkCmdDrawIndexed(F->cb, index_count, instances, 0, base_vertex, base_instance);
         drew = true;
     }
     if (drew) {
@@ -6506,14 +6912,24 @@ void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size) {
     if (pending_report_overlaps(addr, size)) flush_pending_reports();
 }
 
-void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot) {
-    if (g_pending_reports.empty()) return;
-    for (const PendingReport& r : g_pending_reports) {
-        if (r.qp == qp && r.query == static_cast<int>(slot)) {
-            flush_pending_reports();
-            return;
+// Reset consecutive query slots with one GPU command. Their old values can
+// still belong to pending guest reports when the ring wraps.
+uint32_t acquire_query(VkQueryPool pool, QueryRing& ring, uint32_t capacity) {
+    const uint32_t slot = ring.next;
+    if (ring.reset_remaining == 0) {
+        const uint32_t count = std::min(32u, capacity - slot);
+        for (const PendingReport& r : g_pending_reports) {
+            if (r.qp == pool && r.query >= static_cast<int>(slot) && r.query < static_cast<int>(slot + count)) {
+                flush_pending_reports();
+                break;
+            }
         }
+        vkCmdResetQueryPool(F->cb, pool, slot, count);
+        ring.reset_remaining = count;
     }
+    --ring.reset_remaining;
+    ring.next = (slot + 1) % capacity;
+    return slot;
 }
 
 void pending_reports_before_op(const RecordReader& r) {
@@ -6625,6 +7041,84 @@ VkClearRect full_rect() {
     r.baseArrayLayer = 0;
     r.layerCount = 1;
     return r;
+}
+
+// Consecutive full clears of independent targets can initialize several tile
+// attachments in one pass. Only inspect state-only records within this list.
+// The normal replay still applies every target/viewport/scissor binding.
+uint32_t clear_color_batch(RecordReader look) {
+    if (!S.render_enable || S.ncolor != 1 || S.depth_tex || g_trace || g_xfb_active ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return 0;
+    TargetRef binding{S.color_tex[0].get(), S.color_view[0], S.color_has_view[0]};
+    const int32_t* sc = S.nsc ? S.sc[0] : nullptr;
+    TargetRef targets[4];
+    VkClearValue values[4];
+    uint32_t count = 0;
+    do {
+        if (look.op() == Op::SetRenderTargets) {
+            const auto& set = look.payload<P_RenderTargets>();
+            // The guest can temporarily unbind every attachment between two
+            // clears. Only the binding in effect at the clear is observed.
+            binding = set.count == 1 && !set.depth.tex ? set.color[0] : TargetRef{};
+            continue;
+        }
+        if (look.op() == Op::SetScissors) {
+            const auto& rect = look.payload<P_Rects>();
+            if (rect.first != 0 || !rect.count) break;
+            sc = reinterpret_cast<const int32_t*>(look.blob<P_Rects>());
+            continue;
+        }
+        if (look.op() == Op::SetViewports || look.op() == Op::SetDepthRanges || look.op() == Op::Nop) continue;
+        if (look.op() != Op::ClearColor) break;
+        const auto& clear = look.payload<P_ClearColor>();
+        Texture* t = binding.tex;
+        if (clear.target || clear.mask != 0xf || !t || !t->gpu || !t->fmt || t->b.target != NVN_TEXTURE_TARGET_2D ||
+            t->levels != 1 || t->layers != 1 || t->b.samples > 1 || t->is_display || t->vpool || !t->mem ||
+            t->fmt->aspect != kAspectColor || t->fmt->compressed || t->fmt->bytes > 8 || t->fmt->vk != tex_vk_format(t) ||
+            tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED || tex_scale(t) != 1.0f || tex_scale_wanted(t) != 1.0f) break;
+        const VkExtent3D extent = tex_image_extent(t, 0);
+        if (extent.width != static_cast<uint32_t>(t->b.width) || extent.height != static_cast<uint32_t>(t->b.height) ||
+            (sc && (sc[0] != 0 || sc[1] != 0 || sc[2] < t->b.width || sc[3] < t->b.height))) break;
+        const Target target = make_target(t, binding.view, binding.has_view);
+        if (target.level || target.layer || target.layers != 1 || !tex_attachment_view(t, 0, 0, 1, target.view_format, int_outputs_wanted())) break;
+        // Writable VkImages must be distinct. Also exclude overlapping guest
+        // storage and separate guest pools (which may be aliases of one heap).
+        if (count && (t->b.width != targets[0].tex->b.width || t->b.height != targets[0].tex->b.height ||
+                      t->b.pool != targets[0].tex->b.pool)) break;
+        const uintptr_t start = reinterpret_cast<uintptr_t>(t->mem);
+        if (std::any_of(targets, targets + count, [&](const TargetRef& old) {
+                const uintptr_t other = reinterpret_cast<uintptr_t>(old.tex->mem);
+                return t->gpu == old.tex->gpu || (start < other + old.tex->storage_size && other < start + t->storage_size);
+            })) break;
+        targets[count] = binding;
+        std::memcpy(values[count].color.uint32, clear.value, sizeof clear.value);
+        ++count;
+    } while (count < std::size(targets) && look.next());
+    if (count < 2) return 0;
+
+    end_pass(true);
+    S.ncolor = count;
+    for (uint32_t i = 1; i < count; ++i) {
+        S.color_tex[i] = Ref<Texture>::share(targets[i].tex);
+        S.color_view[i] = targets[i].view;
+        S.color_has_view[i] = targets[i].has_view;
+    }
+    const bool cleared = ensure_pass(nullptr, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, 0, 0, false, values);
+    end_pass(true);
+    S.ncolor = 1;
+    for (uint32_t i = 1; i < count; ++i) {
+        S.color_tex[i] = {};
+        S.color_has_view[i] = false;
+    }
+    if (cleared) {
+        counters().clears.fetch_add(count, std::memory_order_relaxed);
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            NXLOG_I("nvn.replay", "combined %u independent color clears into one %dx%d render pass (first)", count, targets[0].tex->b.width, targets[0].tex->b.height);
+        }
+    }
+    return cleared ? count : 0;
 }
 
 void do_clear_color(const P_ClearColor& p) {
@@ -7125,6 +7619,63 @@ bool bind_is_same(const RecordReader& r) {
     }
 }
 
+// Look ahead only across vertex-state records that would be discarded as
+// identical. Leave the reader at the last accepted draw, so a changed bind,
+// query, predicate, nested list or any other command executes in normal order.
+static uint32_t adjacent_index_count(RecordReader& reader, const P_DrawElements& first, const BufRef& indices, uint32_t index_size) {
+    if (first.mode != NVN_DRAW_PRIMITIVE_TRIANGLES || !first.count || first.count % 3 || first.instance_count != 1 ||
+        !indices.ok || !same_binds_on() || g_dirty || S.prim_restart || S.rasterizer_discard ||
+        !S.stage[kVertex]->merge_indexed_draws || !S.stage[kFragment] || !S.stage[kFragment]->merge_indexed_draws ||
+        S.stage[kGeometry] || S.stage[kTessCtl] || S.stage[kTessEval] || g_prog_writes || g_xfb_active ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0 ||
+        g_earlyz_pending || g_earlyz_mask_ready || !g_fb_use.empty() || g_color_feedback || g_color_general ||
+        !g_pending_reports.empty() || out_any() || g_trace || g_docc_on || !g_skip_fs.empty()) return first.count;
+    uint32_t count = first.count;
+    uint32_t draws = 1, binds = 0;
+    RecordReader look = reader;
+    while (look.next()) {
+        if (look.op() == Op::BindBuffers && look.payload<P_BindBuffers>().kind == kBufVertex && bind_is_same(look)) {
+            ++binds;
+            continue;
+        }
+        if (look.op() == Op::BindVertexStreams) {
+            const uint32_t n = look.payload<P_BindVertexStreams>().count;
+            if (n != g_raw_stream_n || n > 16 || std::memcmp(g_raw_stream, look.blob<P_BindVertexStreams>(), n * sizeof(g_raw_stream[0]))) break;
+            ++binds;
+            continue;
+        }
+        if (look.op() != Op::DrawElements) break;
+        const auto& next = look.payload<P_DrawElements>();
+        const uint64_t offset = static_cast<uint64_t>(count) * index_size;
+        if (next.mode != first.mode || next.type != first.type || next.instance_count != 1 ||
+            next.base_vertex != first.base_vertex || next.base_instance != first.base_instance ||
+            !next.count || next.count % 3 || next.count > UINT32_MAX - count ||
+            next.index_address < first.index_address || next.index_address - first.index_address != offset) break;
+        const uint64_t bytes = static_cast<uint64_t>(next.count) * index_size;
+        if (offset + bytes > indices.avail) break;
+        // A continuous guest range may cross an upload, mirror chunk or pool.
+        // Resolve each original range and join only physically consecutive bytes.
+        const BufRef br = resolve_read(next.index_address, bytes, kReadIndex);
+        if (!br.ok || br.avail < bytes || br.buffer != indices.buffer || br.offset != indices.offset + offset) break;
+        count += next.count;
+        ++draws;
+        reader = look;
+        count_primitives(next.mode, next.count, 1);
+        draw_log(next.count, 1, true);
+        g_rs.binds += binds;
+        g_rs.binds_same += binds;
+        binds = 0;
+    }
+    if (draws > 1) {
+        if (counters().merged_indexed_draws.fetch_add(draws - 1, std::memory_order_relaxed) == 0)
+            NXLOG_I(kTag, "joined %u adjacent indexed draws into %u triangle-list indices", draws, count);
+        g_sub_draws += draws - 1;   // backend statistics still count the guest draws
+    }
+    g_draw_idx += draws - 1;
+    g_split_since += draws - 1;
+    return count;
+}
+
 bool is_bind_op(Op op) {
     switch (op) {
         case Op::BindProgram: case Op::BindBuffers: case Op::BindTextures: case Op::BindImages: case Op::SetTexturePool: case Op::SetSamplerPool:
@@ -7202,13 +7753,36 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
     return false;
 }
 
+enum class OcclusionWindow { Outer, SingleDraw, Overwritten };
+
+// Only a report exposes this counter. A second reset in the same straight-line
+// list discards the count, including samples from load/store or clear operations.
+// A nested list or the end of this one may lead to a report we cannot see here.
+OcclusionWindow occlusion_window(RecordReader look) {
+    bool draw = false, isolated = true;
+    while (look.next()) {
+        const Op op = look.op();
+        if (op == Op::CallCommands) break;
+        if ((op == Op::ResetCounter || op == Op::ReportCounter) && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
+            if (op == Op::ResetCounter) return OcclusionWindow::Overwritten;
+            return draw && isolated ? OcclusionWindow::SingleDraw : OcclusionWindow::Outer;
+        }
+        if (op < Op::DrawArrays || op == Op::PushConstants || op == Op::PushDebugGroup || op == Op::PopDebugGroup) continue;
+        if (!draw && (op == Op::DrawArrays || op == Op::DrawElements)) draw = true;
+        else isolated = false;
+    }
+    return OcclusionWindow::Outer;
+}
+
 void run_list(const CmdList& list, int depth) {
     if (depth > kMaxDepth) { log_once("depth", "CallCommands nesting too deep"); return; }
     ++g_sub_lists;
     const bool sb_on = same_binds_on();
     const bool check_same = sb_on || rs_on();
+    uint32_t batched_clears = 0;
     for (RecordReader r(list); r.next();) {
         const Op op = r.op();
+        if (g_cube_mips.active() && op >= Op::DrawArrays && op != Op::DrawElements) end_pass(true);
         if (op >= Op::DrawArrays) {
             if (!g_pending_reports.empty()) pending_reports_before_op(r);
             if (out_any()) {
@@ -7591,7 +8165,7 @@ void run_list(const CmdList& list, int depth) {
                 break;
             }
             case Op::DrawArrays: do_draw_arrays(r.payload<P_DrawArrays>()); break;
-            case Op::DrawElements: do_draw_elements(r.payload<P_DrawElements>()); break;
+            case Op::DrawElements: do_draw_elements(r); break;
             case Op::DrawIndirect: do_draw_indirect(r.payload<P_DrawIndirect>()); break;
             case Op::DrawXfb: do_draw_xfb(r.payload<P_DrawXfb>()); break;
             case Op::PushDebugGroup: {
@@ -7608,7 +8182,12 @@ void run_list(const CmdList& list, int depth) {
                 if (g_dbg_depth > 0 && vkCmdEndDebugUtilsLabelEXT) { vkCmdEndDebugUtilsLabelEXT(F->cb); --g_dbg_depth; }   // a pop whose push was in an earlier submission has nothing to close
                 break;
             case Op::DrawTexture: note_unsupported("DrawTexture"); break;
-            case Op::ClearColor: g_fb_valid.clear(); do_clear_color(r.payload<P_ClearColor>()); break;
+            case Op::ClearColor:
+                g_fb_valid.clear();
+                if (!batched_clears) batched_clears = clear_color_batch(r);
+                if (batched_clears) --batched_clears;
+                else do_clear_color(r.payload<P_ClearColor>());
+                break;
             case Op::ClearDepthStencil: do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
             case Op::ClearTexture: g_fb_valid.clear(); do_clear_texture(r.payload<P_ClearTexture>()); break;
             case Op::ClearBuffer: {
@@ -7721,8 +8300,9 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
+                    g_occ_single_draw = -1;  // an omitted draw reports zero, never read its unused slot
                     if (g_occ_active >= 0) {
+                        end_pass(true);
                         vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                         g_occ_last = g_occ_active;
                         g_occ_active = -1;
@@ -7764,14 +8344,28 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
+                    earlyz_init();
+                    const OcclusionWindow window = (g_docc_on || g_trace) ? OcclusionWindow::Outer : occlusion_window(r);
+                    const bool single = window == OcclusionWindow::SingleDraw && !g_earlyz_on && !g_xfb_active;
+                    const bool overwritten = window == OcclusionWindow::Overwritten;
+                    // Query resets and closing an outer query both require leaving rendering.
+                    if (g_occ_active >= 0 || (!overwritten && (!single || !g_occ_ring.reset_remaining))) end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                    const uint32_t slot = g_occ_next++ % kOccSlots;
-                    flush_pending_reports_for_query(g_occ_pool, slot);
-                    vkCmdResetQueryPool(F->cb, g_occ_pool, slot, 1);
-                    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    g_occ_active = static_cast<int32_t>(slot);
-                    g_occ_last = -1;
+                    g_occ_active = g_occ_last = g_occ_single_draw = -1;
+                    if (overwritten) {
+                        if (counters().unreported_occlusion_resets.fetch_add(1, std::memory_order_relaxed) == 0)
+                            NXLOG_I(kTag, "occlusion: skipped a counter window overwritten before its first report");
+                        break;
+                    }
+                    const uint32_t slot = acquire_query(g_occ_pool, g_occ_ring, kOccSlots);
+                    if (single) {
+                        g_occ_single_draw = static_cast<int32_t>(slot);
+                        static bool reported = false;
+                        if (!reported) { reported = true; NXLOG_I(kTag, "occlusion: measuring a single visibility draw inside its render pass"); }
+                    } else {
+                        vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+                        g_occ_active = static_cast<int32_t>(slot);
+                    }
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
@@ -7781,9 +8375,7 @@ void run_list(const CmdList& list, int depth) {
                         static bool noted = false;
                         if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (first): its window holds an indirect or feedback draw", p.type); }
                         end_pass(true);
-                        const uint32_t slot = cw.next++ % kCounterSlots;
-                        flush_pending_reports_for_query(cw.pool, slot);
-                        vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
+                        const uint32_t slot = acquire_query(cw.pool, cw.ring, kCounterSlots);
                         if (gen) vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
                         else vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
                         cw.active = static_cast<int32_t>(slot);
@@ -7827,7 +8419,7 @@ void run_list(const CmdList& list, int depth) {
                     if (barrier_keeps_pass()) {
                         memory_barrier_in_pass(F->cb);
                         g_pass_unsafe = true;
-                    } else {
+                    } else if (!end_fragment_ordered_pass(pb.bits)) {
                         end_pass();
                     }
                 } else {
@@ -7943,7 +8535,7 @@ void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region
     vkCmdCopyBuffer(f.cb, src, dst, 1, &region);
     memory_barrier(f.cb);
     if (rendering) {
-        ensure_pass(nullptr, P.depth_ro, true, P.depth_general, P.color_general, P.color_feedback, P.discard_only);
+        ensure_pass(nullptr, P.depth_layout, true, P.color_general, P.color_feedback, P.discard_only);
         if (feedback) {
             const VkDeviceSize off = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
             vkCmdBeginTransformFeedbackEXT(f.cb, 0, 1, &g_xfb_counter.buffer, &off);
@@ -7988,10 +8580,14 @@ void note_frame_for_pacing() {
 }
 
 void replay_begin_submit(Frame& f) {
+    // A previous recording can be dropped. Only reuse resets recorded in this submission.
+    g_occ_ring.reset_remaining = 0;
+    for (CounterWindow& cw : g_cw) cw.ring.reset_remaining = 0;
     gpl_note_presents(counters().presents.load(std::memory_order_relaxed));   // [nvn] gpl_async defers draws only while frames are flowing
     note_frame_for_pacing();
     rs_report();
     F = &f;
+    g_quad_upload = {};
     tsr_cache_clear();
     tex_poll_cpu_writes();
     if (extras::LowLatency* ll = extras::lowlat()) ll->submit_begin();     // RENDERSUBMIT_START of the frame (S14)
@@ -8126,8 +8722,7 @@ void replay_begin_submit(Frame& f) {
     g_topo = g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     g_restart_valid = false;
     g_vb_bound_in_cb = false;
-    g_want_depth_ro = false;
-    g_depth_general = false;
+    g_depth_samples = 0;
     g_color_general = 0;
     g_color_feedback = 0;
     g_fb_use.clear();
@@ -8168,6 +8763,7 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists) {
 }
 
 void replay_request_trace() { g_trace_req.store(true); }
+void replay_sample_view_changed() { g_dirty |= kDesc; ++g_bind_gen; }
 void replay_request_trace_span(int count) { g_trace_span.store(count > 0 ? count : 1); }
 
 // [nvn] trace: the end-of-frame answer to "which blended draws ignore the scene's depth" (HANDOVER 42.3). One line per group of
@@ -8315,6 +8911,7 @@ void replay_end_submit(Frame& f) {
 // A recording that threw: its command buffer is thrown away, so nothing is ended in it. The state that would otherwise make the next
 // submission end a pass, query or label it never began is cleared.
 void replay_abort_submit() {
+    g_cube_mips.abort();
     flush_sub_counters();
     P.open = false;
     P.targets_clean = false;
@@ -8337,6 +8934,10 @@ void replay_abort_submit() {
 }
 
 void replay_shutdown() {
+    g_cube_mips.shutdown();
+    for (size_t i = 0; i < g_qs_count; ++i) device().destroy_buffer(g_qs_grids[i].buffer);
+    g_qs_count = 0;
+    g_qs_bytes = 0;
     g_tpool_snap.clear();
     g_spool_snap.clear();
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);
@@ -8355,7 +8956,8 @@ void replay_shutdown() {
     if (g_occ_pool) vkDestroyQueryPool(vkdev(), g_occ_pool, nullptr);
     g_occ_pool = VK_NULL_HANDLE;
     g_occ_tried = false;
-    g_occ_active = g_occ_last = -1;
+    g_occ_ring = {};
+    g_occ_active = g_occ_last = g_occ_single_draw = -1;
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
     g_mask_ready = false;

@@ -58,6 +58,189 @@ bool texture_roundtrip(MemoryPool& pool, size_t src_offset, size_t dst_offset) {
     return std::memcmp(dst, expected.data(), bytes) == 0;
 }
 
+// A target rendered before its first storage binding must keep the exact
+// pixels through that binding, including for other NVN objects over the bytes.
+bool storage_binding_roundtrip(MemoryPool& pool) {
+    auto& dev = gpu::device();
+    Texture target, alias, storage_first;
+    for (auto* t : {&target, &alias, &storage_first}) {
+        t->b.target = NVN_TEXTURE_TARGET_2D;
+        t->b.format = NVN_FORMAT_RGBA16F;
+        t->b.width = 4;
+        t->b.height = 2;
+        t->b.depth = t->b.levels = 1;
+        const auto layout = compute_texture_layout(t->b);
+        if (!layout.valid) return false;
+        t->fmt = layout.fmt;
+        t->levels = t->layers = 1;
+        t->mem = pool.base + 65536;
+        t->storage_size = layout.storage_size;
+    }
+    storage_first.mem += target.storage_size;
+    constexpr std::array<uint16_t, 4> expected{0x3c00, 0x3800, 0xb400, 0};
+    gfx::Buffer readback;
+    if (dev.create_buffer(8 * sizeof(expected), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          gfx::MemoryUse::Readback, &readback) != VK_SUCCESS) return false;
+    texture_registry_add(&target);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        const VkImage before = gpu::tex_image(&target);
+        if (!before || gpu::tex_image(&alias) != before) { ok = false; return; }
+        if (gpu::tex_storage_usage(&storage_first) != gpu::StorageImageUsage::Ready) { ok = false; return; }
+        const VkImage first = gpu::tex_image(&storage_first);
+        if (!gpu::tex_require_storage(&storage_first, f) || gpu::tex_image(&storage_first) != first) { ok = false; return; }
+        const bool deferred = gpu::tex_storage_usage(&target) == gpu::StorageImageUsage::NeedsUpgrade;
+        if (deferred != (dev.properties().vendorID == 0x106b)) { ok = false; return; }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkClearColorValue value{{1.0f, 0.5f, -0.25f, 0.0f}};
+        vkCmdClearColorImage(f.cb, before, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+        gpu::tex_mark_gpu_written(&target);
+        if (!gpu::tex_require_storage(&alias, f)) { ok = false; return; }
+        const VkImage after = gpu::tex_image(&target);
+        if (!gpu::tex_has_storage(&target) || gpu::tex_image(&alias) != after || (after != before) != deferred) {
+            ok = false;
+            return;
+        }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {4, 2, 1};
+        vkCmdCopyImageToBuffer(f.cb, after, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
+    });
+    dev.invalidate_buffer(readback);
+    for (unsigned i = 0; ok && i < 8; ++i)
+        ok = std::memcmp(static_cast<uint8_t*>(readback.mapped) + i * sizeof(expected), expected.data(), sizeof(expected)) == 0;
+    dev.destroy_buffer(readback);
+    texture_registry_remove(&target);
+    return ok;
+}
+
+// Render via an sRGB view, resize the aliased image, and read the same encoded
+// bytes via the original handle. Both views must remain legal after the resize.
+bool mutable_color_views(MemoryPool& pool, NVNformat format) {
+    auto& dev = gpu::device();
+    Texture target, alias;
+    for (Texture* t : {&target, &alias}) {
+        t->b.target = NVN_TEXTURE_TARGET_2D;
+        t->b.format = format;
+        t->b.width = t->b.height = 4;
+        t->b.depth = t->b.levels = 1;
+        const auto layout = compute_texture_layout(t->b);
+        if (!layout.valid) return false;
+        t->fmt = layout.fmt;
+        t->mem = pool.base + 131072;
+        t->storage_size = layout.storage_size;
+    }
+    const bool rgba = format == NVN_FORMAT_RGBA8 || format == NVN_FORMAT_RGBA8_SRGB;
+    const VkFormat unorm = rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    const VkFormat srgb = rgba ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_B8G8R8A8_SRGB;
+    gfx::Buffer readback;
+    if (dev.create_buffer(8 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &readback) != VK_SUCCESS) return false;
+    texture_registry_add(&target);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        if (!gpu::tex_image(&target) || gpu::tex_image(&alias) != gpu::tex_image(&target)) { ok = false; return; }
+        const bool storage = gpu::tex_has_storage(&target);
+        if (rgba && dev.properties().vendorID == 0x106b && !storage) { ok = false; return; }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = gpu::tex_attachment_view(&alias, 0, 0, 1, srgb);
+        if (!color.imageView) { ok = false; return; }
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color.clearValue.color = {{0.5f, 0.0f, 1.0f, 1.0f}};
+        VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        render.renderArea.extent = {4, 4};
+        render.layerCount = render.colorAttachmentCount = 1;
+        render.pColorAttachments = &color;
+        vkCmdBeginRendering(f.cb, &render);
+        vkCmdEndRendering(f.cb);
+        gpu::tex_mark_gpu_written(&target);
+        if (!gpu::tex_rescale(&alias, f, 2.0f, "test") || !gpu::tex_attachment_view(&target, 0, 0, 1, srgb) ||
+            !gpu::tex_attachment_view(&target, 0, 0, 1, unorm) || gpu::tex_image(&target) != gpu::tex_image(&alias)) { ok = false; return; }
+        if (storage && (!gpu::tex_require_storage(&alias, f) || gpu::tex_storage_format(&alias, srgb) != unorm)) { ok = false; return; }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {8, 8, 1};
+        vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(&alias), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
+        if (format == NVN_FORMAT_RGBA8)
+            ok &= gpu::tex_promote_float(&target, f, "test") && gpu::tex_attachment_format(&alias, srgb) == VK_FORMAT_R16G16B16A16_SFLOAT;
+    });
+    dev.invalidate_buffer(readback);
+    const uint8_t expected[4] = {uint8_t(rgba ? 188 : 255), 0, uint8_t(rgba ? 255 : 188), 255};
+    for (unsigned i = 0; ok && i < 8 * 8; ++i)
+        ok = std::memcmp(static_cast<uint8_t*>(readback.mapped) + 4 * i, expected, 4) == 0;
+    dev.destroy_buffer(readback);
+    texture_registry_remove(&target);
+    return ok;
+}
+
+bool sampled_rg_lifetime(MemoryPool& pool) {
+    Texture source, alias, updated;
+    for (Texture* t : {&source, &alias, &updated}) {
+        t->b.target = NVN_TEXTURE_TARGET_2D;
+        t->b.flags = NVN_TEXTURE_FLAGS_LINEAR;
+        t->b.format = NVN_FORMAT_RGBA8;
+        t->b.width = t->b.height = 8;
+        t->b.depth = t->b.levels = 1;
+        const auto layout = compute_texture_layout(t->b);
+        if (!layout.valid) return false;
+        t->fmt = layout.fmt;
+        t->mem = pool.base + 131072;
+        t->storage_size = layout.storage_size;
+        t->block_linear = layout.block_linear;
+    }
+    updated.mem += source.storage_size;
+    std::memset(source.mem, 0x75, source.storage_size);
+    std::memset(updated.mem, 0x81, updated.storage_size);
+    texture_registry_add(&source);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        gpu::ViewRequest view;
+        view.component = 1;
+        gpu::tex_ensure_current(&source, f);
+        gpu::tex_transition(&source, f, gpu::tex_sampled_layout(&source));
+        if (!gpu::tex_needs_rg_copy(&source, view)) { ok = false; return; }
+        gpu::tex_prepare_rg_copy(&source, f);
+        const auto narrow = gpu::tex_rg_copy_view(&source, view);
+        if (!narrow) {
+            VkFormatProperties src{}, dst{};
+            const auto physical = gpu::device().physical();
+            vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &src);
+            vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8_UNORM, &dst);
+            constexpr auto required = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            ok = !(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || (dst.optimalTilingFeatures & required) != required;
+            return;
+        }
+        if (narrow == gpu::tex_sampled_view(&source, view)) { ok = false; return; }
+        auto swizzle = view;
+        swizzle.swizzle.g = VK_COMPONENT_SWIZZLE_B;
+        ok &= !gpu::tex_rg_copy_view(&source, swizzle);
+        auto srgb = view;
+        srgb.format = VK_FORMAT_R8G8B8A8_SRGB;
+        ok &= !gpu::tex_rg_copy_view(&source, srgb);
+        // An NVN alias joins the original image; all its old snapshots retire with it.
+        ok &= gpu::tex_image(&source) == gpu::tex_image(&alias);
+        ok &= !gpu::tex_rg_copy_view(&source, view) && !gpu::tex_needs_rg_copy(&alias, view);
+
+        gpu::tex_ensure_current(&updated, f);
+        gpu::tex_transition(&updated, f, gpu::tex_sampled_layout(&updated));
+        if (!gpu::tex_needs_rg_copy(&updated, view)) { ok = false; return; }
+        gpu::tex_prepare_rg_copy(&updated, f);
+        ok &= gpu::tex_rg_copy_view(&updated, view) != VK_NULL_HANDLE;
+        updated.mem[0] ^= 0xff;
+        updated.cpu_dirty.store(true);
+        ok &= !gpu::tex_rg_copy_view(&updated, view);
+        gpu::tex_ensure_current(&updated, f);
+        ok &= !gpu::tex_rg_copy_view(&updated, view) && !gpu::tex_needs_rg_copy(&updated, view);
+    });
+    texture_registry_remove(&source);
+    return ok;
+}
+
 bool capture_roundtrip(gfx::Device& dev) {
     // Two ordinary submissions can stay batched until an off-thread fence
     // wait, even if there is no present to flush them.
@@ -70,7 +253,16 @@ bool capture_roundtrip(gfx::Device& dev) {
     gpu::run_on_render_thread([] {});
     if (gpu::counters().submits.load() != before + 1) return false;
 
-    constexpr uint64_t size = 4ull << 20;
+    // A backend with no drawable still executes the frame's guest work. Check
+    // the submission before waiting: a wait would itself force the batch out.
+    Ref<Window> window(new Window);
+    window->textures.emplace_back(new Texture);
+    const auto skipped = gpu::submit({});
+    gpu::present(window.get(), 0);
+    gpu::run_on_render_thread([] {});
+    if (gpu::counters().submits.load() != before + 2 || !gpu::wait_serial(skipped, 5000000000ull)) return false;
+
+    constexpr uint64_t stride = 4ull << 20, size = 2 * stride;
     if (!mem::heap_create(size) || !mem::heap_commit(0, size)) return false;
     MemoryPool pool;
     pool.base = reinterpret_cast<uint8_t*>(mem::kHeapBase);
@@ -122,6 +314,30 @@ bool capture_roundtrip(gfx::Device& dev) {
     }
     dev.invalidate_buffer(rb);
     ok &= !std::memcmp(rb.mapped, expected.data(), sizeof(expected));
+    // Two bindings reach the same words through different mirror chunks.
+    // A GPU update straddling the chunk boundary must update the tail of the
+    // first copy and the intersecting prefix of the second one.
+    constexpr std::array<uint32_t, 4> patch{11, 22, 33, 44};
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        gpu::mirror_begin_submit(f, true);
+        const uint64_t address = pool.gpu_base + stride - 8;
+        const auto left = gpu::resolve_read(address, 16, gpu::kReadVertex);
+        const auto right = gpu::resolve_read(address + 8, 8, gpu::kReadVertex);
+        if (!left.snapped || !right.snapped || left.buffer == right.buffer) { ok = false; }
+        else {
+            gpu::memory_barrier(f.cb);
+            gpu::mirror_capture_update(f.cb, address, patch.data(), sizeof(patch));
+            gpu::memory_barrier(f.cb);
+            const VkBufferCopy whole{left.offset, 0, 16}, tail{right.offset, 16, 8};
+            vkCmdCopyBuffer(f.cb, left.buffer, rb.buffer, 1, &whole);
+            vkCmdCopyBuffer(f.cb, right.buffer, rb.buffer, 1, &tail);
+        }
+        gpu::mirror_capture_end(f.cb);
+        gpu::mirror_end_submit();
+    });
+    dev.invalidate_buffer(rb);
+    ok &= !std::memcmp(rb.mapped, patch.data(), 16) &&
+          !std::memcmp(static_cast<uint8_t*>(rb.mapped) + 16, patch.data() + 2, 8);
     dev.destroy_buffer(rb);
     pool_unregister(&pool);
     return ok;
@@ -202,6 +418,12 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
     });
     ok &= std::memcmp(pool.base, pool.base + 128, 12) == 0;
     ok &= texture_roundtrip(pool, 4096, 8192);
+    if (!refuse_import) {
+        ok &= storage_binding_roundtrip(pool);
+        for (auto format : {NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8_SRGB, NVN_FORMAT_BGRA8, NVN_FORMAT_BGRA8_SRGB})
+            ok &= mutable_color_views(pool, format);
+        ok &= sampled_rg_lifetime(pool);
+    }
     gpu::finish();
     pool_unregister(&pool);
     return ok;
