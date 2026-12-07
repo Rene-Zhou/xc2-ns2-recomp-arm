@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gfx/nvn_app.h"
-#include "nvn_gpu_internal.h"
+#include "nvn_cube_mips.h"
 #include "nxrt/config.h"
 
 NXTEST_GROUP(gfx_nvn_quad_visibility)
@@ -139,6 +139,29 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
     app.shutdown();
 }
 
+static void bind_quad_state(auto& api, NVNcommandBuffer* c, NVNprogram* guest, NVNbufferAddress vb, size_t size) {
+    api.nvnCommandBufferBindProgram(c, guest, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    NVNvertexAttribState at{};
+    api.nvnVertexAttribStateSetDefaults(&at);
+    api.nvnVertexAttribStateSetFormat(&at, NVN_FORMAT_RGB32F, 0);
+    NVNvertexStreamState stream{};
+    api.nvnVertexStreamStateSetDefaults(&stream);
+    api.nvnVertexStreamStateSetStride(&stream, 3 * sizeof(float));
+    api.nvnCommandBufferBindVertexAttribState(c, 1, &at);
+    api.nvnCommandBufferBindVertexStreamState(c, 1, &stream);
+    api.nvnCommandBufferBindVertexBuffer(c, 0, vb, size);
+    NVNcolorState color{};
+    api.nvnColorStateSetDefaults(&color);
+    api.nvnCommandBufferBindColorState(c, &color);
+    NVNchannelMaskState mask{};
+    api.nvnChannelMaskStateSetDefaults(&mask);
+    api.nvnCommandBufferBindChannelMaskState(c, &mask);
+    NVNpolygonState poly{};
+    api.nvnPolygonStateSetDefaults(&poly);
+    api.nvnPolygonStateSetCullFace(&poly, NVN_FACE_NONE);
+    api.nvnCommandBufferBindPolygonState(c, &poly);
+}
+
 static void check_volume_draws(bool multiple_entries) {
     using namespace nvnapp;
     using namespace nxrt::nvn::be;
@@ -217,26 +240,7 @@ static void check_volume_draws(bool multiple_entries) {
     app.finish();
     const auto before = gpu::counters().passes.load();
     api.nvnCommandBufferBeginRecording(c);
-    api.nvnCommandBufferBindProgram(c, &guest, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
-    NVNvertexAttribState at{};
-    api.nvnVertexAttribStateSetDefaults(&at);
-    api.nvnVertexAttribStateSetFormat(&at, NVN_FORMAT_RGB32F, 0);
-    NVNvertexStreamState stream{};
-    api.nvnVertexStreamStateSetDefaults(&stream);
-    api.nvnVertexStreamStateSetStride(&stream, sizeof corners[0]);
-    api.nvnCommandBufferBindVertexAttribState(c, 1, &at);
-    api.nvnCommandBufferBindVertexStreamState(c, 1, &stream);
-    api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address, vb.size);
-    NVNcolorState color{};
-    api.nvnColorStateSetDefaults(&color);
-    api.nvnCommandBufferBindColorState(c, &color);
-    NVNchannelMaskState mask{};
-    api.nvnChannelMaskStateSetDefaults(&mask);
-    api.nvnCommandBufferBindChannelMaskState(c, &mask);
-    NVNpolygonState poly{};
-    api.nvnPolygonStateSetDefaults(&poly);
-    api.nvnPolygonStateSetCullFace(&poly, NVN_FACE_NONE);
-    api.nvnCommandBufferBindPolygonState(c, &poly);
+    bind_quad_state(api, c, &guest, vb.address, vb.size);
     for (int z = 0; z < layers; ++z) {
         bind_slice(z);
         api.nvnCommandBufferSetScissor(c, z, 0, 1, h);
@@ -268,3 +272,131 @@ static void check_volume_draws(bool multiple_entries) {
 
 NXTEST(layered_volume_draws_preserve_other_slices) { check_volume_draws(false); }
 NXTEST(unavailable_layered_shader_draws_original_slices) { check_volume_draws(true); }
+
+NXTEST(cube_mip_sampling_requires_disjoint_guest_storage) {
+    using namespace nxrt::nvn::be;
+    uint8_t heap[64]{};
+    Texture target, input;
+    target.mem = heap + 16;
+    target.storage_size = 16;
+    input.storage_size = 16;
+    CHECK(!gpu::CubeMipBatch::disjoint_storage(target, input));
+    for (int offset : {0, 32}) {
+        input.mem = heap + offset;
+        CHECK(gpu::CubeMipBatch::disjoint_storage(target, input));
+    }
+    for (int offset : {1, 16, 31}) {
+        input.mem = heap + offset;
+        CHECK(!gpu::CubeMipBatch::disjoint_storage(target, input));
+    }
+    input.mem = heap + 32;
+    input.vpool = Ref<MemoryPool>(new MemoryPool);
+    CHECK(!gpu::CubeMipBatch::disjoint_storage(target, input));
+    input.vpool = {};
+    input.storage_size = 0;
+    CHECK(!gpu::CubeMipBatch::disjoint_storage(target, input));
+}
+
+NXTEST(cube_mip_draws_preserve_loads_faces_and_levels) {
+    using namespace nvnapp;
+    using namespace nxrt::nvn::be;
+    ShaderInfo vs, fs;
+    position_shader(vs);
+    fs.stage = ShaderStage::Fragment;
+    fs.hash = "unit-cube-solid";
+    // layout(location=0) out vec4 color; void main() { color = vec4(1.0); }
+    fs.set_spirv({0x07230203,0x10000,0,11,0,0x20011,1,0x3000e,0,1,0x6000f,4,9,0x6e69616d,0,8,
+        0x30010,9,7,0x40047,8,30,0,0x20013,1,0x30016,2,32,0x40017,3,2,4,0x40020,4,3,3,
+        0x30021,5,1,0x4002b,2,6,0x3f800000,0x7002c,3,7,6,6,6,6,0x4003b,4,8,3,0x50036,1,9,0,5,
+        0x200f8,10,0x3003e,8,7,0x100fd,0x10038});
+    REQUIRE(reflect_spirv(vs.spirv.data(), vs.spirv.size(), vs.refl));
+    REQUIRE(reflect_spirv(fs.spirv.data(), fs.spirv.size(), fs.refl));
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    constexpr int side = 8, faces = 12, levels = 3;
+    NVNtextureBuilder b{};
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY);
+    api.nvnTextureBuilderSetSize3D(&b, side, side, faces);
+    api.nvnTextureBuilderSetLevels(&b, levels);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+    const auto off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), off);
+    NVNtexture cube{};
+    REQUIRE(api.nvnTextureInitialize(&cube, &b));
+    auto cmd = app.make_cmdbuf();
+    REQUIRE(cmd);
+    auto* c = cmd->obj.get();
+    constexpr float corners[][3] = {{-1,-1,.5}, {1,-1,.5}, {1,1,.5}, {-1,1,.5}};
+    constexpr uint8_t indices[] = {0,1,2,3};
+    auto vb = app.make_buffer(sizeof corners, corners), ib = app.make_buffer(sizeof indices, indices);
+    auto rb = app.make_buffer((8*8 + 4*4 + 2*2) * faces * 4);
+    REQUIRE(vb.ptr && ib.ptr && rb.ptr);
+    NVNprogram guest{};
+    auto* program = new Program;
+    program->stage[0] = &vs; program->stage[1] = &fs; program->linked = true;
+    bind_guest(&guest, program);
+    auto view = [&](int face, int mip) {
+        NVNtextureView v{};
+        api.nvnTextureViewSetDefaults(&v);
+        api.nvnTextureViewSetLevels(&v, mip, 1);
+        api.nvnTextureViewSetLayers(&v, face, 1);
+        return v;
+    };
+    auto bind = [&](int face, int mip) {
+        const auto v = view(face, mip);
+        const NVNtextureView* views[] = {&v};
+        const NVNtexture* targets[] = {&cube};
+        api.nvnCommandBufferSetRenderTargets(c, 1, targets, views, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(c, 0, 0, side >> mip, side >> mip);
+        api.nvnCommandBufferSetScissor(c, 0, 0, side >> mip, side >> mip);
+    };
+    constexpr float red[4] = {1,0,0,1};
+    api.nvnCommandBufferBeginRecording(c);
+    for (int face = 0; face < faces; ++face) for (int mip = 0; mip < levels; ++mip) {
+        bind(face, mip);
+        api.nvnCommandBufferClearColor(c, 0, red, 15);
+    }
+    app.end_and_submit(*cmd);
+    app.finish();
+    const auto before = gpu::counters().passes.load();
+    api.nvnCommandBufferBeginRecording(c);
+    bind_quad_state(api, c, &guest, vb.address, vb.size);
+    // Skip one level per face and draw into one column of each other mip.
+    for (int face = 6; face < faces; ++face) for (int mip = 0; mip < levels; ++mip) {
+        if ((face & 1) && mip == 1) continue;
+        bind(face, mip);
+        api.nvnCommandBufferSetScissor(c, face % (side >> mip), 0, 1, side >> mip);
+        api.nvnCommandBufferDrawElements(c, NVN_DRAW_PRIMITIVE_QUADS, NVN_INDEX_TYPE_UNSIGNED_BYTE, 4, ib.address);
+    }
+    size_t pos = 0;
+    for (int face = 0; face < faces; ++face) for (int mip = 0; mip < levels; ++mip) {
+        const int dim = side >> mip;
+        auto v = view(face, mip);
+        NVNcopyRegion area{0,0,0,dim,dim,1};
+        api.nvnCommandBufferCopyTextureToBuffer(c, &cube, &v, &area, rb.address + pos, NVN_COPY_FLAGS_NONE);
+        pos += dim*dim*4;
+    }
+    app.end_and_submit(*cmd);
+    app.finish();
+    if (app.dev->properties().vendorID == 0x106b && app.dev->features().vertex_layer_ext)
+        CHECK_EQ(gpu::counters().passes.load() - before, 2ull);
+    pos = 0;
+    unsigned wrong = 0;
+    for (int face = 0; face < faces; ++face) for (int mip = 0; mip < levels; ++mip) {
+        const int dim = side >> mip;
+        for (int y = 0; y < dim; ++y) for (int x = 0; x < dim; ++x) {
+            const bool white = face >= 6 && !((face & 1) && mip == 1) && x == face % dim;
+            auto* pix = rb.ptr + pos;
+            wrong += pix[0] != 255 || pix[1] != (white ? 255 : 0) || pix[2] != (white ? 255 : 0) || pix[3] != 255;
+            pos += 4;
+        }
+    }
+    CHECK_EQ(wrong, 0u);
+    CHECK_EQ(app.validation().errors, 0ull);
+    api.nvnTextureFinalize(&cube);
+    unbind_guest(&guest);
+    app.shutdown();
+}

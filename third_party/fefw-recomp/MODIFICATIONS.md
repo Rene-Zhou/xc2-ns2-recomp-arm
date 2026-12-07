@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Group compatible Apple GPU draws to a small cube array's faces and mip levels in one layered pass. Preserve each mip's loaded pixels and copy back the touched layers before the guest can read them.
+
 - 2026-12-07: Skip an occlusion query when the same command list resets the counter again before reporting it. Nested lists and windows that may be reported still use hardware queries.
 
 - 2026-12-07: Render consecutive slices of compatible 3D color targets in a shared layered pass. Each eligible draw keeps its uniforms, geometry and scissor, with the ordinary slice pipeline available when the device or shader cannot select the layer.

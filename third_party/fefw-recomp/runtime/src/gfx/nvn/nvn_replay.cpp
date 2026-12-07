@@ -45,6 +45,7 @@
 #include "nvn_format.h"
 #include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_cube_mips.h"
 #include "nvn_tess_gen.h"
 #include "nxrt/lowlat.h"
 #include "extras/hdr_live.h"
@@ -152,6 +153,7 @@ struct Pass {
 };
 
 Pass P;
+CubeMipBatch g_cube_mips;
 uint16_t g_vb_dirty_mask = 0xFFFF; // bit k: vertex stream k changed since last draw (skip resolve_read on unchanged streams)
 uint16_t g_ubo_dirty_mask[6] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF}; // bit k: stage UBO slot k changed since last set 0 bind/push (NS1 XC2_BIND_SKIP)
 uint64_t g_ubo_bind_gen = 1;       // bumped on UBO binds; fb_memo ignores it for the layouts with !has_handle_in_ubo
@@ -938,10 +940,25 @@ bool end_pass(bool to_pass = false) {
         char b[112];
         std::snprintf(b, sizeof b, "pass %ux%u c%u:%d d%d%s", P.extent.width, P.extent.height, P.ncolor, static_cast<int>(P.color_fmt[0]), static_cast<int>(P.depth_fmt),
                       P.depth_ro ? " ro" : "");
+        if (g_cube_mips.active()) {
+            const auto extent = tex_image_extent(P.color[0].tex);
+            std::snprintf(b, sizeof b, "cube mip draws %ux%u c1:%d", extent.width, extent.height, static_cast<int>(P.color_fmt[0]));
+        }
         gpass_stamp(*F, b, g_pass_draws);
         char vb[128];
         std::snprintf(vb, sizeof vb, "gv:%s", b);
         ft::mark(vb, static_cast<uint32_t>(std::min<uint64_t>(g_pass_verts, 0xffffffffull)));
+    }
+    if (g_cube_mips.active()) {
+        static bool reported = false;
+        if (!reported && g_cube_mips.touched_layers() > 1) {
+            reported = true;
+            NXLOG_I(kTag, "grouped %u cube mip draws across %u subresources in one rendering pass",
+                    g_pass_draws, g_cube_mips.touched_layers());
+        }
+        g_cube_mips.publish(*F);
+        gstamp("cube mip stores");
+        g_pass_unsafe = true;  // order transfer writes to all published subresources
     }
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
@@ -1153,7 +1170,20 @@ VkClearRect full_rect();
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
 bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, bool writes = false,
                  uint32_t color_general = 0, uint32_t color_feedback = 0, bool discard_draw = false,
-                 const VkClearValue* full_color_clears = nullptr, uint32_t volume_layers = 0) {
+                 const VkClearValue* full_color_clears = nullptr, uint32_t volume_layers = 0, bool cube_run = false) {
+    if (g_cube_mips.active()) {
+        const Target t = make_target(S.color_tex[0].get(), S.color_view[0], S.color_has_view[0]);
+        if (cube_run && g_cube_mips.contains(t.tex, t.layer)) {
+            P.color[0] = t;
+            const auto extent = tex_image_extent(t.tex, t.level);
+            P.extent = {extent.width, extent.height};
+            P.targets_clean = true;
+            g_cube_mips.attach(t.layer, t.level);
+            g_dirty |= kDynVp;
+            return true;
+        }
+        end_pass(true);
+    }
     const bool depth_ro = depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     const bool mixed = depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
     if (P.open && P.discard_only && !discard_draw) end_pass(true);
@@ -1361,6 +1391,14 @@ bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = 
         ri.pColorAttachments = ri.pDepthAttachment = ri.pStencilAttachment = nullptr;
         ri.renderArea.extent = {1, 1};
         ri.layerCount = 1;
+    }
+    if (cube_run && colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && colors[0].imageView &&
+        g_cube_mips.begin(*F, P.color[0].tex, P.color[0].layer, P.color_fmt[0])) {
+        g_cube_mips.attach(P.color[0].layer, P.color[0].level);
+        colors[0].imageView = g_cube_mips.view();
+        const auto base = tex_image_extent(P.color[0].tex);
+        ri.renderArea.extent = {base.width, base.height};
+        ri.layerCount = g_cube_mips.layers();
     }
     gstamp("pass setup");
     {
@@ -4895,23 +4933,27 @@ const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_g
 // those targets attached. Keep the first draw in its original single-slice
 // pass so a fresh target gets its normal load/clear, and isolated slices pay
 // no extra cost. The shader variant only borrows an otherwise unused instance ID.
-uint32_t volume_draw_layers(const ProgLayout& pl) {
-    if (!P.open || !S.ncolor || P.ncolor != S.ncolor || !S.color_tex[0] ||
-        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_3D || !device().features().vertex_layer_ext) return 0;
+bool can_route_layers(const ProgLayout& pl) {
     if (S.depth_tex || P.depth.tex || S.rasterizer_discard || S.stage[kGeometry] || S.stage[kTessCtl] || S.stage[kTessEval] ||
         g_xfb_active || pl.has_storage_writes || g_color_general || g_color_feedback || !g_fb_use.empty() ||
-        g_trace || g_docc_on || g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return 0;
-    const uint32_t slice = S.color_layer[0];
-    if (!P.volume_layers && slice != P.color[0].layer + 1) return 0;
+        g_trace || g_docc_on || g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return false;
     const auto& vs = S.stage[kVertex]->refl;
     const auto* fs = S.stage[kFragment];
     if (!fs || !vs.builtins_in.empty() || !fs->refl.builtins_out.empty() ||
         std::any_of(vs.builtins_out.begin(), vs.builtins_out.end(), [](uint32_t id) { return id == 9 || id == 10; }) ||
-        std::any_of(fs->refl.builtins_in.begin(), fs->refl.builtins_in.end(), [](uint32_t id) { return id != 15; })) return 0;
+        std::any_of(fs->refl.builtins_in.begin(), fs->refl.builtins_in.end(), [](uint32_t id) { return id != 15; })) return false;
     for (uint32_t i = 0; i < S.attr_count; ++i) {
         const int stream = S.attr[i].stream;
-        if (stream < 0 || stream >= 16 || S.stream[stream].divisor) return 0;
+        if (stream < 0 || stream >= 16 || S.stream[stream].divisor) return false;
     }
+    return true;
+}
+
+uint32_t volume_draw_layers(const ProgLayout& pl) {
+    if (!P.open || !S.ncolor || P.ncolor != S.ncolor || !S.color_tex[0] ||
+        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_3D || !device().features().vertex_layer_ext || !can_route_layers(pl)) return 0;
+    const uint32_t slice = S.color_layer[0];
+    if (!P.volume_layers && slice != P.color[0].layer + 1) return 0;
     uint32_t layers = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i) {
         Texture* t = S.color_tex[i].get();
@@ -4935,6 +4977,36 @@ uint32_t volume_draw_layers(const ProgLayout& pl) {
             if (same_image(r.tex, S.color_tex[i].get())) return 0;
     }
     return layers;
+}
+
+// A cube array with adjacent mip draws can share a layered attachment even
+// when the mip dimensions differ. Keep the first draw on its original image.
+bool cube_mip_draw(const ProgLayout& pl) {
+    if (!P.open || S.ncolor != 1 || P.ncolor != 1 || !S.color_tex[0] ||
+        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY || device().properties().vendorID != 0x106b ||
+        !device().features().vertex_layer_ext || !can_route_layers(pl)) return false;
+    Texture* t = S.color_tex[0].get();
+    if (t != P.color[0].tex || !t->gpu || !t->mem || !t->storage_size || t->vpool || t->b.samples > 1 ||
+        static_cast<uint32_t>(t->b.width) > CubeMipBatch::max_side ||
+        t->b.width != t->b.height || t->levels < 3 || t->levels > CubeMipBatch::max_levels ||
+        !S.color_has_view[0] || !S.color_view[0].has_layers || S.color_layers[0] != 1 ||
+        !tex_copy_attachment_ok(t) || tex_scale(t) != 1.0f || tex_scale_wanted(t) != 1.0f) return false;
+    const Target cur = make_target(t, S.color_view[0], true);
+    if (cur.level >= t->levels || cur.layer >= t->layers || t->layers - cur.layer / 6 * 6 < 6 ||
+        tex_attachment_format(t, cur.view_format, int_outputs_wanted()) != tex_vk_format(t)) return false;
+    if (g_cube_mips.active()) {
+        if (!g_cube_mips.contains(t, cur.layer)) return false;
+    } else if (cur.layer != P.color[0].layer || cur.level != P.color[0].level + 1 || cur.level != 1) {
+        return false;
+    }
+    for (const BindingDesc& b : pl.bindings) {
+        if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+        if (b.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.shader->refl.bindings[b.index].count != 1) return false;
+        TexResolved tmp;
+        Texture* input = resolve_texture_ref(b, tmp).tex;
+        if (!input || !input->gpu || same_image(input, t) || !CubeMipBatch::disjoint_storage(*t, *input)) return false;
+    }
+    return true;
 }
 
 bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out, bool single_quad = false) {
@@ -5000,6 +5072,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (!pl) return false;
     MemoScope memo(*pl);
     if (pl->has_set[kPoolSet] && pool_state_moved(S.tpool.get(), S.spool.get())) { g_dirty |= kDesc; ++g_bind_gen; }   // registrations or layout moves since
+    if (g_cube_mips.active() && (!single_quad || !cube_mip_draw(*pl))) end_pass(true);
     // Only uniform buffers changed: set 0 is pushed again below and the sets this program bound in this command buffer stay (the textures
     // and storage buffers they hold are what the draw would resolve again). Anything else since then (a bind, a new pass or command
     // buffer, another program, a feedback loop) takes the full path.
@@ -5126,7 +5199,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     }
     const uint32_t volume_layers = single_quad ? volume_draw_layers(*pl) : 0;
-    if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw, nullptr, volume_layers)) {
+    const bool cube_run = single_quad && cube_mip_draw(*pl);
+    if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw, nullptr, volume_layers, cube_run)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -5158,7 +5232,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
 #endif
     if (g_pipe_key_valid && readonly_depth_test != g_pipe_key.readonly_depth_test) g_dirty |= kPipe;
-    if (g_pipe_key_valid && bool(volume_layers) != bool(g_pipe_key.volume_layer)) g_dirty |= kPipe;
+    const bool layered_geometry = volume_layers != 0 || g_cube_mips.active();
+    if (g_pipe_key_valid && layered_geometry != bool(g_pipe_key.volume_layer)) g_dirty |= kPipe;
     const bool single_mip = g_draw_single_mip && !g_su_view && g_fb_use.empty();
     if (single_mip) {
         static bool reported = false;
@@ -5176,7 +5251,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         { RsScope rs(kRsKey); build_key(key, topo); }
         key.readonly_depth_test = readonly_depth_test;
         key.single_mip_lod = single_mip;
-        key.volume_layer = volume_layers != 0;
+        key.volume_layer = layered_geometry;
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
         if (key.volume_layer && !g_pipe) {
             if (first_time_key("volume layer fallback"))
@@ -6367,7 +6442,8 @@ void do_draw_elements(RecordReader& reader) {
         int32_t base_vertex = p.base_vertex;
         const uint32_t n = bind_draw_indices(conv, p.count, src, isz, 0, base_vertex, quad_split_candidate(p.mode, p.count, inst));
         if (!n) return;
-        const uint32_t first_instance = P.volume_layers ? S.color_layer[0] : p.base_instance;
+        const uint32_t first_instance = g_cube_mips.active() ? g_cube_mips.layer(S.color_layer[0], S.color_level[0]) :
+                                        P.volume_layers ? S.color_layer[0] : p.base_instance;
         auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, base_vertex, first_instance); };
         if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
@@ -7706,6 +7782,7 @@ void run_list(const CmdList& list, int depth) {
     uint32_t batched_clears = 0;
     for (RecordReader r(list); r.next();) {
         const Op op = r.op();
+        if (g_cube_mips.active() && op >= Op::DrawArrays && op != Op::DrawElements) end_pass(true);
         if (op >= Op::DrawArrays) {
             if (!g_pending_reports.empty()) pending_reports_before_op(r);
             if (out_any()) {
@@ -8834,6 +8911,7 @@ void replay_end_submit(Frame& f) {
 // A recording that threw: its command buffer is thrown away, so nothing is ended in it. The state that would otherwise make the next
 // submission end a pass, query or label it never began is cleared.
 void replay_abort_submit() {
+    g_cube_mips.abort();
     flush_sub_counters();
     P.open = false;
     P.targets_clean = false;
@@ -8856,6 +8934,7 @@ void replay_abort_submit() {
 }
 
 void replay_shutdown() {
+    g_cube_mips.shutdown();
     for (size_t i = 0; i < g_qs_count; ++i) device().destroy_buffer(g_qs_grids[i].buffer);
     g_qs_count = 0;
     g_qs_bytes = 0;

@@ -2264,6 +2264,12 @@ uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }
 
+bool tex_copy_attachment_ok(Texture* t) {
+    const auto* g = t ? t->gpu : nullptr;
+    constexpr auto required = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    return g && (g->usage & required) == required && g->layout != VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
 bool tex_copy_source_ok(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && g->layout != VK_IMAGE_LAYOUT_UNDEFINED && shape_of(*t).samples <= 1;

@@ -310,6 +310,7 @@ bool single_mip_view(Texture* t, const TextureViewInfo* view);
 bool single_mip_sampler(const SamplerInfo& s);
 uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
+bool tex_copy_attachment_ok(Texture* t);
 bool tex_copy_source_ok(Texture* t);   // the image exists, holds content, is single-sampled and can be a copy source
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
