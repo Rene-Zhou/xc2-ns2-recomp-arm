@@ -50,6 +50,7 @@ std::string unsupported_report();
 // Hands the submissions recorded so far to the GPU ([nvn] submit_batch keeps them back). Call before a queue operation that must come after
 // them: the present, sparse binds.
 void submit_recorded();
+bool has_recorded_submissions();
 // The present: with [nvn] submit_batch = frame, the batch goes in the present's own vkQueueSubmit2 (one kernel submission a frame).
 // true: p is filled (cmds holds its command buffers); call present_batch_done(p) after Renderer::end_frame(p). false: the batch is
 // submitted already (submit_recorded), call end_frame without a prefix.

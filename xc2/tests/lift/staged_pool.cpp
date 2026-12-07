@@ -128,6 +128,15 @@ bool capture_roundtrip(gfx::Device& dev) {
     gpu::run_on_render_thread([] {});
     if (gpu::counters().submits.load() != before + 1) return false;
 
+    // A backend with no drawable still executes the frame's guest work. Check
+    // the submission before waiting: a wait would itself force the batch out.
+    Ref<Window> window(new Window);
+    window->textures.emplace_back(new Texture);
+    const auto skipped = gpu::submit({});
+    gpu::present(window.get(), 0);
+    gpu::run_on_render_thread([] {});
+    if (gpu::counters().submits.load() != before + 2 || !gpu::wait_serial(skipped, 5000000000ull)) return false;
+
     constexpr uint64_t size = 4ull << 20;
     if (!mem::heap_create(size) || !mem::heap_commit(0, size)) return false;
     MemoryPool pool;

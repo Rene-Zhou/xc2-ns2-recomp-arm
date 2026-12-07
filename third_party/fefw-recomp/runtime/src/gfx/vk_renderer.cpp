@@ -701,7 +701,7 @@ Renderer::~Renderer() {
     }
 }
 
-bool Renderer::begin_frame(FrameInfo* out) {
+bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
     Impl& s = *impl_;
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
     if (s.dev->device_lost()) {
@@ -734,9 +734,12 @@ bool Renderer::begin_frame(FrameInfo* out) {
     Impl::Slot& slot = s.slots[s.cur_slot];
     for (;;) {
         if (s.dev->device_lost()) { s.st.skipped++; return false; }
-        const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
+        const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, before_wait ? 0 : 2000000000ull);
         if (fr == VK_SUCCESS) break;
-        if (fr == VK_TIMEOUT) continue;
+        if (fr == VK_TIMEOUT) {
+            if (before_wait) { before_wait(); before_wait = nullptr; }
+            continue;
+        }
         s.dev->note_device_lost(fr, "Renderer::begin_frame(vkWaitForFences)");
         s.st.skipped++;
         return false;
@@ -752,7 +755,12 @@ bool Renderer::begin_frame(FrameInfo* out) {
         VkResult r = VK_TIMEOUT;
         for (;;) {
             if (s.dev->device_lost()) { s.st.skipped++; return false; }
-            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
+            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, before_wait ? 0 : 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
+            if (before_wait && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
+                before_wait();
+                before_wait = nullptr;
+                continue;
+            }
             if (r != VK_TIMEOUT) break;
             ++timeouts;
         }

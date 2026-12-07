@@ -151,9 +151,10 @@ void present_on_render_thread(Window* w, int index, bool again) {
     CaptureEnd capture_end;
     gfx::Renderer* rend = renderer();
     PresentPass* pp = present_pass();
-    if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return;
+    // A skipped present must still publish its guest commands and signal their timeline.
+    if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return submit_recorded();
     Texture* t = w->textures[index].get();
-    if (!t) return;
+    if (!t) return submit_recorded();
     if (!again) counters().presents.fetch_add(1, std::memory_order_relaxed);
     // the freeze watchdog counts presented frames (and the test runner its frames); a frame shown again while the game waits on the player counts too
     { NXFT("present.frame_tick"); diag_frame_tick(); }
@@ -161,8 +162,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // the frame loop instead of depending on a signal only its previous call could have sent (the Switch 1 port's movie_tick).
     { NXFT("present.movie_tick"); if (const auto tick = present_movie_tick.load()) tick(); }
     if (!again) { NXFT("present.cheats"); nxrt::cheats::tick(); }
-    if (!rend || !pp) return;
-    { NXFT("present.tex"); if (!tex_gpu(t)) return; }
+    if (!rend || !pp) return submit_recorded();
+    { NXFT("present.tex"); if (!tex_gpu(t)) return submit_recorded(); }
     extras::pace_note_present();
     uint64_t frame_wait = 0;
     double frame_rate = 0;
@@ -188,7 +189,11 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     }
     gfx::FrameInfo fi;
-    { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
+    {
+        NXFT("present.acquire");
+        nxrt::HitchTimer ht(nxrt::kHpRenderAcquire);
+        if (!rend->begin_frame(&fi, has_recorded_submissions() ? submit_recorded : nullptr)) return submit_recorded();
+    }
     ft::frame();
     Frame f;
     f.cb = fi.cmd;

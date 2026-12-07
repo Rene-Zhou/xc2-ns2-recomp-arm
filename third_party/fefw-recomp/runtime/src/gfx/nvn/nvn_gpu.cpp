@@ -1117,6 +1117,10 @@ void submit_recorded() {
     if (g) flush_batch();
 }
 
+bool has_recorded_submissions() {
+    return g && !g->batch.empty();
+}
+
 bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p) {
     if (!g || !g->frame_batch || g->batch.empty()) {
         // The frame's draws go to the GPU on their own submission here. The present then copies the window texture they

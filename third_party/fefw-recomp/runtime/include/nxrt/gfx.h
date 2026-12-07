@@ -298,7 +298,8 @@ public:
     // Starts a frame: waits for the frame slot, picks up a window resize (recreates the swapchain), acquires an image, starts
     // the command buffer (GPU timestamp 0) and puts the image in COLOR_ATTACHMENT_OPTIMAL. Returns false when there is nothing
     // to draw (window minimised / zero extent, swapchain being recreated): the caller waits for events and tries again.
-    bool begin_frame(FrameInfo* out);
+    // If supplied, release pending offscreen work before blocking on a slot or drawable.
+    bool begin_frame(FrameInfo* out, void (*before_wait)() = nullptr);
     // Command buffers that go to the GPU in end_frame's own vkQueueSubmit2, before the frame's command buffer, and a timeline value
     // that submission signals: one kernel submission for a frame's work and its present. They wait for the swapchain image with the rest.
     struct SubmitPrefix {
