@@ -62,9 +62,7 @@ void register_all() {
     register_pl();
     register_network();
     register_misc();
-#ifdef _WIN32
     register_audio();
-#endif
     register_vi_nv();
 }
 
@@ -80,9 +78,7 @@ void reset_all() {
     pl_reset();
     network_reset();
     misc_reset();
-#ifdef _WIN32
     audio_reset();
-#endif
     vi_nv_reset();
     profile_reload();
 }

@@ -19,6 +19,7 @@ int main() {
     if (!open || !start || !write || !close || !mem::init()) return 1;
     const uint64_t stream = mem::alloc_kernel(0x4000), event = stream + 0x100, format = stream + 0x200;
     if (!stream) return 1;
+    audio::install_device_sink();
     auto sink = audio::make_device_sink();
     audio::set_sink(sink);
     auto release = std::make_shared<kernel::KEvent>();

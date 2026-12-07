@@ -111,5 +111,7 @@ private:
 };
 }
 
-std::shared_ptr<AudioSink> make_device_sink() { return std::make_shared<DeviceSink>(); }
+void install_device_sink() {
+    set_device_sink_factory([]() -> std::shared_ptr<AudioSink> { return std::make_shared<DeviceSink>(); });
+}
 }

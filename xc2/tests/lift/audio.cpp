@@ -6,6 +6,7 @@
 
 int main() {
     using namespace nxrt::audio;
+    install_device_sink();
     auto game = make_device_sink();
     auto movie = make_device_sink();
     if (!game->open(48000, 2) || !movie->open(48000, 6) || !game->has_device_clock()) return 1;

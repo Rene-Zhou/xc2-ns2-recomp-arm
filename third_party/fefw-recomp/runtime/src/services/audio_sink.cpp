@@ -20,6 +20,9 @@ namespace nxrt::audio {
 namespace {
 std::mutex g_mu;
 std::shared_ptr<AudioSink> g_sink;
+#ifndef _WIN32
+std::atomic<DeviceSinkFactory> g_device_sink_factory{nullptr};
+#endif
 
 std::atomic<float> g_volume{1.0f};
 std::atomic<bool> g_muted{false};
@@ -63,6 +66,17 @@ GaugeHook gauge_queued_frames_low("audio.queued_frames_low", [] { return static_
 }  // namespace
 
 void NullSink::close() { NXLOG_I("audio", "%s", format_stats(name(), stats()).c_str()); }
+
+#ifndef _WIN32
+void set_device_sink_factory(DeviceSinkFactory factory) {
+    g_device_sink_factory.store(factory, std::memory_order_release);
+}
+
+std::shared_ptr<AudioSink> make_device_sink() {
+    if (const auto factory = g_device_sink_factory.load(std::memory_order_acquire)) return factory();
+    return nullptr;
+}
+#endif
 
 void set_sink(std::shared_ptr<AudioSink> s) {
     std::shared_ptr<AudioSink> old;

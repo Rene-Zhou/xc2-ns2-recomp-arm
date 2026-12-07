@@ -15,6 +15,10 @@
 
 namespace xc2 {
 // nninitStartup and nnMain each reserve a region from the same alias window.
+// Because VammManager places each reservation at a random offset inside the
+// alias window alongside small MapSharedMemory views, capping at a quarter of
+// a reduced window leaves room for both reservations (while exceeding the
+// console's 10.5 GiB physical memory pool).
 inline uint64_t clamp_vamm_region_size(uint64_t requested, uint64_t usable_alias, int64_t override_gb) {
     if (override_gb < 0) return requested;
     if (override_gb > 0) {
@@ -24,7 +28,7 @@ inline uint64_t clamp_vamm_region_size(uint64_t requested, uint64_t usable_alias
     }
     if (usable_alias >= nxrt::mem::kAliasSize) return requested;
     constexpr uint64_t alignment = 0x200000;
-    return (std::min)(requested, (usable_alias / 2) & ~(alignment - 1));
+    return (std::min)(requested, (usable_alias / 4) & ~(alignment - 1));
 }
 
 inline int64_t vamm_region_override(const char* value) {

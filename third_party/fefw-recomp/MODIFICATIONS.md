@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Enabled Horizon audio services (`aud:u`, `audren:u`, `audout:u`, `audin:u`) on POSIX builds, made `audren` `ThreadBoost.h` POSIX-compatible with Apple QoS boosting, decoupled the SDL device sink factory from `nxrt_loader` via `set_device_sink_factory` / `install_device_sink`, and defaulted `npad_readers` to connected idle Player 1 / Handheld pads when no input source is installed.
+
 - 2026-12-02: Synced VAMM chunk imports and cross-chunk transfers, removed the normal movie EOS dump, added the stranded audio end-frame regression, and ported adaptive ultrawide and 16:10 rendering with F1 presets.
 
 - 2026-12-02: Ported the ImGui Vulkan overlay, performance HUD and SDL play-mode settings and input pump to macOS and Linux. POSIX graphics builds link the pinned ImGui backend.

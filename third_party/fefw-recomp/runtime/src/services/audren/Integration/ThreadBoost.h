@@ -4,6 +4,7 @@
 // on the sound card. The threads join the Multimedia Class Scheduler Service task "Pro Audio" (the Windows way for an audio thread to get
 // the CPU on time) and the system timer runs at 1 ms while the renderer is up, so the pacing sleeps are not rounded up to 15 ms.
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <avrt.h>
 #include <mmsystem.h>
@@ -68,3 +69,32 @@ class TimerResolutionScope {
 };
 
 }  // namespace nxrt::audren
+#else
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+
+namespace nxrt::audren {
+
+inline void BoostAudioThread() {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+class ScopedAudioLockBoost {
+  public:
+    ScopedAudioLockBoost() = default;
+    ~ScopedAudioLockBoost() = default;
+    ScopedAudioLockBoost(const ScopedAudioLockBoost&) = delete;
+    ScopedAudioLockBoost& operator=(const ScopedAudioLockBoost&) = delete;
+};
+
+class TimerResolutionScope {
+  public:
+    static void Acquire() {}
+    static void Release() {}
+};
+
+}  // namespace nxrt::audren
+#endif

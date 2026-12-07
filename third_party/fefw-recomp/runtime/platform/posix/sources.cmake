@@ -70,12 +70,15 @@ set(nxrt_loader_sources
     "${nxrt_root}/src/diag/ini_merge.cpp"
     "${nxrt_root}/src/diag/log.cpp"
     "${nxrt_root}/src/diag/gauge_registry.cpp"
-    "${nxrt_root}/src/diag/ftrace.cpp")
-set(nxrt_audio_sources
-    "${nxrt_root}/platform/posix/audio.cpp"
+    "${nxrt_root}/src/diag/ftrace.cpp"
     "${nxrt_root}/src/services/audio_sink.cpp"
     "${nxrt_root}/src/services/audio_paced.cpp"
-    "${nxrt_root}/src/services/audio_wav.cpp")
+    "${nxrt_root}/src/services/audio_wav.cpp"
+    "${nxrt_root}/src/services/audio_out.cpp"
+    "${nxrt_root}/src/services/audio.cpp"
+    "${nxrt_root}/src/services/audren/Integration/HostAudioDevice.cpp")
+set(nxrt_audio_sources
+    "${nxrt_root}/platform/posix/audio.cpp")
 set(nxrt_input_sources
     "${nxrt_root}/platform/posix/controller.cpp"
     "${nxrt_root}/src/gfx/play/pad_map.cpp")

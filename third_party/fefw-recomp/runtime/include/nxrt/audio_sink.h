@@ -75,6 +75,9 @@ inline constexpr const char* device_sink_name = "xaudio2";
 inline std::shared_ptr<AudioSink> make_device_sink() { return make_xaudio2_sink(); }
 #else
 inline constexpr const char* device_sink_name = "sdl";
+using DeviceSinkFactory = std::shared_ptr<AudioSink>(*)();
+void set_device_sink_factory(DeviceSinkFactory factory);
+void install_device_sink();
 std::shared_ptr<AudioSink> make_device_sink();
 #endif
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it

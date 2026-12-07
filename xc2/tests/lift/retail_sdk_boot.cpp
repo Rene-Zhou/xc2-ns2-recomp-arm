@@ -21,8 +21,8 @@ int main() {
     constexpr uint64_t reduced = 49 * gib + alignment;
     if (clamp_vamm_region_size(retail, mem::kAliasSize, 0) != retail ||
         clamp_vamm_region_size(UINT64_MAX, mem::kAliasSize, 0) != UINT64_MAX ||
-        clamp_vamm_region_size(retail, reduced, 0) != 49 * gib / 2 ||
-        clamp_vamm_region_size(retail, 2 * alignment - 1, 0) != 0 ||
+        clamp_vamm_region_size(retail, reduced, 0) != ((reduced / 4) & ~(alignment - 1)) ||
+        clamp_vamm_region_size(retail, 4 * alignment - 1, 0) != 0 ||
         clamp_vamm_region_size(retail, 0, 0) != 0 ||
         clamp_vamm_region_size(0, reduced, 3) != 0 ||
         clamp_vamm_region_size(retail, reduced, -1) != retail ||

@@ -27,7 +27,14 @@ static void npad_hle_states(Ctx* c) {
     uint32_t id = 0;
     if (c->x[3] && is_mapped(c->x[3], 4)) std::memcpy(&id, reinterpret_cast<const void*>(c->x[3]), 4);
     InputSnapshot snap;
-    if (auto src = nxrt::hid::input_source()) src->poll(snap);
+    if (auto src = nxrt::hid::input_source()) {
+        src->poll(snap);
+    } else {
+        snap.npad[0].connected = true;
+        snap.npad[0].style = hid::NpadStyle::FullKey;
+        snap.npad[hid::kNpadSlotHandheld].connected = true;
+        snap.npad[hid::kNpadSlotHandheld].style = hid::NpadStyle::Handheld;
+    }
     NpadInput in{};
     for (uint32_t slot = 0; slot < hid::kNpadSlots; ++slot) {
         if (hid::npad_id_of_slot(slot) == id) in = snap.npad[slot];

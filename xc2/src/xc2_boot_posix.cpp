@@ -11,6 +11,9 @@
 #include "nxrt/fiber.h"
 #include "nxrt/services.h"
 #include "nxrt/controller.h"
+#if defined(XC2_NATIVE_GRAPHICS) || defined(XC2_NATIVE_INPUT)
+#include "nxrt/platform.h"
+#endif
 #ifdef XC2_NATIVE_GRAPHICS
 #include "xc2_play_posix.h"
 #include <SDL3/SDL_video.h>
@@ -22,7 +25,6 @@
 #ifdef XC2_NATIVE_MEDIA
 #include "nvn_core.h"
 #endif
-#include "nxrt/platform.h"
 #endif
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -45,31 +47,36 @@
 
 extern "C" void xc2_opus301_install();
 #ifdef XC2_NATIVE_AUDIO
+#include "nxrt/audio_sink.h"
 extern "C" void xc2_audio301_install();
 #endif
 
 namespace {
 std::span<const ModEntry> modules;
-#ifdef XC2_NATIVE_GRAPHICS
-// SVCs also run on guest workers. Only the thread that created the SDL window pumps it.
-thread_local void (*window_events)() = nullptr;
-void pump_player_window() {
-    if (!window_events) return;
+#if defined(XC2_NATIVE_GRAPHICS) || defined(XC2_NATIVE_INPUT)
+// SVCs also run on guest workers. Only the thread that owns SDL pumps its events.
+thread_local void (*host_events)() = nullptr;
+void pump_host_events() {
+    if (!host_events) return;
     using Clock = std::chrono::steady_clock;
     static thread_local auto next = Clock::time_point::min();
     const auto now = Clock::now();
     if (now < next) return;
     next = now + std::chrono::milliseconds(5);
-    window_events();
+    host_events();
     if (nxrt::platform::quit_requested()) {
-        NXLOG_I("boot", "Window closed by player");
+        NXLOG_I("boot", "Exit requested");
+#ifdef XC2_NATIVE_GRAPHICS
         nxrt::watchdog_stop();
         nxrt::nvn::backend_flush_caches();
+#endif
         nxrt::log_flush();
         // Guest and shader workers can still be running. Avoid tearing down their shared state.
         std::_Exit(0);
     }
 }
+#endif
+#ifdef XC2_NATIVE_GRAPHICS
 
 class PlayerGraphics {
 public:
@@ -256,6 +263,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     nxrt::services::install_npad_hle();
 #endif
 #ifdef XC2_NATIVE_AUDIO
+    nxrt::audio::install_device_sink();
     if (std::getenv("XC2_301_AUDIO")) xc2_audio301_install();
 #endif
 #ifdef XC2_NATIVE_MEDIA
@@ -325,13 +333,16 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     void (*pump)() = nullptr;
 #ifdef XC2_NATIVE_GRAPHICS
     if (windowed) {
-        window_events = xc2::play_posix::Session::pump;
-        pump = pump_player_window;
+        host_events = xc2::play_posix::Session::pump;
+        pump = pump_host_events;
     }
 #endif
-#ifdef XC2_NATIVE_INPUT
+#if defined(XC2_NATIVE_INPUT) && !defined(XC2_NATIVE_GRAPHICS)
     nxrt::controller::Session controllers;
-    if (!pump && controllers.open()) pump = nxrt::controller::pump;
+    if (!pump && controllers.open()) {
+        host_events = nxrt::controller::pump;
+        pump = pump_host_events;
+    }
 #endif
     if (pump) {
         nxrt::svc_set_busy_hook(pump);
@@ -350,7 +361,9 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     }
 #ifdef XC2_NATIVE_GRAPHICS
     nxrt::watchdog_stop();
-    window_events = nullptr;
+#endif
+#if defined(XC2_NATIVE_GRAPHICS) || defined(XC2_NATIVE_INPUT)
+    host_events = nullptr;
 #endif
     nxrt::services::stop_hid_sampling();
     nxrt::kernel::main_thread_release();
