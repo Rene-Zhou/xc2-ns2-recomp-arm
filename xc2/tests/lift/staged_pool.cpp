@@ -116,6 +116,69 @@ bool storage_binding_roundtrip(MemoryPool& pool) {
     return ok;
 }
 
+bool sampled_rg_lifetime(MemoryPool& pool) {
+    Texture source, alias, updated;
+    for (Texture* t : {&source, &alias, &updated}) {
+        t->b.target = NVN_TEXTURE_TARGET_2D;
+        t->b.flags = NVN_TEXTURE_FLAGS_LINEAR;
+        t->b.format = NVN_FORMAT_RGBA8;
+        t->b.width = t->b.height = 8;
+        t->b.depth = t->b.levels = 1;
+        const auto layout = compute_texture_layout(t->b);
+        if (!layout.valid) return false;
+        t->fmt = layout.fmt;
+        t->mem = pool.base + 131072;
+        t->storage_size = layout.storage_size;
+        t->block_linear = layout.block_linear;
+    }
+    updated.mem += source.storage_size;
+    std::memset(source.mem, 0x75, source.storage_size);
+    std::memset(updated.mem, 0x81, updated.storage_size);
+    texture_registry_add(&source);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        gpu::ViewRequest view;
+        view.component = 1;
+        gpu::tex_ensure_current(&source, f);
+        gpu::tex_transition(&source, f, gpu::tex_sampled_layout(&source));
+        if (!gpu::tex_needs_rg_copy(&source, view)) { ok = false; return; }
+        gpu::tex_prepare_rg_copy(&source, f);
+        const auto narrow = gpu::tex_rg_copy_view(&source, view);
+        if (!narrow) {
+            VkFormatProperties src{}, dst{};
+            const auto physical = gpu::device().physical();
+            vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &src);
+            vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8_UNORM, &dst);
+            constexpr auto required = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            ok = !(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || (dst.optimalTilingFeatures & required) != required;
+            return;
+        }
+        if (narrow == gpu::tex_sampled_view(&source, view)) { ok = false; return; }
+        auto swizzle = view;
+        swizzle.swizzle.g = VK_COMPONENT_SWIZZLE_B;
+        ok &= !gpu::tex_rg_copy_view(&source, swizzle);
+        auto srgb = view;
+        srgb.format = VK_FORMAT_R8G8B8A8_SRGB;
+        ok &= !gpu::tex_rg_copy_view(&source, srgb);
+        // An NVN alias joins the original image; all its old snapshots retire with it.
+        ok &= gpu::tex_image(&source) == gpu::tex_image(&alias);
+        ok &= !gpu::tex_rg_copy_view(&source, view) && !gpu::tex_needs_rg_copy(&alias, view);
+
+        gpu::tex_ensure_current(&updated, f);
+        gpu::tex_transition(&updated, f, gpu::tex_sampled_layout(&updated));
+        if (!gpu::tex_needs_rg_copy(&updated, view)) { ok = false; return; }
+        gpu::tex_prepare_rg_copy(&updated, f);
+        ok &= gpu::tex_rg_copy_view(&updated, view) != VK_NULL_HANDLE;
+        updated.mem[0] ^= 0xff;
+        updated.cpu_dirty.store(true);
+        ok &= !gpu::tex_rg_copy_view(&updated, view);
+        gpu::tex_ensure_current(&updated, f);
+        ok &= !gpu::tex_rg_copy_view(&updated, view) && !gpu::tex_needs_rg_copy(&updated, view);
+    });
+    texture_registry_remove(&source);
+    return ok;
+}
+
 bool capture_roundtrip(gfx::Device& dev) {
     // Two ordinary submissions can stay batched until an off-thread fence
     // wait, even if there is no present to flush them.
@@ -293,7 +356,10 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
     });
     ok &= std::memcmp(pool.base, pool.base + 128, 12) == 0;
     ok &= texture_roundtrip(pool, 4096, 8192);
-    if (!refuse_import) ok &= storage_binding_roundtrip(pool);
+    if (!refuse_import) {
+        ok &= storage_binding_roundtrip(pool);
+        ok &= sampled_rg_lifetime(pool);
+    }
     gpu::finish();
     pool_unregister(&pool);
     return ok;

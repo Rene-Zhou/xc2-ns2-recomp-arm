@@ -260,6 +260,7 @@ struct ShaderInfo {
     uint32_t readonly_depth_mode = 0;   // optional EarlyFragmentTests insertion point in these exact SPIR-V words
     uint64_t single_mip_bindings = 0;   // all sampler bindings a looped fragment shader needs checked before selecting explicit LOD 0
     uint32_t lod_zero_constant = 0;
+    uint64_t rg_sample_bindings = 0;    // looped shader reads only R/G from these combined image samplers
     void use_explicit_lod_zero(std::vector<uint32_t>& words) const;
     void set_spirv(std::vector<uint32_t> words);
     ShaderReflection refl;

@@ -310,10 +310,9 @@ NXTEST(readonly_depth_specialization_follows_the_fragment_shader_words) {
     CHECK_EQ(shader.readonly_depth_mode, 0u);
 }
 
-NXTEST(single_mip_lod_requires_plain_sampling_and_matching_filters) {
-    using namespace nxrt::nvn::be;
+static std::vector<uint32_t> fragment_sample_loop() {
     // Synthetic fragment module: sample a combined sampler in a loop, then discard.
-    const std::vector<uint32_t> words = {
+    return {
         0x07230203, 0x00010000, 0, 22, 0,
         0x20011, 1, 0x3000e, 0, 1, 0x5000f, 4, 1, 0x6e69616d, 0, 0x30010, 1, 7,
         0x50005, 13, 0x745f7066, 0x6263745f, 16735,   // OpName %13 "fp_t_tcb_A"
@@ -326,6 +325,42 @@ NXTEST(single_mip_lod_requires_plain_sampling_and_matching_filters) {
         0x200f8, 19, 0x4003d, 8, 20, 13, 0x50057, 6, 21, 20, 12,   // implicit LOD
         0x400fa, 14, 18, 17, 0x200f8, 18, 0x200f9, 16, 0x200f8, 17, 0x100fc, 0x10038,
     };
+}
+
+NXTEST(compact_rg_requires_all_sample_uses_to_observe_red_or_green) {
+    using namespace nxrt::nvn::be;
+    auto words = fragment_sample_loop();
+    words[3] = 25;
+    words.insert(words.begin() + 109, {
+        0x50051, 4, 22, 21, 0,             // extract R from the first sample
+        0x50057, 6, 23, 20, 12,            // sample again
+        0x7004f, 5, 24, 23, 23, 4, 1,      // shuffle R/G from the second sample
+    });
+    ShaderInfo fs;
+    REQUIRE(reflect_spirv(words.data(), words.size(), fs.refl));
+    fs.stage = fs.refl.stage;
+    fs.set_spirv(words);
+    CHECK_EQ(fs.rg_sample_bindings, 1ull);
+    auto blue = words;
+    blue[113] = 2;
+    fs.set_spirv(std::move(blue));
+    CHECK_EQ(fs.rg_sample_bindings, 0ull);
+    auto alpha = words;
+    alpha[125] = 7;
+    fs.set_spirv(std::move(alpha));
+    CHECK_EQ(fs.rg_sample_bindings, 0ull);
+    auto vector_escape = words;
+    vector_escape[3] = 26;
+    vector_escape.insert(vector_escape.begin() + 126, {0x40053, 6, 25, 21});   // copy the entire first sample
+    fs.set_spirv(std::move(vector_escape));
+    CHECK_EQ(fs.rg_sample_bindings, 0ull);
+    fs.set_spirv({});
+    CHECK_EQ(fs.rg_sample_bindings, 0ull);
+}
+
+NXTEST(single_mip_lod_requires_plain_sampling_and_matching_filters) {
+    using namespace nxrt::nvn::be;
+    const auto words = fragment_sample_loop();
     ShaderInfo fs;
     REQUIRE(reflect_spirv(words.data(), words.size(), fs.refl));
     fs.stage = fs.refl.stage;

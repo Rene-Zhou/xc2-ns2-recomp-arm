@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Bind a compact RG8 copy for looped fragment shaders that only sample the red and green channels of an eligible static RGBA8 texture. GPU writes, host reuploads and aliasing revoke the copy.
+
 - 2026-12-07: Batch dirty-page uploads to GPU pool mirrors, restrict traversal to intersecting chunks including overlap tails, and propagate cross-boundary buffer updates to every resident copy of the affected bytes.
 
 - 2026-12-07: Publish buffered NVN submissions when presentation is skipped or about to wait for a busy frame slot or drawable. Immediately available frames keep the combined submission.

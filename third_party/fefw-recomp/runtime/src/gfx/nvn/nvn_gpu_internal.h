@@ -311,6 +311,10 @@ bool tex_is_depth(Texture* t);
 bool tex_copy_source_ok(Texture* t);   // the image exists, holds content, is single-sampled and can be a copy source
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
+bool tex_needs_rg_copy(Texture* t, const ViewRequest& req);
+void tex_prepare_rg_copy(Texture* t, Frame& f);
+VkImageView tex_rg_copy_view(Texture* t, const ViewRequest& req);
+void replay_sample_view_changed();
 // Single-level, single-layer (or all layers when layer_count > 1) view for use as an attachment.
 VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format, bool keep_format = false);
 // The format colour attachments of this texture are rendered through (integer 32-bit formats as their float alias).

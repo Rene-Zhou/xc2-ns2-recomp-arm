@@ -57,6 +57,9 @@ struct TexGpu {
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
     bool float_tried = false;                           // tex_promote_float could not make the float16 image
     gfx::Image img;                                     // the image; created without a view (views are cached below)
+    gfx::Image rg_copy;                                 // optional RG8 sampled snapshot of a CPU-uploaded RGBA8 image
+    VkDeviceSize rg_bytes = 0;
+    bool rg_disabled = false;
     const FormatInfo* fmt = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;              // the image format: the NVN one, its fallback, or BC7 for ASTC
     VkImageType type = VK_IMAGE_TYPE_2D;
@@ -126,6 +129,14 @@ Texture::~Texture() {
 
 namespace gpu {
 namespace {
+
+VkDeviceSize g_rg_bytes = 0;   // render thread; includes disabled snapshots until their owner retires
+constexpr VkDeviceSize kRgBudget = 16u << 20;
+
+void disable_rg_copy(TexGpu& g) {
+    if (g.rg_copy && !g.rg_disabled) replay_sample_view_changed();
+    g.rg_disabled = true;
+}
 
 constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
@@ -739,6 +750,7 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f, FirstUse use = FirstUse
             // the same bytes under another texture object: one image (the object rendered to and the one that is sampled are not the same
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
+            disable_rg_copy(*ag);
             ++ag->refs;
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
@@ -1617,6 +1629,7 @@ float tex_scale_wanted(Texture* t) {
 
 // The old image and its descriptor views remain alive for previously recorded work.
 static void install_image(Texture* t, TexGpu& gpu, const gfx::Image& ni, VkExtent3D extent, VkImageLayout layout) {
+    disable_rg_copy(gpu);
     gfx::Image old = gpu.img;
     std::vector<VkImageView> views;
     for (auto& kv : gpu.views) views.push_back(kv.second);
@@ -1947,6 +1960,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         t->cpu_dirty.store(true);
     }
     const bool dirty = t->cpu_dirty.load();
+    if (dirty && g->uploaded) disable_rg_copy(*g);
     ++g->h_ensure;
     if (g->uploaded && !dirty) { ++g->h_skip_uploaded; return; }   // the image already holds the storage's content
     nxrt::HitchTimer ht_upload(nxrt::kHpRenderUpload);   // the hitch line: an upload (or its GPU untile) on the render thread
@@ -2129,6 +2143,7 @@ void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level) {
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
+    disable_rg_copy(*g);
     ++g->h_gpu_writes;
     g->gpu_written = true;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
@@ -2152,6 +2167,69 @@ VkImageAspectFlags tex_aspect(Texture* t) {
 VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of(*t).base, level); }
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
+
+static bool plain_rg_view(const ViewRequest& req) {
+    const auto identity = [](VkComponentSwizzle s, VkComponentSwizzle component) { return s == VK_COMPONENT_SWIZZLE_IDENTITY || s == component; };
+    return req.type == VK_IMAGE_VIEW_TYPE_2D && !req.depth_compare && req.component == 1 && !req.base_level && req.level_count <= 1 &&
+           !req.base_layer && req.layer_count <= 1 && (req.format == VK_FORMAT_UNDEFINED || req.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+           identity(req.swizzle.r, VK_COMPONENT_SWIZZLE_R) && identity(req.swizzle.g, VK_COMPONENT_SWIZZLE_G) &&
+           identity(req.swizzle.b, VK_COMPONENT_SWIZZLE_B) && identity(req.swizzle.a, VK_COMPONENT_SWIZZLE_A);
+}
+
+bool tex_needs_rg_copy(Texture* t, const ViewRequest& req) {
+    TexGpu* g = t->gpu;
+    return g && !g->rg_disabled && !g->rg_copy && !g->failed && !g->sparse && g->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           g->uploaded && (g->h_uploads || g->untiled) &&
+           !g->gpu_written && !g->streamed && g->refs == 1 && !t->is_display && t->mem && !t->vpool && !t->overflow &&
+           !(t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) && t->b.target == NVN_TEXTURE_TARGET_2D && t->b.samples <= 1 &&
+           t->b.format == NVN_FORMAT_RGBA8 && g->format == VK_FORMAT_R8G8B8A8_UNORM && g->scale == 1 &&
+           g->levels == 1 && g->layers == 1 && (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+           !t->cpu_dirty.load() && uint64_t{g->base.width} * g->base.height * 2 <= kRgBudget - g_rg_bytes && plain_rg_view(req);
+}
+
+void tex_prepare_rg_copy(Texture* t, Frame& f) {
+    TexGpu& g = *t->gpu;
+    if (g.rg_disabled || t->cpu_dirty.load()) return;
+    VkFormatProperties src{}, dst{};
+    vkGetPhysicalDeviceFormatProperties(device().physical(), g.format, &src);
+    vkGetPhysicalDeviceFormatProperties(device().physical(), VK_FORMAT_R8G8_UNORM, &dst);
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    gfx::ImageDesc desc;
+    desc.width = g.base.width;
+    desc.height = g.base.height;
+    desc.format = VK_FORMAT_R8G8_UNORM;
+    desc.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    desc.name = "NVN sampled RG channels";
+    if (!(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || (dst.optimalTilingFeatures & required) != required ||
+        device().create_image(desc, &g.rg_copy) != VK_SUCCESS) {
+        g.rg_disabled = true;
+        return;
+    }
+    VkMemoryRequirements memory{};
+    vkGetImageMemoryRequirements(vkdev(), g.rg_copy.image, &memory);
+    if (memory.size > kRgBudget - g_rg_bytes) {
+        device().destroy_image(g.rg_copy);
+        g.rg_disabled = true;
+        return;
+    }
+    g_rg_bytes += memory.size;
+    g.rg_bytes = memory.size;
+    const VkImageLayout restore = g.layout;
+    tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(f.cb, g.rg_copy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = blit.dstOffsets[1] = {static_cast<int32_t>(g.base.width), static_cast<int32_t>(g.base.height), 1};
+    vkCmdBlitImage(f.cb, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.rg_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    image_barrier(f.cb, g.rg_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+    tex_transition(t, f, restore);
+    NXLOG_I(kTag, "sampled RG channels: texture %u (%ux%u), %llu KiB", t->id, desc.width, desc.height, static_cast<unsigned long long>(memory.size / 1024));
+}
+
+VkImageView tex_rg_copy_view(Texture* t, const ViewRequest& req) {
+    TexGpu* g = t->gpu;
+    return g && !g->rg_disabled && g->rg_copy && !t->cpu_dirty.load() && plain_rg_view(req) ? g->rg_copy.view : VK_NULL_HANDLE;
+}
 
 bool single_mip_view(Texture* t, const TextureViewInfo* view) {
     const TexGpu* g = tex_or_null(t);
@@ -2575,6 +2653,10 @@ void tex_destroy(TexGpu* g) {
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);
+    if (g->rg_copy) {
+        device().destroy_image(g->rg_copy);
+        g_rg_bytes -= g->rg_bytes;
+    }
     device().destroy_image(g->img);
     if (g->sparse) {
         for (VkDeviceMemory m : g->sparse->chunks) vkFreeMemory(vkdev(), m, nullptr);

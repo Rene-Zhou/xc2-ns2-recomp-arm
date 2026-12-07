@@ -2277,6 +2277,21 @@ void vol3d_prepare(const ProgLayout& pl) {
 
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
+static bool uses_sampled_rg(const BindingDesc& d, const TexResolved& r) {
+#ifdef __APPLE__
+    static const bool enabled = config_get_bool("nvn", "compact_rg_textures", true);
+    if (!enabled || d.stages != VK_SHADER_STAGE_FRAGMENT_BIT || d.index < 0 || d.index >= 64 ||
+        !(d.shader->rg_sample_bindings & (uint64_t{1} << d.index)) || !r.has_sampler || !r.smp_ptr || !r.vk_sampler ||
+        (r.has_view && r.view.has_format && r.view.format != NVN_FORMAT_RGBA8))
+        return false;
+    const SamplerInfo& s = *r.smp_ptr;
+    return (s.min_filter == NVN_MIN_FILTER_NEAREST || s.min_filter == NVN_MIN_FILTER_LINEAR) &&
+           s.max_anisotropy <= 1 && s.compare_mode == NVN_COMPARE_MODE_NONE && s.reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
+#else
+    return false;
+#endif
+}
+
 void prepare_textures(const ProgLayout& pl) {
     vol3d_prepare(pl);
     // kept from call to call (render thread; never re-entered): three heap allocations a draw otherwise
@@ -2340,6 +2355,10 @@ void prepare_textures(const ProgLayout& pl) {
         if (!tex_gpu(r.tex)) continue;
         const bool depth_owned = shares_image(r.tex, S.depth_tex.get());
         const bool fb_owned = d.nvn_stage != kCompute && is_color_feedback(r.tex);
+        if (!fb_owned && !depth_owned && uses_sampled_rg(d, r) && tex_needs_rg_copy(r.tex, make_request(b, r))) {
+            end_pass(true);
+            tex_prepare_rg_copy(r.tex, *F);
+        }
         if (wanted_mips && d.shader == fs && d.nvn_stage == kFragment && d.index >= 0 && d.index < 64 && !fb_owned &&
             r.has_sampler && r.vk_sampler && r.smp_ptr && single_mip_sampler(*r.smp_ptr) &&
             single_mip_view(r.tex, r.has_view ? &r.view : nullptr)) {
@@ -3420,6 +3439,12 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     ii.imageView = v;
                     ii.imageLayout = hw_fb_loop ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                 : (tex_layout(r.tex) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : tex_sampled_layout(r.tex));
+                    if (!hw_fb_loop && r.tex == r_ref.tex && uses_sampled_rg(d, r)) {
+                        if (VkImageView narrow = tex_rg_copy_view(r.tex, vr)) {
+                            ii.imageView = narrow;
+                            ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        }
+                    }
                     if (r.has_sampler && r.smp_ptr) {
                         const SamplerInfo& s0 = *r.smp_ptr;
                         static const bool clamp_rt = nxrt::config_get_bool("nvn", "rt_sampler_clamp", true);
@@ -8307,6 +8332,7 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists) {
 }
 
 void replay_request_trace() { g_trace_req.store(true); }
+void replay_sample_view_changed() { g_dirty |= kDesc; ++g_bind_gen; }
 void replay_request_trace_span(int count) { g_trace_span.store(count > 0 ? count : 1); }
 
 // [nvn] trace: the end-of-frame answer to "which blended draws ignore the scene's depth" (HANDOVER 42.3). One line per group of

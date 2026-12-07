@@ -1039,10 +1039,96 @@ void ShaderInfo::use_explicit_lod_zero(std::vector<uint32_t>& out) const {
     }
 }
 
+// A compact RG view is safe only if every use of the descriptor is a plain
+// sample and every use of its result extracts R/G. An escaping pointer,
+// sampler or full colour vector disqualifies that binding. Check uses in a
+// separate walk: an OpPhi may reference a value defined later in the module.
+static uint64_t rg_sample_bindings(const std::vector<uint32_t>& words, const ShaderReflection& refl) {
+    if (words.size() < 5 || words[0] != 0x07230203 || !words[3] || words[3] > 1u << 20) return 0;
+    size_t body = 0;
+    bool loop = false;
+    unsigned samples = 0;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t len = words[i] >> 16, op = words[i] & 0xffff;
+        if (!len || len > words.size() - i) return 0;
+        if (op == 54 && !body) body = i;
+        if (op == 246) loop = true;
+        if (op == 87 || op == 88) ++samples;
+        i += len;
+    }
+    if (!body || !loop || samples < 2) return 0;
+    struct Slot { uint32_t set = UINT32_MAX, binding = UINT32_MAX; };
+    std::unordered_map<uint32_t, Slot> slots;
+    std::vector<uint8_t> ids(words[3], 0);
+    constexpr uint8_t variable = 0x40, sampler = 0x80, sample = 0xc0;
+    uint64_t eligible = 0, used = 0;
+    auto tag = [&](uint32_t id) -> uint8_t { return id < ids.size() ? ids[id] : 0; };
+    for (size_t i = 5; i < body;) {
+        const uint32_t* w = words.data() + i;
+        const uint32_t len = w[0] >> 16, op = w[0] & 0xffff;
+        if (op == OpDecorate && len == 4) {
+            if (w[2] == DecDescriptorSet) slots[w[1]].set = w[3];
+            if (w[2] == DecBinding) slots[w[1]].binding = w[3];
+        }
+        if (op == OpVariable && len >= 4 && w[3] == ScUniformConstant && w[2] < ids.size()) {
+            const auto slot = slots.find(w[2]);
+            const auto* b = slot == slots.end() ? nullptr : refl.find(slot->second.set, slot->second.binding);
+            if (b && b->count == 1 && b->type == DescriptorType::CombinedImageSampler && b->image.dim == 1 &&
+                b->image.component == ScalarType::Float && !b->image.depth && !b->image.arrayed && !b->image.ms &&
+                b->nvn.source == NvnSource::SamplerBinding) {
+                const size_t index = static_cast<size_t>(b - refl.bindings.data());
+                if (index < 64) {
+                    ids[w[2]] = variable | static_cast<uint8_t>(index);
+                    eligible |= uint64_t{1} << index;
+                }
+            }
+        }
+        i += len;
+    }
+    if (!eligible) return 0;
+    auto plain = [](uint32_t op, uint32_t len, const uint32_t* w) {
+        return (op == 87 && (len == 5 || (len == 6 && !w[5]))) || (op == 88 && len == 7 && w[5] == 2);
+    };
+    for (size_t i = body; i < words.size();) {
+        const uint32_t* w = words.data() + i;
+        const uint32_t len = w[0] >> 16, op = w[0] & 0xffff;
+        if (len >= 4 && w[2] < ids.size()) {
+            const uint8_t src = tag(w[3]);
+            if (op == 61 && len == 4 && (src & 0xc0) == variable) ids[w[2]] = sampler | (src & 63);
+            if (plain(op, len, w) && (src & 0xc0) == sampler) ids[w[2]] = sample | (src & 63);
+        }
+        i += len;
+    }
+    for (size_t i = body; i < words.size() && eligible;) {
+        const uint32_t* w = words.data() + i;
+        const uint32_t len = w[0] >> 16, op = w[0] & 0xffff;
+        for (uint32_t k = 1; k < len; ++k) {
+            const uint8_t t = tag(w[k]);
+            if (!t) continue;
+            const uint64_t bit = uint64_t{1} << (t & 63);
+            if ((op == 61 || op == 87 || op == 88) && k == 2) continue;   // defining instruction
+            if ((t & 0xc0) == variable && op == 61 && len == 4 && k == 3) continue;
+            if ((t & 0xc0) == sampler && plain(op, len, w) && k == 3) continue;
+            if ((t & 0xc0) == sample) {
+                if (op == 81 && k == 3 && len == 5 && w[4] <= 1) { used |= bit; continue; }
+                if (op == 79 && (k == 3 || k == 4) && len >= 6 && w[3] == w[4] &&
+                    std::all_of(w + 5, w + len, [](uint32_t lane) { return lane < 8 && lane % 4 < 2; })) {
+                    used |= bit;
+                    continue;
+                }
+            }
+            eligible &= ~bit;
+        }
+        i += len;
+    }
+    return eligible & used;
+}
+
 void ShaderInfo::set_spirv(std::vector<uint32_t> words) {
     readonly_depth_mode = stage == ShaderStage::Fragment ? readonly_depth_mode_offset(words) : 0;
     lod_zero_constant = 0;
     single_mip_bindings = readonly_depth_mode ? loop_sampler_bindings(words, refl, lod_zero_constant) : 0;
+    rg_sample_bindings = stage == ShaderStage::Fragment ? be::rg_sample_bindings(words, refl) : 0;
     spirv = std::move(words);
 }
 
