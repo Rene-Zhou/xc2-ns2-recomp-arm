@@ -6,7 +6,7 @@
 // threads never CHECK. They store results in atomics and the test thread checks them after joining.
 // Timing rule: sleeps and timeouts are only ever asserted as lower bounds (with 1 ms slack for the Windows timer) and upper bounds
 // that are generous enough for a loaded machine.
-#include <windows.h>
+#include "../src/diag/host_thread_id.h"
 
 #include <atomic>
 #include <chrono>
@@ -54,9 +54,11 @@ bool slept_at_least(double ms_elapsed, double want_ms) { return ms_elapsed >= wa
 
 // Joins host threads, but no longer than 20 s overall. A deadlock ends the whole run with exit code 3 instead of hanging CTest.
 void join_host(const char* test, std::vector<std::thread>& ts) {
+#ifdef _WIN32
     std::vector<HANDLE> hs;
     for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
     if (!hs.empty() && WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), TRUE, 20000) == WAIT_TIMEOUT) watchdog_abort(test);
+#endif
     for (auto& t : ts) t.join();
 }
 
@@ -178,6 +180,7 @@ uint32_t guest_spawn(int prio, int core, std::function<void()> body) {
 // a quantum of 15 ms or more per hand-over, and 20000 hand-overs outlast the 20 s watchdog (docs/debug/180.md). The tests therefore
 // run in the high priority class: even the lowest of the six guest bands then ranks above normal load. The class is raised in begin()
 // and put back in end(), so it covers exactly the time the kernel is under test.
+#ifdef _WIN32
 DWORD g_saved_class = 0;
 
 void raise_priority() {
@@ -192,9 +195,13 @@ void restore_priority() {
     g_saved_class = 0;
 }
 
+#endif
+
 // Every test starts and ends here: no thread, waiter or handle survives from the previous test.
 void begin() {
+#ifdef _WIN32
     raise_priority();
+#endif
     ks::kernel_reset();
     g_bodies.clear();
     nxrt::fn_clear();
@@ -208,7 +215,9 @@ void begin() {
 void end() {
     ks::kernel_reset();
     g_bodies.clear();
+#ifdef _WIN32
     restore_priority();
+#endif
 }
 
 // Event helpers: KEvent objects made directly, as the SVC layer makes them (readable handle, shared state).
@@ -319,6 +328,44 @@ void sem_release(uint32_t* w) {
 }  // namespace
 
 // ---- 1: immediate returns, alignment, the SVC path ------------------------------------------------------------------------
+
+NXTEST(scheduling_queries_from_the_retail_sdk) {
+    begin();
+    const auto h = ks::main_thread_adopt(65536, "sched");
+    REQUIRE(h != 0);
+    ::Ctx c{};
+    c.x[0] = h;
+    c.x[1] = 42;
+    nxrt::svc_dispatch(&c, 0x0D);
+    CHECK_EQ(c.x[0], ks::kOk);
+    for (const uint32_t handle : {h, ks::kPseudoCurrentThread, uint32_t{12}}) {
+        c.x[1] = handle;
+        nxrt::svc_dispatch(&c, 0x0C);
+        CHECK_EQ(c.x[0], ks::kOk);
+        CHECK_EQ(c.x[1], 42u);
+    }
+    c.x[0] = h;
+    c.x[1] = 1;
+    c.x[2] = 6;
+    nxrt::svc_dispatch(&c, 0x0F);
+    CHECK_EQ(c.x[0], ks::kOk);
+    c.x[0] = h;
+    c.x[1] = static_cast<uint32_t>(-3);
+    c.x[2] = 2;
+    nxrt::svc_dispatch(&c, 0x0F);
+    CHECK_EQ(c.x[0], ks::kOk);
+    c.x[2] = h;
+    nxrt::svc_dispatch(&c, 0x0E);
+    CHECK_EQ(c.x[0], ks::kOk);
+    CHECK_EQ(c.x[1], 1u);
+    CHECK_EQ(c.x[2], 2u);
+    c.x[0] = h;
+    c.x[1] = 64;
+    nxrt::svc_dispatch(&c, 0x0D);
+    CHECK_EQ(c.x[0], ks::kInvalidPriority);
+    ks::main_thread_release();
+    end();
+}
 
 NXTEST(alignment_and_immediate_return) {
     begin();
@@ -680,7 +727,7 @@ NXTEST(wait_for_address_timeout_and_decrement) {
 NXTEST(wait_for_address_blocked_hook_preserves_timeout) {
     begin();
     alignas(4) uint32_t w = 0;
-    ks::set_blocked_hook(GetCurrentThreadId(), +[] {});
+    ks::set_blocked_hook(static_cast<uint32_t>(nxrt::host_thread_id()), +[] {});
     const auto t0 = Clock::now();
     const uint32_t rc = ks::wait_for_address(addr_of(&w), 2, 0, 100 * kMs);
     const double el = ms_since(t0);
@@ -1040,6 +1087,7 @@ NXTEST(exclusion_twice_after_reset) {
     end();
 }
 
+#ifdef _WIN32
 // ---- 25: hand-overs keep their pace while other processes burn CPU on the same processors ----------------------------------------
 // Regression test for docs/debug/180.md. Child processes of normal priority spin on exactly the host processors the console core
 // model gives the guest threads (two per processor), then the two hand-over heavy workloads run: the condvar ping-pong and the
@@ -1139,3 +1187,4 @@ NXTEST(handoffs_survive_cpu_contention) {
     hogs.stop();
     end();
 }
+#endif

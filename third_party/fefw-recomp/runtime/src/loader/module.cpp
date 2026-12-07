@@ -76,7 +76,7 @@ struct LoaderAccess {
     static bool parse_dynamic(Module& m, const uint8_t* d, size_t n, std::string* err);
     static void load_static_symtab(Module& m, const uint8_t* d, size_t n, const elf::Ehdr& eh);
     static bool link(Module& m, bool guest_relinks = false);
-    static void protect(Module& m);
+    static bool protect(Module& m);
     static bool has_relr(const Module& m) { return m.relr_ && m.relr_sz_; }
     static uint64_t resolve(Module& m, const std::vector<elf::Sym>& raw, uint32_t symidx, bool* is_weak_null);
 };
@@ -176,7 +176,7 @@ Module* LoaderAccess::create_and_map(const uint8_t* d, size_t n, const LoadOptio
         if (base < other->base() + other->size() && other->base() < base + m.size_) { fail(err, "module %s at 0x%llx overlaps %s", m.name_.c_str(), (unsigned long long)base, other->name().c_str()); return nullptr; }
 
     if (!mem::reserve_fixed(base, align_up(m.size_, mem::kAllocGranularity), m.name_.c_str())) { fail(err, "cannot reserve 0x%llx bytes at 0x%llx for %s (range in use)", (unsigned long long)m.size_, (unsigned long long)base, m.name_.c_str()); return nullptr; }
-    if (!mem::commit(base, m.size_, mem::Prot::RW)) { mem::release_fixed(base); fail(err, "cannot commit the image of %s", m.name_.c_str()); return nullptr; }
+    if (!mem::commit(base, align_up(m.size_, mem::protection_page_size()), mem::Prot::RW)) { mem::release_fixed(base); fail(err, "cannot commit the image of %s", m.name_.c_str()); return nullptr; }
     for (auto& s : m.segs_)
         if (s.filesz) memcpy(reinterpret_cast<void*>(m.bias_ + s.vaddr), d + s.offset, s.filesz);   // bss and the segment tail are already zero
 
@@ -487,7 +487,7 @@ bool LoaderAccess::link(Module& m, bool guest_relinks) {
         NXLOG_I(kTag, "%s: %zu relocated slots restored to the image's values for the guest's dynamic linker", m.name_.c_str(), written.size());
     }
     if (m.tls_.present() && !g_tls.present()) g_tls = m.tls_;
-    protect(m);
+    if (!protect(m)) return false;
     m.linked_ = true;
     const RelocStats& s = m.stats_;
     NXLOG_I(kTag, "linked %s: %zu relocations (relative %zu, abs64 %zu, glob_dat %zu, jump_slot %zu, tls %zu, unhandled %zu); targets: own %zu, other module %zu, host data %zu, hle %zu, weak null %zu, stub %zu",
@@ -496,7 +496,7 @@ bool LoaderAccess::link(Module& m, bool guest_relinks) {
 }
 
 // Page protections from the segment flags (union per page), then RELRO pages become read-only.
-void LoaderAccess::protect(Module& m) {
+bool LoaderAccess::protect(Module& m) {
     using namespace elf;
     const uint64_t lo = m.base_ - m.bias_;
     const size_t pages = static_cast<size_t>(m.size_ / mem::kPage);
@@ -511,20 +511,42 @@ void LoaderAccess::protect(Module& m) {
         uint64_t first = (align_up(m.relro_start_, mem::kPage) - lo) / mem::kPage, last = (align_down(m.relro_start_ + m.relro_size_, mem::kPage) - lo) / mem::kPage;
         for (uint64_t p = first; p < last && p < pages; p++) perm[p] &= ~static_cast<uint8_t>(PF_W);
     }
+    // Host protection covers all present guest pages sharing the hardware page.
+    size_t widened = 0;
+    const size_t stride = mem::protection_page_size() / mem::kPage;
+    std::vector<mem::Prot> host((pages + stride - 1) / stride, mem::Prot::None);
+    for (size_t h = 0; h < host.size(); ++h) {
+        bool has_readonly = false;
+        uint8_t flags = 0;
+        for (size_t p = h * stride; p < std::min(pages, (h + 1) * stride); ++p) {
+            if (!has[p]) continue;
+            if (!(perm[p] & PF_W)) has_readonly = true;
+            flags |= perm[p];
+        }
+        if (has_readonly && (flags & PF_W)) ++widened;
+        if (flags & PF_X) host[h] = (flags & PF_W) ? mem::Prot::RWX : mem::Prot::RX;
+        else if (flags & PF_W) host[h] = mem::Prot::RW;
+        else if (flags & PF_R) host[h] = mem::Prot::R;
+    }
+    if (widened) NXLOG_W(kTag, "%s: widened write access on %zu mixed-permission host pages", m.name().c_str(), widened);
+    for (size_t h = 0; h < host.size();) {
+        size_t next = h + 1;
+        while (next < host.size() && host[next] == host[h]) ++next;
+        if (!mem::protect(m.base_ + h * mem::protection_page_size(),
+                          (next - h) * mem::protection_page_size(), host[h])) return false;
+        h = next;
+    }
     for (size_t p = 0; p < pages;) {
-        size_t q = p;
-        while (q < pages && perm[q] == perm[p] && has[q] == has[p]) q++;
-        uint8_t f = perm[p];
-        mem::Prot pr = !has[p] || !(f & (PF_R | PF_W | PF_X)) ? mem::Prot::None
-                       : (f & PF_X) ? ((f & PF_W) ? mem::Prot::RWX : mem::Prot::RX)
-                       : (f & PF_W) ? mem::Prot::RW : mem::Prot::R;
-        uint64_t addr = m.base_ + p * mem::kPage, len = (q - p) * mem::kPage;
-        mem::protect(addr, len, pr);
+        size_t q = p + 1;
+        while (q < pages && perm[q] == perm[p] && has[q] == has[p]) ++q;
+        const uint8_t f = perm[p];
+        const uint64_t addr = m.base_ + p * mem::kPage, len = (q - p) * mem::kPage;
         // svcQueryMemory reports Horizon permission bits (R = 1, W = 2, X = 4), not the ELF ones (X = 1, W = 2, R = 4).
         const uint32_t hp = ((f & PF_R) ? 1u : 0u) | ((f & PF_W) ? 2u : 0u) | ((f & PF_X) ? 4u : 0u);
         if (has[p]) mem::vm_set(addr, len, (f & PF_W) ? mem::kMemCodeData : mem::kMemCode, hp);
         p = q;
     }
+    return true;
 }
 
 // ---- public API --------------------------------------------------------------------------------------------------------
@@ -573,7 +595,7 @@ bool module_link_all() {
 bool module_protect_all() {
     std::lock_guard<std::recursive_mutex> lk(g_lock);
     for (auto& m : g_modules)
-        if (!m->linked()) LoaderAccess::protect(*m);
+        if (!m->linked() && !LoaderAccess::protect(*m)) return false;
     return true;
 }
 

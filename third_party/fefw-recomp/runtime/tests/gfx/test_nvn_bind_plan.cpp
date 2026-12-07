@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "nvn_bind_plan.h"
+#include "nvn_pool_policy.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(gfx_nvn_bind_plan)
@@ -15,7 +16,7 @@ namespace {
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t MiB = 1ull << 20;
 constexpr uint64_t kGranule = 32 * MiB;                    // import_stride(): one chunk per granule
-constexpr uint64_t kOverlap = 8 * MiB;                     // max(kMirrorCaptureOverlap, import_overlap())
+constexpr uint64_t kOverlap = 8 * MiB;                     // exercise the smaller legacy overlap as well
 constexpr uint64_t kMaxPages = (64 * MiB) / kPage;         // kMaxBindPages
 constexpr uint64_t kPool = 640 * MiB;
 constexpr uint64_t kPages = kPool / kPage;
@@ -126,4 +127,23 @@ NXTEST(the_last_page_is_inclusive) {
     CHECK_EQ(p.last_page, 1ull);
     const BindPlan q = bind(kPage, 2 * kPage);
     CHECK_EQ(q.last_page, 2ull);
+}
+
+NXTEST(four_k_nv12_ssbo_crossing_32mib_fits_with_12mib_overlap) {
+    // XC2 4K NV12 video frame buffer (3840x2160x1.5 = 12,441,600 B = 0xBDD800) at pool offset 0x1F68100 in a 114 MiB pool.
+    // With 8 MiB overlap it exceeds the 40 MiB chunk tail (0x2800000) and escapes as TooBig; with 12 MiB overlap (44 MiB chunk
+    // tail) it fits inside mirror chunk 0 without falling back to disjoint host chunks.
+    const uint64_t pool_114m = 114 * MiB;
+    const uint64_t pages_114m = pool_114m / kPage;
+    const uint64_t off = 0x1F68100ull;
+    const uint64_t sz = 0xBDD800ull;
+
+    const BindPlan esc = plan_bind(off, sz, 0, pool_114m, pages_114m, kPage, kGranule, 8 * MiB, kMaxPages, AllChunks{});
+    CHECK_EQ(esc.escape, BindEscape::TooBig);
+
+    const BindPlan fit = plan_bind(off, sz, 0, pool_114m, pages_114m, kPage, kGranule, be::gpu::kMirrorCaptureOverlap, kMaxPages, AllChunks{});
+    CHECK_EQ(static_cast<int>(fit.escape), static_cast<int>(BindEscape::None));
+    CHECK_EQ(fit.chunk, static_cast<size_t>(0));
+    CHECK_EQ(fit.offset, off);
+    CHECK_EQ(fit.size, sz);
 }

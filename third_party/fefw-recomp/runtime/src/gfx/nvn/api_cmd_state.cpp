@@ -20,14 +20,14 @@
 #include <cstring>
 
 #include "nvn_cmd.h"
-#include "nvn_gpu.h"
 #include "nvn_impl.h"
 
-namespace nxrt::nvn::be { extern std::atomic<bool> g_tex_prep_on; }
 
 namespace nxrt::nvn {
 using namespace be;
 namespace {
+PrewarmProgram on_program_bound = nullptr;
+TexturesBound on_textures_bound = nullptr;
 
 CommandBuffer* cb_of(NVNcommandBuffer* c) { return host_of<CommandBuffer>(c); }
 
@@ -88,8 +88,8 @@ void emit_handles(NVNcommandBuffer* c, Op op, NVNshaderStage stage, int first, i
     const P_BindTextures p{static_cast<uint32_t>(stage), static_cast<uint32_t>(first), static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * 8u;
     cb->rec->emit(op, p, handles, bytes);
-    if (op == Op::BindTextures && cb->tpool && g_tex_prep_on.load(std::memory_order_relaxed))
-        textures_note_bound(cb->tpool, handles, count);
+    if (op == Op::BindTextures && cb->tpool && on_textures_bound)
+        on_textures_bound(cb->tpool, handles, count);
 }
 
 // Fills a render target entry: the texture (or null) and its view when one was given.
@@ -123,9 +123,9 @@ void nvnCommandBufferBindVertexStreamState(NVNcommandBuffer* c, int count, const
 
 void nvnCommandBufferBindProgram(NVNcommandBuffer* c, const NVNprogram* program, int stages) {
     Program* prog = host_of<Program>(program);
-    if (prog && prog->linked && !prog->gpl_bound.load(std::memory_order_relaxed)) {
+    if (on_program_bound && prog && prog->linked && !prog->gpl_bound.load(std::memory_order_relaxed)) {
         prog->gpl_bound.store(1, std::memory_order_relaxed);
-        be::gpu::program_bound(prog->stage);
+        on_program_bound(prog->stage);
     }
     const P_BindProgram p{prog, static_cast<uint32_t>(stages), 0};
     with_rec(c, [&](CmdList& l) { l.hold(prog); l.emit(Op::BindProgram, p); });
@@ -351,7 +351,9 @@ void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage, int
 
 }  // namespace
 
-void register_api_cmd_state() {
+void register_api_cmd_state(PrewarmProgram program_bound, TexturesBound textures_bound) {
+    on_program_bound = program_bound;
+    on_textures_bound = textures_bound;
     NVN_REG(nvnCommandBufferBindBlendState);
     NVN_REG(nvnCommandBufferBindChannelMaskState);
     NVN_REG(nvnCommandBufferBindColorState);

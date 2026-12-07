@@ -6,6 +6,12 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#ifndef _WIN32
+#include <condition_variable>
+#include <optional>
+#include <pthread.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -65,6 +71,7 @@ struct KEvent : KObject {                                  // readable and writa
 };
 
 struct KSharedMemory : KObject {
+    std::mutex view_mutex;       // pins host while the service accesses it or an SVC changes the mapping
     uint64_t size = 0;
     uint64_t host = 0;           // backing memory (kernel region) the service writes to
     std::string name;
@@ -94,12 +101,25 @@ struct KThread : KObject {
     uint64_t tls = 0;                   // TLS region (TPIDRRO_EL0), 0x200 bytes; +0x1F0 holds the thread pointer (nn::os convention)
     uint64_t tp_block = 0;              // static TLS block (TPIDR_EL0 points here)
     uint64_t entry = 0, arg = 0, stack_top = 0;
+    std::mutex placement_lock;          // read or replace the guest core and mask together
+#ifdef _WIN32
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
+#else
+    std::atomic<int> prio{44};          // also read by kernel wait queues
+    std::atomic<int> ideal_core{0};
+    std::atomic<uint64_t> core_mask{1};
+#endif
+#ifdef _WIN32
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
+#else
+    std::optional<pthread_t> host_thread;   // protected by the POSIX thread state lock
+    uint64_t final_cpu_ticks = 0;
+#endif
     uint32_t host_tid = 0;
-    bool started = false, cancel_sync = false;
+    std::atomic<bool> started{false};
+    bool cancel_sync = false;
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
@@ -110,7 +130,11 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
+#ifndef _WIN32
+    std::condition_variable wait_cv;
+#else
     void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
+#endif
     std::weak_ptr<KThread> self;
     ~KThread() override;                // closes host_handle
     ObjType type() const override { return ObjType::Thread; }
@@ -176,6 +200,7 @@ void install_busy_mutex_hle();           // nn::os::LockBusyMutex as host code t
 void sched_reset_for_tests();            // forget the slot and re-read the config at the next sched_info()
 
 // ---- time --------------------------------------------------------------------------------------------------------------------
+uint64_t thread_cpu_ticks(const KThread& thread);
 uint64_t system_tick();                  // the console tick (tick_hz()), from QueryPerformanceCounter
 constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_EL0)
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)

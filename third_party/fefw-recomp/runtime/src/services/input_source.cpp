@@ -17,6 +17,21 @@ VibrationSink g_vib_fn = nullptr;
 void* g_vib_user = nullptr;
 }  // namespace
 
+// Ryujinx Hid.cs UpdateStickButtons: a stick past half its range sets the direction bit (Dy > threshold is Up).
+uint64_t stick_buttons(const StickValue& l, const StickValue& r) {
+    constexpr int32_t kStickButtonThreshold = 32767 / 2;    // Ryujinx Hid.cs: short.MaxValue / 2
+    uint64_t b = 0;
+    if (l.x < -kStickButtonThreshold) b |= btn(kBtnStickLLeft);
+    if (l.x > kStickButtonThreshold) b |= btn(kBtnStickLRight);
+    if (l.y < -kStickButtonThreshold) b |= btn(kBtnStickLDown);
+    if (l.y > kStickButtonThreshold) b |= btn(kBtnStickLUp);
+    if (r.x < -kStickButtonThreshold) b |= btn(kBtnStickRLeft);
+    if (r.x > kStickButtonThreshold) b |= btn(kBtnStickRRight);
+    if (r.y < -kStickButtonThreshold) b |= btn(kBtnStickRDown);
+    if (r.y > kStickButtonThreshold) b |= btn(kBtnStickRUp);
+    return b;
+}
+
 void set_input_source(std::shared_ptr<InputSource> src) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_src = std::move(src);

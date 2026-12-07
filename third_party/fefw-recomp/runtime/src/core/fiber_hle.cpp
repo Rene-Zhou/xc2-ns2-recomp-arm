@@ -8,6 +8,7 @@
 // copies the guest context out of the current fiber and back in when that fiber is resumed. The guest's own stack
 // buffer is used as the SP of the fiber function (the game passes it to InitializeFiber), so guest pushes and calls
 // behave as they would on the console.
+#include "fiber_symbols.h"
 #include "nxrt/abi.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
@@ -194,10 +195,10 @@ void hle_get_current_fiber(Ctx* c) {
 
 void install_fiber_hle() {
     struct { const char* name; HleFn fn; } const items[] = {
-        {"_ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi", hle_initialize_fiber},
-        {"_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE", hle_finalize_fiber},
-        {"_ZN2nn2os13SwitchToFiberEPNS0_9FiberTypeE", hle_switch_to_fiber},
-        {"_ZN2nn2os15GetCurrentFiberEv", hle_get_current_fiber},
+        {fiber_symbols::initialize_fiber, hle_initialize_fiber},
+        {fiber_symbols::finalize_fiber, hle_finalize_fiber},
+        {fiber_symbols::switch_to_fiber, hle_switch_to_fiber},
+        {fiber_symbols::get_current_fiber, hle_get_current_fiber},
     };
     for (auto& it : items) {
         hle_register(it.name, it.fn);

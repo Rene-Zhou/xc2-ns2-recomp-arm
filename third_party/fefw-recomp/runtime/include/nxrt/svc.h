@@ -27,6 +27,8 @@ void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc = 0);
 // A function svc_dispatch calls before every SVC, on the calling thread (null: none). Play mode keeps its window answering with it while
 // the game boots or loads and no frame boundary pumps the events; it must be cheap (it runs on every SVC of every guest thread).
 void svc_set_busy_hook(void (*fn)());
+// Deliver work queued by background media decoders in the calling guest context.
+void svc_set_media_hook(SvcHandler fn);
 
 // ---- unknown SVC bookkeeping --------------------------------------------------------------------------------------------------
 // A number with no handler logs "UNKNOWN SVC 0x%02X (<name>) x0..x7 caller=..." (every call up to [svc] unknown_log_limit, default
@@ -46,6 +48,8 @@ std::string svc_summary();                                 // "svc: N calls, M d
 // ---- groups registered by svc_init (one source file each) ------------------------------------------------------------------------
 void svc_register_memory_group();                          // svc_memory.cpp: heap, MapMemory, QueryMemory, shared/transfer memory
 void svc_register_info_group();                            // svc_info.cpp: GetInfo, GetSystemInfo, resource limits, process/thread ids
+void svc_register_basic_threads();
+void svc_register_sync_group();
 void svc_register_thread_group();                          // svc_thread.cpp: threads, events, sync, time, handles, break
 void svc_register_ipc_group();                             // svc_ipc.cpp: ConnectToNamedPort, SendSyncRequest*
 

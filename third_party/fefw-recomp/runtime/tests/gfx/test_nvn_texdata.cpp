@@ -20,6 +20,11 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <nxrt/config.h>
 
 #include "astc2bc7.h"
@@ -319,6 +324,46 @@ NXTEST(sparse_texture_prepares_from_mapped_tiles) {
     CHECK_MSG(ok, out.error);
     expect_image(bt, out, "sparse untile differs");
 }
+
+#ifndef _WIN32
+NXTEST(texture_storage_can_disappear_before_preparation) {
+    const TextureBuilderInfo info = make_info(NVN_TEXTURE_TARGET_2D, 16, 16, 1, 1, NVN_FORMAT_RGBA8);
+    Built bt;
+    REQUIRE(begin_block_linear(bt, info));
+    fill_random(bt.lin, 42);
+    finish_block_linear(bt, info);
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    REQUIRE(bt.mem.size() <= page);
+    void* mapping = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(mapping != MAP_FAILED);
+    uint8_t* storage = static_cast<uint8_t*>(mapping);
+    std::memcpy(storage, bt.mem.data(), bt.mem.size());
+    bt.tex->mem = storage;
+    PreparedTexture out;
+    CHECK(prepare_texture(*bt.tex, TexCaps(), out));
+    REQUIRE(mprotect(storage, page, PROT_NONE) == 0);
+    CHECK(!prepare_texture(*bt.tex, TexCaps(), out));
+
+    Ref<MemoryPool> phys(new MemoryPool());
+    phys->base = storage;
+    phys->size = page;
+    Ref<MemoryPool> virt(new MemoryPool());
+    virt->is_virtual = true;
+    virt->size = page;
+    MemoryPool::VirtualMap m{};
+    m.size = page;
+    m.phys = phys;
+    virt->vmaps.push_back(m);
+    bt.tex->vpool = virt;
+    bt.tex->mem = nullptr;
+    uint64_t hash;
+    std::vector<uint8_t> bytes;
+    CHECK(!texture_hash_virtual(*bt.tex, hash));
+    CHECK(!texture_gather_virtual(*bt.tex, bytes));
+    CHECK(!prepare_texture(*bt.tex, TexCaps(), out));
+    CHECK(munmap(storage, page) == 0);
+}
+#endif
 
 NXTEST(untile_cube_and_cube_array) {
     no_cache();

@@ -1,0 +1,130 @@
+# Arm64 Port Guide (Apple Silicon & Linux Arm64)
+
+Both targets run natively without emulation, using the same **Xenoblade Chronicles 2 – Nintendo Switch 2 Edition** (retail **3.0.1**) profile to lift all seven NSO modules to C++ (`linux-arm64` ELF and Apple Silicon `macos-arm64` Mach-O). This fork (`port/arm64`) branched from [`weile10000/xc2-ns2-recomp`](https://github.com/weile10000/xc2-ns2-recomp) at `b8d3c1e`.
+
+## Current Progress
+
+| Milestone | Verified Results | Pending Acceptance |
+|---|---|---|
+| **1 · Minimal lift loop** | Synthetic AArch64 integer, float, NEON vector, and 128-bit exclusive operations lifted, compiled, and executed on both `linux-arm64` and `macos-arm64` | Passed ([CI run `46619650153`](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46619650153)) |
+| **2 · Headless POSIX runtime** | Loads ELF/NSO from read-only filesystem volumes, executes in guest threads/fibers with isolated TLS, performs alias read/write, 4 KiB-on-16 KiB permission changes, unmap, and clean exit; sync, IPC, volume, `svcMapPhysicalMemory`/`UnmapPhysicalMemory`, and `write_watch` tests pass | Passed on synthetic modules |
+| **3 · Retail 7-module boot chain** | Seven-module ABI/relocation registration, synthetic `rtld` → `main` jump via system tick hooks, retail SDK boot parameter & `VammManager` init hooks, thread priority & affinity, and RomFS/save commit recovery pass | First retail **3.0.1** on-hardware cross-module execution, RomFS mount, and first frame |
+| **4 · Graphics, audio & input** | NVN → Vulkan 1.3 / MoltenVK replay with coherent shadow-buffer fallback; **58/58** CTest passing in CI on both `macos-arm64` (MoltenVK + Khronos validation) and `linux-arm64` (`lavapipe` + validation); SDL3 stereo/6-channel audio, `dav1d`/Vorbis cutscene samples, and SDL3 controllers pass | Retail 3.0.1 command stream, title screen, hardware audio/controller fidelity, cutscene/save playtesting |
+| **5 · Arm64 toolkit & packaging** | Standalone `xc2-arm64-tools` tarballs, clean-dir seven-module install (`xc2_setup.py --install-arm64`), archive shader translation (`spirv_harness`), runtime prefill entrypoint, and append-only SPIR-V cache reuse pass CI | Installable retail bundle, full **12,137**-shader prefill, and verified second launch on real 3.0.1 dump |
+
+Download `xc2-arm64-tools-linux-arm64` or `xc2-arm64-tools-macos-arm64` from the Artifacts section of a passing [branch CI run](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64) (such as [run `46832378056`](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/runs/46832378056)). Every archive ships with a `.sha256` checksum. CI exercises synthetic inputs; retail 3.0.1 first-frame rendering, complete cache generation, and gameplay still require on-hardware verification.
+
+---
+
+## Apple Silicon Virtual Address Space Decision
+
+Horizon HIPC buffer descriptors can only encode **39-bit guest addresses** (`< 0x8000000000`). The seven lifted modules (`main` at `0x7100000000` through `rtld` at `0x7700000000`), primary heap (`0x7800000000`), guest stacks (`0x7C00000000`), and kernel region (`0x7E00000000`) all reside in `[0x7000000000, 0x8000000000)`.
+
+On tested Apple Silicon macOS hosts, `libmalloc` allocates regions inside that high 39-bit range by default and can preempt fixed guest addresses. Earlier in process startup, XNU permanently reserves the 1 GiB commpage region `[0x0fc0000000, 0x1000000000)` and the 384 GiB Apple GPU carve-out `[0x1000000000, 0x7000000000)`. The largest contiguous free region below commpage typically measures **49–57 GiB**. Meanwhile, retail 3.0.1's `VammManager` runs initialization twice (`nninitStartup` and `nnMain`), each requesting `0xF00000000` (**60 GiB**) inside the alias window — already exceeding the low-address free space on a single call, and shifting the identity map above `0x8000000000` would truncate HIPC buffer pointers.
+
+**Current choice: Option 1.** The Darwin linker places a 64 GiB Mach-O `__NXRT_GUEST` zero-fill segment at `0x7000000000`. Even with ASLR slide applied, the segment covers `[0x7100000000, 0x8000000000)` so `libmalloc` cannot claim guest addresses first. (At CMake configure time, a `try_run` probe selects compatible linker flags such as `-no_huge` + `-segprot` and falls back cleanly to runtime `vm_allocate` when an older host linker/kernel rejects large `__NXRT_GUEST` segments.) The POSIX memory layer tracks allocations within the segment by runtime load address, restoring anonymous `PROT_NONE` pages on unmap. For the alias region, the runtime prefers the full 128 GiB window (`[0x2000000000, 0x4000000000)`) and, when blocked by XNU's GPU carve-out, selects the largest contiguous span below commpage while preserving headroom for host allocations. `nxrt::mem::alias_size()` reports the usable window; oversized physical or alias mapping requests fail explicitly with a diagnostic.
+
+**Retail acceptance criteria.** Retail 3.0.1 uses at most ~9 GiB of physical RAM. First validate clamping `VammManager::AllocateAddressRegion` on a real 3.0.1 dump so both reservations fit inside `nxrt::mem::alias_size()` (for example ~20 GiB each). If the retail allocator operates normally under that window, the current lifter stays unchanged. Only if the full 128 GiB guest span proves mandatory on macOS will Option 2 be needed (keeping guest alias addresses in `[0x2000000000, 0x4000000000)` backed at `>= 0x8000000000` via memory-access translation in `nxrecomp` and runtime consumers). Linux Arm64 has no XNU GPU carve-out and uses the full 128 GiB identity-mapped alias window below 39 bits.
+
+Apple Silicon synthetic tests have verified physical mappings inside the reported window, rejection of out-of-window 60 GiB requests, protection of guest stack addresses across repeated `shutdown()`/`init()` cycles, 10 consecutive ASLR stress launches across 19 fixed-address tests, and 5 consecutive 7-module launches reaching `main` and returning `23`.
+
+---
+
+## Reproducible Local Checks
+
+### 1. Lift and run the full CTest suite
+
+From the repository root (requires CMake 3.25+, C++20 compiler, Python 3.12+, `patch`, Make/Ninja). The first configure downloads pinned `nxrecomp` from `tools/setup/deps.lock.json` and verifies SHA-256; all build outputs stay inside a temporary directory. Zig only compiles the synthetic AArch64 ELF test fixture on both macOS and Linux.
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+python3 -m venv "$out/venv"
+source "$out/venv/bin/activate"
+cmake -S "$repo/xc2/tests/lift" -B "$out/build" -DCMAKE_CXX_COMPILER=clang++ \
+    -DNXRT_BUILD_AUDIO=ON -DNXRT_BUILD_MEDIA=ON -DNXRT_BUILD_INPUT=ON -DNXRT_BUILD_GRAPHICS=ON
+python -m pip install -r "$out/build/_deps/xc2_nxrecomp-src/recomp/requirements.txt" ziglang==0.14.1
+cmake --build "$out/build" --parallel
+ctest --test-dir "$out/build" --output-on-failure
+```
+
+* Audio (`-DNXRT_BUILD_AUDIO=ON`): builds pinned SDL3 and tests stereo and 6-channel PCM output (add `-DSDL_UNIX_CONSOLE_BUILD=ON` on headless Linux CI).
+* Media (`-DNXRT_BUILD_MEDIA=ON`): requires `dav1d`, `vorbis`, `ogg`, and `pkg-config` (`brew install pkgconf dav1d libvorbis libogg` on macOS; `apt-get install pkg-config libdav1d-dev libvorbis-dev libogg-dev` on Ubuntu/Debian).
+* Input (`-DNXRT_BUILD_INPUT=ON`): tests SDL3 controller connection, buttons, sticks, and disconnect cleanup.
+* Graphics (`-DNXRT_BUILD_GRAPHICS=ON`): builds the Vulkan 1.3 device layer, NVN mask-clear/present/scene passes, and pixel readback tests (needs Vulkan 1.3 + Khronos validation layer).
+
+See [AArch64 test fixture](../xc2/tests/lift/guest.S) and [host test driver](../xc2/tests/lift/host.cpp).
+
+### 2. Build the seven-module executable locally
+
+Set `XC2_EXEFS` to the absolute path of your extracted 3.0.1 ExeFS and `XC2_INSTALL` to an empty installation directory. Using the same Python virtualenv:
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+cmake -S "$repo/xc2/recomp" -B "$out" -DXC2_EXEFS="$XC2_EXEFS"
+python -m pip install -r "$out/_deps/xc2_nxrecomp-src/recomp/requirements.txt"
+cmake --build "$out" --target xc2_boot --parallel
+cmake --install "$out" --prefix "$XC2_INSTALL"
+```
+
+Run `"$XC2_INSTALL/xc2_boot" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --log "$XC2_INSTALL/boot.log"` to inspect module registration, relocation, and `rtld` execution (`--gfx headless` is default; pass `--gfx window` to open an SDL Vulkan swapchain). Use `--target xc2_modules` to compile only the static libraries.
+
+### 3. Install from the Arm64 CI toolkit archive
+
+Download `xc2-arm64-tools-linux-arm64` or `xc2-arm64-tools-macos-arm64` from [branch CI](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/actions/workflows/ci.yml?query=branch%3Aport%2Farm64), verify its checksum, and unpack:
+
+```bash
+shasum -a 256 -c xc2-arm64-tools-*.tar.gz.sha256
+kit=$(mktemp -d)
+tar -xzf xc2-arm64-tools-*.tar.gz --strip-components=1 -C "$kit"
+```
+
+#### Host packages
+
+* **Linux (Ubuntu/Debian)**:
+  ```bash
+  sudo apt-get install -y pkg-config libdav1d-dev libvorbis-dev libogg-dev \
+      libvulkan1 mesa-vulkan-drivers \
+      libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
+  ```
+  *(Or install Wayland dev packages if building with Wayland; pass `-DSDL_UNIX_CONSOLE_BUILD=ON` or `-DNXRT_BUILD_GRAPHICS=OFF` for headless-only builds.)*
+* **macOS (Apple Silicon)**:
+  ```bash
+  brew install molten-vk vulkan-loader vulkan-validationlayers pkgconf dav1d libvorbis libogg
+  export VK_DRIVER_FILES="$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')"
+  export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib"
+  ```
+
+#### Setup and shader cache preparation
+
+```bash
+python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 \
+    --install "$XC2_INSTALL" \
+    --exefs "$XC2_EXEFS" \
+    --romfs "$XC2_ROMFS"
+```
+
+The installer links your dump paths, creates a local Python environment for `nxrecomp`, builds `xc2_boot`, extracts & translates archive shaders from `romfs/bf2.ard`, and starts runtime shader prefill (`setup/status.json` tracks progress). See [tools/setup/README.md](../tools/setup/README.md) for packaging details.
+
+The shader cache is **append-only**: a complete retail 3.0.1 install reaches **12,137** SPIR-V shaders (**12,132** from `bf2.ard` + `ndsr.pck` archive blocks, plus **5** runtime-generated shaders captured via `NXRT_NVN_DUMP_MISSING`). Updating an existing installation preserves previously captured shaders when rebuilding `spirv.preload.pack` (and ignores failed partial re-packs).
+
+Launch the player (`--gfx window` by default, or pass `--gfx headless`):
+
+```bash
+"$XC2_INSTALL/xc2-play"
+```
+
+### 4. Standalone Host ABI Check
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+out=$(mktemp -d)
+libs=()
+if [[ $(uname -s) == Linux ]]; then libs+=(-latomic); fi
+clang++ -std=c++20 -I"$repo/third_party/fefw-recomp/recomp/include" \
+    "$repo/xc2/tests/host_abi.cpp" "$repo/xc2/src/rt_stub.cpp" \
+    "${libs[@]}" -o "$out/xc2-host-abi" && "$out/xc2-host-abi"
+```
+
+Exit code `0` confirms vector layouts and 128-bit atomic operations match the lifted code ABI on the current host.

@@ -17,6 +17,7 @@ pwsh -File tools/lifter/apply-patches.ps1 -Check   # report only; exit 1 if some
 |---|---|
 | `0001-retail-301-instructions` | the retail 3.0.1 program uses instruction families the dev build does not: ARMv8.3 pointer authentication and MTE (as no-ops, pointers stay plain pointers), the ARMv8.1 `LDAPR` acquire loads (2,559 in main, 2,734 in sdk), and half-precision SIMD lanes. Also wraps two CFI values to the widths of `NxCfiRow`, which the parser hands over out of range and which failed to compile. |
 | `0002-xc2ns2-game-profile` | `recomp/games/xc2ns2/`: the module table, bases and per-game settings the lifter needs for this title. |
+| `0003-native-arm64-build` | Selects the host Python interpreter on Linux and macOS and applies the x86-64 atomic instruction flag only to x86-64 builds. The [shared lift build](../../xc2/recomp/cmake/Xc2Lifter.cmake) applies this patch to the pinned archive. |
 
 ## What is NOT a patch
 

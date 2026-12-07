@@ -3,7 +3,7 @@
 // Info SVCs (include/nxrt/svc.h): GetInfo 0x29, GetSystemInfo 0x6F, GetResourceLimitLimitValue 0x30, GetResourceLimitCurrentValue 0x31,
 // GetResourceLimitPeakValue 0x37, GetProcessId 0x24, GetThreadId 0x25, GetProcessInfo 0x7C.
 // AArch64 columns per Switchbrew: inputs in x1.., result in w0, outputs in x1.
-#include <windows.h>
+#include <mutex>
 
 #include "nxrt/game.h"
 #include "nxrt/abi.h"
@@ -26,8 +26,6 @@ constexpr uint64_t kCoreMaskApp = 0x7;                          // nxrt: cores 0
 constexpr uint64_t kPriorityMaskApp = 0x0FFFFFFFF0000000ull;    // nxrt: bits 28..59 = HOS priorities 0x1C..0x3B (kernel.h: applications 28..59)
 constexpr uint64_t kAslrRegionAddress = 0x0008000000ull;       // chosen value (Switchbrew: no value given)
 constexpr uint64_t kAslrRegionSize = 0x7FF8000000ull;           // chosen value (Switchbrew: no value given)
-constexpr uint64_t kTotalMemorySwitch2 = 0x2A0000000ull;        // Switch 2 application: 10.5 GiB (nxrt choice; Pokopia alone pools ~8 GiB)
-constexpr uint64_t kTotalMemoryAvailable = 0xCD500000ull;       // chosen value: ~3.2 GiB, like an application ([memory] app_memory_mb overrides)
 constexpr uint64_t kUsedMemoryOverhead = 0x4000000ull;          // chosen value: 64 MiB added to the heap size for "used"
 constexpr uint64_t kEntropyDefaultSeed = 0x1234567890ABCDEFull; // chosen value
 constexpr uint64_t kGoldenRatio64 = 0x9E3779B97F4A7C15ull;      // used to separate the four RandomEntropy subtypes
@@ -38,12 +36,6 @@ constexpr uint64_t kProcessStateStarted = 2;                    // Switchbrew Pr
 constexpr uint64_t kSubAllCores = 0xFFFFFFFFFFFFFFFFull;        // ThreadTickCount sub-argument: the total over all cores (Switchbrew)
 
 }  // namespace
-uint64_t svc_total_memory() {
-    const int64_t mb = config_get_int("memory", "app_memory_mb", 0);
-    if (mb > 0) return static_cast<uint64_t>(mb) << 20;
-    // Switch 2 applications get far more memory (12 GiB console): 10.5 GiB, inside nxrt's 12 GiB heap region.
-    return game::info().platform == game::Platform::Switch2 ? kTotalMemorySwitch2 : kTotalMemoryAvailable;
-}
 namespace {
 uint64_t used_memory() {
     uint64_t images = 0;
@@ -53,21 +45,11 @@ uint64_t used_memory() {
 
 // UserExceptionContextAddress: one committed kernel page, made on first use and again only if it has been unmapped.
 uint64_t user_exception_context() {
+    static std::mutex lock;
+    std::lock_guard guard(lock);
     static uint64_t page = 0;
     if (page == 0 || !mem::is_mapped(page, mem::kPage)) page = mem::alloc_kernel(mem::kPage);
     return page;
-}
-
-// CPU time a thread has used, in system ticks. Win32 gives kernel + user time in 100 ns units; the split keeps the product in 64 bits.
-uint64_t thread_cpu_ticks(HANDLE h) {
-    if (!h) return 0;                                      // thread not started yet
-    FILETIME created{}, exited{}, kernel_time{}, user_time{};
-    if (!GetThreadTimes(h, &created, &exited, &kernel_time, &user_time)) return 0;
-    auto to_u64 = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    const uint64_t t100ns = to_u64(kernel_time) + to_u64(user_time);
-    constexpr uint64_t kUnitsPerSecond = 10000000;
-    const uint64_t hz = kernel::tick_hz();
-    return (t100ns / kUnitsPerSecond) * hz + (t100ns % kUnitsPerSecond) * hz / kUnitsPerSecond;
 }
 
 // Returns the result code; `out` receives the value (0 on error).
@@ -81,7 +63,7 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
             return kernel::kOk;
         case 1: out = kPriorityMaskApp; return kernel::kOk;                   // PriorityMask
         case 2: out = mem::alias_base(); return kernel::kOk;                  // AliasRegionAddress
-        case 3: out = mem::kAliasSize; return kernel::kOk;                    // AliasRegionSize
+        case 3: out = mem::alias_size(); return kernel::kOk;                    // AliasRegionSize
         case 4: out = mem::kHeapBase; return kernel::kOk;                     // HeapRegionAddress
         case 5: out = mem::kHeapMax; return kernel::kOk;                      // HeapRegionSize
         case 6: out = svc_total_memory(); return kernel::kOk;              // TotalMemorySize
@@ -124,8 +106,7 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
             if (!t) return kernel::kOk;                    // pseudo handle outside a guest thread: 0
             // nxrt pins each thread to its ideal core: that core reports the total, the other cores report 0.
             if (sub != kSubAllCores && static_cast<int64_t>(sub) != t->ideal_core) return kernel::kOk;
-            // The pseudo handle is GetCurrentThread() (the calling thread); any other handle uses the thread's own host handle.
-            out = thread_cpu_ticks(handle == kernel::kPseudoCurrentThread ? GetCurrentThread() : static_cast<HANDLE>(t->host_handle));
+            out = kernel::thread_cpu_ticks(*t);
             return kernel::kOk;
         }
         case 28:                                                              // AliasRegionExtraSize (18.0.0+): sub 0

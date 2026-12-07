@@ -3,7 +3,8 @@
 // Request bytes and expected reply bytes are written out from Switchbrew "Applet Manager services" and ScarletNX am.swipc, and from
 // Ryujinx for the result codes (module 128: result = module | description << 9), not read from the service.
 #include <filesystem>
-#include <windows.h>
+#include <chrono>
+#include "../src/services/fs_volume_host.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -248,7 +249,7 @@ NXTEST(am_launch_parameter_preselected_user) {
     REQUIRE(accessor.valid());
     CHECK_EQ(accessor.call(0).get<int64_t>(0), 0x88ll);
 
-    uint8_t buf[0x88];
+    auto& buf = nxsvc::guest_array<0x88>();
     std::memset(buf, 0xEE, sizeof buf);
     CHECK_EQ(accessor.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
     // magic 0xC79497CA (LE), flag 1, then the Uid in memory order (first u64 = uid_hi = 1, second = uid_lo = 2), the rest zero.
@@ -288,7 +289,7 @@ NXTEST(am_user_channel_round_trip) {
     nxsvc::Session acc = copy.sub(copy.call(0));
     REQUIRE(acc.valid());
     CHECK_EQ(acc.call(0).get<int64_t>(0), 0x88ll);
-    uint8_t buf[0x88];
+    auto& buf = nxsvc::guest_array<0x88>();
     std::memset(buf, 0xEE, sizeof buf);
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
     const uint8_t want[8] = {0xCA, 0x97, 0x94, 0xC7, 1, 0, 0, 0};
@@ -312,12 +313,12 @@ NXTEST(am_storage_bounds) {
 
     // Write 8 bytes at 0x18 (the last 8 of 0x20), then read them back.
     const uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    CHECK_EQ(acc.call(10, nxsvc::Args().i64(0x18).buf_a(data, sizeof data)).result, 0u);
-    uint8_t back[8] = {};
+    CHECK_EQ(acc.call(10, nxsvc::Args().i64(0x18).send_bytes(data, sizeof data)).result, 0u);
+    auto& back = nxsvc::guest_array<8>();
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(0x18).buf_b(back, sizeof back)).result, 0u);
     CHECK(std::memcmp(back, data, sizeof data) == 0);
     // Past the end: ResultInvalidOffset, 128-503 = 0x3EE80.
-    CHECK_EQ(acc.call(10, nxsvc::Args().i64(0x1C).buf_a(data, sizeof data)).result, 0x3EE80u);
+    CHECK_EQ(acc.call(10, nxsvc::Args().i64(0x1C).send_bytes(data, sizeof data)).result, 0x3EE80u);
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(0x1C).buf_b(back, sizeof back)).result, 0x3EE80u);
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(-1).buf_b(back, sizeof back)).result, 0x3EE80u);
 }
@@ -360,7 +361,7 @@ uint32_t make_storage(nxsvc::Session& creator, const std::vector<uint8_t>& bytes
     // ponytail: leaked on purpose, the push moves the handle away
     auto* st = new nxsvc::Session(creator.sub(creator.call(10, nxsvc::Args().i64(static_cast<int64_t>(bytes.size())))));
     nxsvc::Session acc = st->sub(st->call(0));
-    acc.call(10, nxsvc::Args().i64(0).buf_a(bytes.data(), bytes.size()));
+    acc.call(10, nxsvc::Args().i64(0).send_bytes(bytes.data(), bytes.size()));
     return st->handle();
 }
 }  // namespace
@@ -388,7 +389,7 @@ NXTEST(am_swkbd_packed_config_utf8) {
     REQUIRE(out.ok());
     nxsvc::Session os = kb.sub(out);
     nxsvc::Session acc = os.sub(os.call(0));
-    uint8_t buf[12] = {0xEE};
+    auto& buf = nxsvc::guest_array<12>({0xEE});
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
     const uint8_t want[12] = {0, 0, 0, 0, 'J', 'o', 's', 'h', 0, 0, 0, 0};   // SwkbdResult Ok, then UTF-8 with its NUL
     CHECK(std::memcmp(buf, want, sizeof want) == 0);
@@ -420,7 +421,7 @@ NXTEST(am_swkbd_text_check_utf8) {
         REQUIRE(check.ok());
         nxsvc::Session cs = kb.sub(check);
         nxsvc::Session acc = cs.sub(cs.call(0));
-        uint8_t buf[16] = {0xEE};
+        auto& buf = nxsvc::guest_array<16>({0xEE});
         CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
         const uint8_t want[16] = {5, 0, 0, 0, 0, 0, 0, 0, 'J', 'o', 's', 'h', 0, 0, 0, 0};   // u64 size 5, then UTF-8 with its NUL
         CHECK(std::memcmp(buf, want, sizeof want) == 0);
@@ -431,7 +432,7 @@ NXTEST(am_swkbd_text_check_utf8) {
     REQUIRE(out.ok());
     nxsvc::Session os = kb.sub(out);
     nxsvc::Session acc = os.sub(os.call(0));
-    uint8_t buf[12] = {0xEE};
+    auto& buf = nxsvc::guest_array<12>({0xEE});
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
     const uint8_t want[12] = {0, 0, 0, 0, 'J', 'o', 's', 'h', 0, 0, 0, 0};   // SwkbdResult Ok, then UTF-8
     CHECK(std::memcmp(buf, want, sizeof want) == 0);
@@ -445,7 +446,7 @@ NXTEST(swkbdui_ask_answer) {
     CHECK(sk::pending(nullptr) == 0);
     auto wait_open = [] {
         uint64_t id = 0;
-        for (int i = 0; i < 5000 && !(id = sk::pending(nullptr)); ++i) Sleep(1);
+        for (int i = 0; i < 5000 && !(id = sk::pending(nullptr)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return id;
     };
     sk::Request req;
@@ -465,7 +466,7 @@ NXTEST(swkbdui_ask_answer) {
     CHECK(seen.initial == "Jo");
     CHECK(seen.max_len == 10u);
     sk::answer(id + 1, true, "wrong");               // not the open question: ignored
-    Sleep(30);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     CHECK(!done.load());
     CHECK(sk::pending(nullptr) == id);
     sk::answer(id, true, "Josh");
@@ -572,7 +573,7 @@ NXTEST(am_save_data_extend_and_size) {
 
 NXTEST(am_ensure_save_data) {
     nxsvc::Env env;
-    const std::string dir = (std::filesystem::temp_directory_path() / ("nxrt_am_save_" + std::to_string(GetCurrentProcessId()))).string();
+    const std::string dir = (std::filesystem::temp_directory_path() / ("nxrt_am_save_" + std::to_string(nxrt::services::fs::volume_host::process_id()))).string();
     std::filesystem::remove_all(dir);
     config_set("fs", "save_dir", dir.c_str());
     nxsvc::Session proxy = open_proxy();

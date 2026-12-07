@@ -1,0 +1,34 @@
+--- a/recomp/cmake/NxRecomp.cmake
++++ b/recomp/cmake/NxRecomp.cmake
+@@ -24,5 +24,12 @@
+
+ set(NXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "recomp/ folder")
+-set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
++if(NOT DEFINED NX_PYTHON)
++  if(WIN32)
++    set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
++  else()
++    find_package(Python3 REQUIRED COMPONENTS Interpreter)
++    set(NX_PYTHON "${Python3_EXECUTABLE}" CACHE FILEPATH "Python with the nxrecomp requirements")
++  endif()
++endif()
+ set(NX_OPT "/O1" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")
+ option(NX_USE_LAUNCHER "wrap lifted-code compiles in cmake/nx_cc_launcher.py (time-limit fallback to optnone / -O0)" OFF)
+@@ -94,7 +101,15 @@
+   target_compile_features(${target} PUBLIC cxx_std_20)
+   if(MSVC)   # clang-cl
+-    target_compile_options(${target} PRIVATE ${NX_OPT} /w /EHs-c- /GR- -fno-strict-aliasing -ffp-contract=off -mcx16)
++    target_compile_options(${target} PRIVATE ${NX_OPT} /w /EHs-c- /GR- -fno-strict-aliasing -ffp-contract=off)
+   else()
+-    target_compile_options(${target} PRIVATE -O1 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -mcx16)
++    target_compile_options(${target} PRIVATE -O1 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off)
++  endif()
++  # Apple Clang can build multiple architecture slices in one invocation.
++  if(APPLE AND CMAKE_OSX_ARCHITECTURES)
++    if("x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES)
++      target_compile_options(${target} PRIVATE "SHELL:-Xarch_x86_64 -mcx16")
++    endif()
++  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
++    target_compile_options(${target} PRIVATE -mcx16)
+   endif()
+   if(NX_USE_LAUNCHER)

@@ -3,7 +3,15 @@
 // Freeze watchdog (declared in nxrt/diag.h): a thread that notices when diag_frame_tick() stops advancing and then dumps
 // every registered thread's host stack and guest registers to the log and a report file. It also honours a
 // "dump_threads" request file next to the exe.
+#ifdef _WIN32
 #include <windows.h>
+#include "stackwalk.h"
+#else
+#include <unistd.h>
+#include "posix_thread_sample.h"
+#include "../../platform/posix/read_mapped.h"
+#endif
+#include <filesystem>
 
 #include <atomic>
 #include <chrono>
@@ -17,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "executable_path.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -24,12 +33,10 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/symbols.h"
-#include "stackwalk.h"
 
 namespace nxrt {
 namespace {
 
-constexpr size_t kMaxFrames = 48;
 using Clock = std::chrono::steady_clock;
 
 std::atomic<uint64_t> g_frames{0};
@@ -38,6 +45,8 @@ std::atomic<uint32_t> g_fires{0};
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_exiting{false};   // set by diag_set_exiting: the frames are meant to stop, so a still tick is not a freeze
 
+#ifdef _WIN32
+constexpr size_t kMaxFrames = 48;
 enum class Status : uint8_t { NoSuspend, NoContext, Ok };
 
 // One registered thread as read by the dump. Phase one (suspend, read, resume) only writes into storage that was sized
@@ -52,6 +61,8 @@ struct ThreadDump {
     uint64_t frames[kMaxFrames] = {};
 };
 
+#endif
+
 // Appends a formatted number (never a string argument: the buffer is fixed size).
 void appendf(std::string& out, const char* fmt, ...) {
     char b[256];
@@ -62,6 +73,7 @@ void appendf(std::string& out, const char* fmt, ...) {
     if (n > 0) out.append(b, static_cast<size_t>(n) < sizeof b ? static_cast<size_t>(n) : sizeof b - 1);
 }
 
+#ifdef _WIN32
 // Phase one. The registry snapshot and every allocation happen before the first thread is suspended. While a thread is
 // suspended nothing allocates and nothing logs, because the suspended thread may hold the heap or the log lock.
 void collect_threads(std::vector<ThreadDump>& out) {
@@ -173,10 +185,37 @@ std::string format_threads(const std::vector<ThreadDump>& threads) {
     return out;
 }
 
+#endif
+
 std::string dump_text() {
+#ifdef _WIN32
     std::vector<ThreadDump> threads;
     collect_threads(threads);
     std::string out = format_threads(threads);
+#else
+    std::string out;
+    for (const auto& sample : detail::thread_samples()) {
+        const auto& thread = sample.rec;
+        out += "thread " + thread.name;
+        appendf(out, " tid=%u guest_tid=%llu\n", thread.host_tid, static_cast<unsigned long long>(thread.guest_tid));
+        const auto& registers = sample.registers;
+        if (!sample.have_context) {
+            out += "  guest: (no readable guest context)\n";
+            continue;
+        }
+        appendf(out, "  guest: lr=%016llx sp=%016llx fp=%016llx\n",
+                static_cast<unsigned long long>(registers[1]), static_cast<unsigned long long>(registers[2]),
+                static_cast<unsigned long long>(registers[0]));
+        uint64_t frame = registers[0];
+        for (size_t i = 0; i < 48 && frame && !(frame & 15); ++i) {
+            uint64_t saved[2];
+            if (!mem::read_mapped(saved, reinterpret_cast<void*>(frame), sizeof saved)) break;
+            if (saved[1]) appendf(out, "  #%zu guest lr=%016llx\n", i, static_cast<unsigned long long>(saved[1]));
+            if (saved[0] <= frame) break;
+            frame = saved[0];
+        }
+    }
+#endif
     out += "last files opened (oldest first):\n";
     const std::vector<std::string> files = diag_recent_files();
     if (files.empty()) out += "  (none)\n";
@@ -250,10 +289,12 @@ std::string emit_dump(const std::string& report_path, const std::string& header)
     return text;
 }
 
-std::string exe_path() {
-    char b[4096];
-    const DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    return std::string(b, n);
+bool take_request(const std::string& path) {
+#ifdef _WIN32
+    return DeleteFileA(path.c_str()) != 0;
+#else
+    return unlink(path.c_str()) == 0;
+#endif
 }
 
 std::string exe_dir(const std::string& path) {
@@ -297,6 +338,12 @@ void run_loop(Control* c) {
     uint64_t last_seen = g_frames.load(std::memory_order_relaxed);
     uint64_t last_progress = g_progress.load(std::memory_order_relaxed);
     bool fired = false;
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    const std::string own_request = c->request_path + "." + std::to_string(pid);
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(c->m);
@@ -312,10 +359,7 @@ void run_loop(Control* c) {
             fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
         }
         // <exe dir>\dump_threads (whichever process sees it first) or <exe dir>\dump_threads.<pid> (this process only)
-        const std::string own_request = c->request_path + "." + std::to_string(GetCurrentProcessId());
-        const bool own = GetFileAttributesA(own_request.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (own || GetFileAttributesA(c->request_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA(own ? own_request.c_str() : c->request_path.c_str());
+        if (take_request(own_request) || take_request(c->request_path)) {
             std::string header;
             appendf(header, "THREAD DUMP REQUESTED (frame count %llu)", static_cast<unsigned long long>(frames));
             emit_dump(c->report_path, header);
@@ -361,11 +405,11 @@ void watchdog_start(const WatchdogOptions& opt) {
     if (opt.seconds < 0) return;  // disabled
     const double secs = opt.seconds > 0 ? opt.seconds : config_get_double("diag", "watchdog_seconds", 10.0);
     if (!(secs > 0)) return;      // disabled (also for a NaN value)
-    const std::string exe = exe_path();
+    const std::string exe = detail::executable_path();
     c.threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
-    c.request_path = exe_dir(exe) + "\\dump_threads";
+    c.request_path = (std::filesystem::path(exe_dir(exe)) / "dump_threads").string();
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {

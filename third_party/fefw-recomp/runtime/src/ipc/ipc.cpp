@@ -21,6 +21,11 @@
 #include "nxrt/log.h"
 
 namespace nxrt::ipc {
+struct SessionState {
+    std::recursive_mutex mutex;
+    GaugeCounter domain_objects{"ipc.domain_objects"};
+};
+
 namespace detail {
 // Defined below. Counts one unhandled command of `s` (on the object and per service name) and returns the per-name count
 // of that command, including this one. Used by Service::handle and by StubService::handle (stub.cpp).
@@ -38,7 +43,10 @@ constexpr size_t kHeaderBytes = 16;                                      // Cmif
 constexpr size_t kConnectNameMax = 12;                                   // ConnectToNamedPort reads at most 12 bytes
 
 // Gauges (include/nxrt/gauge.h). Domain objects: +1 when an object enters a domain's table, -1 when it leaves it (erased, or the domain dies).
-GaugeCounter g_domain_objects("ipc.domain_objects");
+const std::shared_ptr<SessionState>& session_state() {
+    static const auto state = std::make_shared<SessionState>();
+    return state;
+}
 GaugeCounter g_requests_pending("ipc.requests_pending");   // svcSendSyncRequest calls in flight
 
 enum class Wire { Cmif, Domain, Tipc };                                  // how a reply is laid out
@@ -46,8 +54,7 @@ enum class Wire { Cmif, Domain, Tipc };                                  // how 
 // Everything below is guarded by one recursive mutex: the registry, per-name counters, and session/domain state. It is never held
 // while a service handler runs (handlers may block).
 std::recursive_mutex& mu() {
-    static std::recursive_mutex m;
-    return m;
+    return session_state()->mutex;
 }
 
 struct Registry {
@@ -165,7 +172,7 @@ void write_reply(uint32_t* words, size_t cap, Wire wire, uint32_t result, Respon
                 std::lock_guard<std::recursive_mutex> lk(mu());
                 ids.push_back(dom->next_object++);
                 dom->objects[ids.back()] = o;
-                g_domain_objects.add(1);
+                session_state()->domain_objects.add(1);
             } else if (const uint32_t h = create_session_handle(o)) {
                 made.push_back(h);
             } else {
@@ -209,7 +216,7 @@ void write_reply(uint32_t* words, size_t cap, Wire wire, uint32_t result, Respon
     if (!ids.empty()) {
         std::lock_guard<std::recursive_mutex> lk(mu());
         for (uint32_t id : ids)
-            if (dom->objects.erase(id)) g_domain_objects.sub(1);
+            if (dom->objects.erase(id)) session_state()->domain_objects.sub(1);
     }
     hipc::Message f;
     f.type = wire == Wire::Tipc ? hipc::kTipcBase : hipc::kInvalid;
@@ -240,7 +247,7 @@ uint32_t control(const std::shared_ptr<KSession>& s, const hipc::Message& m, Res
             if (!s->domain) {
                 s->dom = std::make_shared<DomainState>();
                 s->dom->objects[1] = s->svc;
-                g_domain_objects.add(1);
+                session_state()->domain_objects.add(1);
                 s->dom->next_object = 2;
                 s->domain = true;
             }
@@ -391,12 +398,15 @@ void registry_reset() {
 
 // ---- sessions -----------------------------------------------------------------------------------------------------------
 
+KSession::KSession() : state_(session_state()) {}
+
 KSession::~KSession() {
-    std::lock_guard<std::recursive_mutex> lk(mu());
+    // Kernel handles may outlive the IPC registry during process teardown.
+    std::lock_guard<std::recursive_mutex> lk(state_->mutex);
     // The domain dies with this session when nothing else holds it; its objects then die too unless another holder keeps them.
     const bool dom_dies = dom && dom.use_count() == 1;
     if (dom_dies) {
-        g_domain_objects.sub(static_cast<int64_t>(dom->objects.size()));
+        state_->domain_objects.sub(static_cast<int64_t>(dom->objects.size()));
         for (const auto& kv : dom->objects)
             if (kv.second != svc && kv.second.use_count() == 1) kv.second->on_close();
     }
@@ -515,7 +525,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
                 if (it != dom->objects.end()) {
                     dying = it->second;
                     dom->objects.erase(it);
-                    g_domain_objects.sub(1);
+                    session_state()->domain_objects.sub(1);
                 }
             }
             if (dying && dying.use_count() == 1) dying->on_close();

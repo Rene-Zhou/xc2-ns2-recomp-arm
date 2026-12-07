@@ -12,6 +12,7 @@
 #include "nvn_core.h"
 #include "nvn_format.h"
 #include "nvn_texture_layout.h"
+#include "nvn_texture_memory.h"
 
 namespace nxrt::gfx {
 namespace {
@@ -49,12 +50,15 @@ template <class Fn> bool with_level(Texture* t, uint32_t level, uint32_t x, uint
     if (x + w > lv.width || y + h > lv.height || at + lv.tiled_size > t->storage_size) return false;
     std::vector<uint8_t> lin(static_cast<size_t>(lv.linear_slice_size));
     std::lock_guard<std::mutex> lk(g_mu);
-    uint8_t* tiled = t->mem + at;
+    std::vector<uint8_t> snapshot;
+    uint8_t* target = t->mem + at;
+    uint8_t* tiled = nvn::be::texture_source(target, lv.tiled_size, snapshot);
+    if (!tiled) return false;
     tegra::untile_level(tl.desc, lv, tiled, lin.data());
     fn(lin.data(), static_cast<size_t>(lv.linear_row_stride));
     if (!write) return true;
     tegra::tile_level(tl.desc, lv, lin.data(), tiled);
-    return true;
+    return nvn::be::copy_texture_bytes(target, tiled, lv.tiled_size);
 }
 
 void mark_written(Texture* t) {
@@ -209,7 +213,10 @@ std::vector<uint32_t> texture_find_by_content(const TexContentMatch& m, const st
     if (!m.data || !m.size) return out;
     for (const Ref<Texture>& r : nvn::be::texture_registry_collect(pred, &want)) {
         const Texture* t = r.get();
-        if (t->storage_size >= m.size && std::memcmp(t->mem, m.data, m.size) == 0) out.push_back(t->id);
+        if (t->storage_size < m.size) continue;
+        std::vector<uint8_t> snapshot;
+        const uint8_t* src = nvn::be::texture_source(t->mem, m.size, snapshot);
+        if (src && std::memcmp(src, m.data, m.size) == 0) out.push_back(t->id);
     }
     return out;
 }

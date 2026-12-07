@@ -36,7 +36,7 @@ namespace nxrt::nvn::be {
 
 bool texture_override_active() { return gfx::g_set.load(); }
 
-bool texture_override_apply(const Texture& t, uint32_t w, uint32_t h, std::vector<uint8_t>& bc7) {
+bool texture_override_apply(const Texture& t, const uint8_t* src, uint32_t w, uint32_t h, std::vector<uint8_t>& bc7) {
     gfx::TexOverrideFn fn;
     void* user;
     {
@@ -48,7 +48,7 @@ bool texture_override_apply(const Texture& t, uint32_t w, uint32_t h, std::vecto
     gfx::TexOverrideReq req;
     req.width = w;
     req.height = h;
-    req.tiled = t.mem;
+    req.tiled = src;
     req.tiled_size = static_cast<size_t>(t.storage_size);
     std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
     if (!fn(req, rgba.data(), user)) return false;

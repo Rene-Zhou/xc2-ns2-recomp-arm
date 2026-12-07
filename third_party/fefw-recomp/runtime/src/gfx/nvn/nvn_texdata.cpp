@@ -22,6 +22,7 @@
 #include "nvn_format.h"
 #include "nvn_texture_layout.h"
 #include "nvn_texup.h"
+#include "nvn_texture_memory.h"
 #include "tegra_tiling.h"
 
 namespace nxrt::nvn::be {
@@ -543,10 +544,13 @@ VkFormat cache_entry_format(const Texture& t) {
     if (cache_dir().empty()) return VK_FORMAT_UNDEFINED;
     const std::vector<LevelGeom> geo = level_geometry(t.b, L);
     if (geo.size() != L.levels) return VK_FORMAT_UNDEFINED;
+    std::vector<uint8_t> snapshot;
+    const uint8_t* src = texture_source(t.mem, t.storage_size, snapshot);
+    if (!src) return VK_FORMAT_UNDEFINED;
     int q[2];
     const int n = entry_qualities(am, q);
     for (int i = 0; i < n; ++i) {
-        const uint64_t key = cache_key_of(t.storage_size, t.mem, L, geo, *L.fmt, q[i]);
+        const uint64_t key = cache_key_of(t.storage_size, src, L, geo, *L.fmt, q[i]);
         const VkFormat f = cache_peek_format(bc7_cache_path(t, key), key);
         if (f == VK_FORMAT_UNDEFINED) continue;
         return (f == rgba || (f == VK_FORMAT_BC5_UNORM_BLOCK && !L.fmt->srgb)) ? f : VK_FORMAT_UNDEFINED;   // the first valid entry decides
@@ -563,18 +567,17 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     };
 
     // The source bytes: the texture's storage in the game's memory, or for a sparse texture the tiles mapped into its virtual pool.
-    const uint8_t* src_mem = t.mem;
-    std::vector<uint8_t> gathered;
-    Ref<MemoryPool> direct_keep;
-    if (!src_mem && t.vpool) {
-        if (const uint8_t* d = texture_virtual_direct(t, direct_keep)) src_mem = d;      // one piece of one pool: untile straight from it
-        else if (texture_gather_virtual(t, gathered)) src_mem = gathered.data();
-    }
-    if (!src_mem) return fail("no storage (mem is null)");
     const TexLayout L = compute_texture_layout(t.b);
     if (!L.valid || !L.fmt) return fail("layout is invalid (format, size, target or layout)");
     if (t.b.samples > 1) return fail("multisample textures are not supported");
     if (t.storage_size < L.storage_size) return fail("storage_size is smaller than the layout needs");
+    std::vector<uint8_t> storage;
+    Ref<MemoryPool> direct_keep;
+    const uint8_t* src_mem = t.mem;
+    if (!src_mem && t.vpool) src_mem = texture_virtual_direct(t, direct_keep);
+    if (src_mem) src_mem = texture_source(src_mem, t.storage_size, storage);
+    else if (texture_gather_virtual(t, storage)) src_mem = storage.data();
+    if (!src_mem) return fail("texture storage is unavailable");
     const FormatInfo& fmt = *L.fmt;
 
     const std::vector<LevelGeom> geo = level_geometry(t.b, L);
@@ -766,7 +769,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     if (mode == Mode::Passthrough) {
         // button prompt icons and the like: a host hook may replace the pixels of a small single-level BC7 sRGB texture
         if (fmt.vk == VK_FORMAT_BC7_SRGB_BLOCK && L.levels == 1 && L.layers == 1 && geo[0].d == 1 && geo[0].w <= 128 &&
-            geo[0].h <= 128 && texture_override_active() && texture_override_apply(t, geo[0].w, geo[0].h, lin))
+            geo[0].h <= 128 && texture_override_active() && texture_override_apply(t, src_mem, geo[0].w, geo[0].h, lin))
             NXLOG_I(kTag, "texture %u: content replaced by the host (%ux%u BC7)", t.id, geo[0].w, geo[0].h);
         out.data = std::move(lin);
         return true;

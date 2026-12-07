@@ -13,7 +13,7 @@
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
 #include "nxrt/lowlat.h"
-#include "nxrt/movie_vdec.h"
+#include "nvn_movie.h"
 #include "extras/output_pass.h"
 #include "extras/framegen.h"
 #include "extras/hdr_nvn.h"
@@ -137,7 +137,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     { NXFT("present.frame_tick"); diag_frame_tick(); }
     // A movie's pictures go to the player here as well as in its own calls: a player that waits on the output event is then woken by
     // the frame loop instead of depending on a signal only its previous call could have sent (the Switch 1 port's movie_tick).
-    { NXFT("present.movie_tick"); media::movie_tick(); }
+    { NXFT("present.movie_tick"); if (const auto tick = present_movie_tick.load()) tick(); }
     if (!again) { NXFT("present.cheats"); nxrt::cheats::tick(); }
     if (!rend || !pp) return;
     { NXFT("present.tex"); if (!tex_gpu(t)) return; }
@@ -252,13 +252,17 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     };
     draw_picture(src, fi.view);
+#ifdef _WIN32
     fg_hudless_present(t, f, fi.extent, rend->format(), again, draw_picture);
+#endif
     hudless_end_present(w, again);
     // the frame's own submissions go first: in the present's submission ([nvn] submit_batch = frame), or on their own before it
     static thread_local std::vector<VkCommandBuffer> cmds;
     gfx::Renderer::SubmitPrefix pre;
     const bool merged = take_batch_for_present(&cmds, &pre);
+#ifdef _WIN32
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
+#endif
     {
         int dmode = 0;
         Ref<Texture> dtex = take_scene_depth(&dmode);
@@ -280,7 +284,9 @@ void present_on_render_thread(Window* w, int index, bool again) {
     }
     // pre carries the wait for the frame's own submission when it was not merged (see take_batch_for_present)
     { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }
+#ifdef _WIN32
     extras::framegen_present_end();
+#endif
     if (merged) present_batch_done(pre);
     if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate);
 }

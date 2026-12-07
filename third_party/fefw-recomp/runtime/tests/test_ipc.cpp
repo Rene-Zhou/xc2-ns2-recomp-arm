@@ -2,7 +2,7 @@
 // HIPC/CMIF service framework: sessions, sm:, stub services, domains, TIPC, control messages and the SVC entry points.
 #include "test_framework.h"
 
-#include <malloc.h>
+#include "nxrt/memory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,9 +42,8 @@ uint32_t g_copy_handle = 0;   // handed back as a copy handle by test:svc comman
 
 // A 16-byte aligned 0x1000-byte message buffer, like the TLS region.
 struct Buf {
-    uint32_t* p;
-    Buf() : p(static_cast<uint32_t*>(_aligned_malloc(0x1000, 16))) { std::memset(p, 0, 0x1000); }
-    ~Buf() { _aligned_free(p); }
+    alignas(16) uint32_t p[0x1000 / sizeof(uint32_t)]{};
+    Buf() = default;
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
     uint64_t addr() const { return reinterpret_cast<uint64_t>(p); }
@@ -293,18 +292,20 @@ NXTEST(buffers_round_trip_through_a_and_b) {
     fresh();
     const uint32_t h = get_service(connect("sm:"), "test:svc");
     REQUIRE(h != 0);
-    std::vector<char> src = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
-    std::vector<char> dst(src.size(), 0);
-    CHECK_MSG(reinterpret_cast<uint64_t>(src.data()) < kAddr39 && reinterpret_cast<uint64_t>(dst.data()) < kAddr39,
-              "host buffers above 39 bits cannot be described in a message");
+    constexpr char text[] = "hello, nxrt";
+    constexpr size_t bytes = sizeof(text) - 1;
+    const uint64_t src = nxrt::mem::alloc_kernel(2 * bytes);
+    REQUIRE(src && src + 2 * bytes < kAddr39);
+    const uint64_t dst = src + bytes;
+    std::memcpy(reinterpret_cast<void*>(src), text, bytes);
     Message m = cmif(6);
-    m.send.push_back(BufDesc{reinterpret_cast<uint64_t>(src.data()), src.size(), 0});
-    m.recv.push_back(BufDesc{reinterpret_cast<uint64_t>(dst.data()), dst.size(), 0});
+    m.send.push_back(BufDesc{src, bytes, 0});
+    m.recv.push_back(BufDesc{dst, bytes, 0});
     Buf b;
     CHECK_EQ(send_msg(b, h, m), 0u);
     Reply r = reply_of(b);
     CHECK_EQ(result_of(r), 0u);
-    CHECK(std::string(dst.begin(), dst.end()) == "HELLO, NXRT");
+    CHECK(std::string(reinterpret_cast<const char*>(dst), bytes) == "HELLO, NXRT");
 }
 
 NXTEST(returned_object_is_a_session_and_copy_handle_comes_back) {

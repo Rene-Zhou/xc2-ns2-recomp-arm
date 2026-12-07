@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.25)
+project(xc2_lift_check LANGUAGES CXX)
+include("${CMAKE_CURRENT_LIST_DIR}/../../recomp/cmake/Xc2Lifter.cmake")
+
+# Produce an ELF guest on both hosts, including hosts whose native format is Mach-O.
+set(guest "${CMAKE_CURRENT_BINARY_DIR}/guest.elf")
+add_custom_command(OUTPUT "${guest}"
+    COMMAND "${NX_PYTHON}" -m ziglang cc -target aarch64-freestanding-none -nostdlib
+            -Wl,--image-base=0x7100000000 -Wl,-e,route
+            "${CMAKE_CURRENT_SOURCE_DIR}/guest.S" -o "${guest}"
+    DEPENDS guest.S VERBATIM)
+nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SHARDS 1 JOBS 1)
+
+add_subdirectory("../../../third_party/fefw-recomp/runtime/platform/posix" nxrt-posix)
+add_executable(run_lifted_guest host.cpp)
+target_link_libraries(run_lifted_guest PRIVATE lifted_guest nxrt_loader)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(run_lifted_guest PRIVATE atomic)
+endif()
+enable_testing()
+add_test(NAME lifted_guest COMMAND run_lifted_guest "${guest}")
+set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
+
+add_executable(nxrt_heap_backing_test heap_backing.cpp)
+target_link_libraries(nxrt_heap_backing_test PRIVATE nxrt_memory)
+add_test(NAME heap_backing COMMAND nxrt_heap_backing_test)
+set_tests_properties(heap_backing PROPERTIES TIMEOUT 15)
+
+set(runtime_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fefw-recomp/runtime/tests")
+add_executable(nxrt_service_tests fsp.cpp "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_sync.cpp"
+    "${runtime_tests}/test_svc_vi_nv.cpp" "${runtime_tests}/test_svc_am.cpp" "${runtime_tests}/test_svc_acc.cpp"
+    "${runtime_tests}/test_kernel_busy_mutex.cpp" "${runtime_tests}/test_svc_network.cpp"
+    "${runtime_tests}/test_svc_pl.cpp" "${runtime_tests}/test_svc_logfault.cpp" "${runtime_tests}/test_svc_misc.cpp"
+    "${runtime_tests}/test_svc_hid.cpp"
+    "${runtime_tests}/test_svc_settings.cpp" "${runtime_tests}/test_svc_power.cpp"
+    "${runtime_tests}/test_svc_time.cpp" "${runtime_tests}/test_svc_timezone.cpp"
+    "${runtime_tests}/test_kernel_sync.cpp" "${runtime_tests}/test_svc_info.cpp"
+    "${runtime_tests}/test_ipc.cpp" "${runtime_tests}/test_svc_fs_romfs.cpp" "${runtime_tests}/test_svc_fs_volume.cpp" "${runtime_tests}/test_eh.cpp"
+    "${runtime_tests}/test_eh_abi3.cpp" "${runtime_tests}/test_eh_typeinfo.cpp")
+target_compile_definitions(nxrt_service_tests PRIVATE NXRT_TEST_DATA_DIR="${runtime_tests}/data")
+target_include_directories(nxrt_service_tests PRIVATE "${runtime_tests}")
+target_link_libraries(nxrt_service_tests PRIVATE nxrt_loader)
+add_test(NAME guest_sync COMMAND nxrt_service_tests sync)
+set_tests_properties(guest_sync PROPERTIES TIMEOUT 90)
+add_test(NAME guest_volumes COMMAND nxrt_service_tests svc_fs_volume)
+set_tests_properties(guest_volumes PROPERTIES TIMEOUT 30)
+
+if(NXRT_BUILD_MEDIA)
+    add_executable(xc2_media_codec_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_media_vcodec.cpp")
+    target_link_libraries(xc2_media_codec_tests PRIVATE nxrt_media)
+    add_test(NAME media_vcodec COMMAND xc2_media_codec_tests media_vcodec)
+    set_tests_properties(media_vcodec PROPERTIES TIMEOUT 60)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(VORBISENC REQUIRED IMPORTED_TARGET vorbisenc vorbis ogg)
+    add_executable(xc2_retail_media_test retail_media.cpp)
+    target_link_libraries(xc2_retail_media_test PRIVATE nxrt_media PkgConfig::VORBISENC)
+    add_test(NAME retail_media COMMAND xc2_retail_media_test)
+    set_tests_properties(retail_media PROPERTIES TIMEOUT 30)
+endif()
+
+if(NXRT_BUILD_AUDIO)
+    add_executable(xc2_retail_audio_test retail_audio.cpp ../../src/x2_audio301.cpp)
+    target_link_libraries(xc2_retail_audio_test PRIVATE nxrt_audio)
+    add_test(NAME retail_audio COMMAND xc2_retail_audio_test)
+    set_tests_properties(retail_audio PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy" TIMEOUT 10)
+    add_executable(nxrt_audio_test audio.cpp)
+    target_link_libraries(nxrt_audio_test PRIVATE nxrt_audio)
+    add_test(NAME guest_audio COMMAND nxrt_audio_test)
+    set_tests_properties(guest_audio PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy" TIMEOUT 10)
+endif()
+
+add_test(NAME kernel_sync COMMAND nxrt_service_tests kernel_sync)
+set_tests_properties(kernel_sync PROPERTIES TIMEOUT 90)
+
+foreach(group kernel_busy_mutex svc_network svc_pl svc_logfault svc_misc svc_hid svc_vi_nv svc_am svc_acc svc_settings svc_power svc_time svc_timezone ipc svc_info svc_fs_romfs eh eh_abi3 eh_typeinfo)
+    add_test(NAME ${group} COMMAND nxrt_service_tests ${group})
+    set_tests_properties(${group} PROPERTIES TIMEOUT 30)
+endforeach()
+
+set_tests_properties(svc_time svc_timezone PROPERTIES ENVIRONMENT "TZ=America/New_York")
+
+add_executable(xc2_retail_sdk_boot_test retail_sdk_boot.cpp)
+target_link_libraries(xc2_retail_sdk_boot_test PRIVATE nxrt_loader)
+add_test(NAME retail_sdk_boot COMMAND xc2_retail_sdk_boot_test)
+set_tests_properties(retail_sdk_boot PROPERTIES ENVIRONMENT "XC2_301_BOOTPARAM=1;XC2_301_VAMM=1" TIMEOUT 15)
+
+add_executable(xc2_retail_display_test retail_display.cpp)
+target_link_libraries(xc2_retail_display_test PRIVATE nxrt_loader)
+add_test(NAME retail_display COMMAND xc2_retail_display_test)
+set_tests_properties(retail_display PROPERTIES TIMEOUT 15)
+
+add_executable(xc2_fiber_test ../posix_fiber_test.cpp)
+target_link_libraries(xc2_fiber_test PRIVATE nxrt_loader)
+add_test(NAME guest_fibers COMMAND xc2_fiber_test)
+set_tests_properties(guest_fibers PROPERTIES TIMEOUT 15)
+
+add_executable(xc2_process_svc_test process_svc.cpp)
+target_link_libraries(xc2_process_svc_test PRIVATE nxrt_loader)
+add_test(NAME process_svc COMMAND xc2_process_svc_test)
+set_tests_properties(process_svc PROPERTIES TIMEOUT 15)
+
+add_executable(nxrt_memory_svc_test svc_memory.cpp)
+target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_loader)
+add_test(NAME guest_memory_svc COMMAND nxrt_memory_svc_test)
+add_test(NAME guest_physical_memory COMMAND nxrt_memory_svc_test physical)
+set_tests_properties(guest_memory_svc guest_physical_memory PROPERTIES TIMEOUT 15)
+
+add_executable(nxrt_write_watch_test write_watch_posix.cpp)
+if(NXRT_BUILD_GRAPHICS)
+    target_link_libraries(nxrt_write_watch_test PRIVATE nxrt_graphics)
+else()
+    target_sources(nxrt_write_watch_test PRIVATE "${runtime_tests}/../platform/posix/write_watch.cpp")
+    target_link_libraries(nxrt_write_watch_test PRIVATE nxrt_memory)
+endif()
+add_test(NAME write_watch_posix COMMAND nxrt_write_watch_test)
+set_tests_properties(write_watch_posix PROPERTIES TIMEOUT 30)
+
+if(NXRT_BUILD_INPUT)
+    add_executable(nxrt_controller_test controller.cpp)
+    target_link_libraries(nxrt_controller_test PRIVATE nxrt_input SDL3::SDL3-static)
+    add_test(NAME guest_controller COMMAND nxrt_controller_test)
+    set_tests_properties(guest_controller PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy" TIMEOUT 15)
+endif()
+
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/romfs/hello.txt" CONTENT "guest file read")
+add_test(NAME guest_fsp COMMAND nxrt_service_tests guest_fsp)
+set_tests_properties(guest_fsp PROPERTIES ENVIRONMENT "NXRT_FS_ROMFS=${CMAKE_CURRENT_BINARY_DIR}/romfs" TIMEOUT 15)
+
+if(TARGET nxrt_shader_cache)
+    set(game "${runtime_tests}/../games/xc2ns2")
+    add_executable(xc2_boot_test retail_boot.cpp ../../src/xc2_boot_posix.cpp ../../src/x2_opus301.cpp
+        "${game}/xc2ns2_core.cpp" "${game}/xc2ns2_data.cpp")
+    target_include_directories(xc2_boot_test PRIVATE "${game}")
+    target_link_libraries(xc2_boot_test PRIVATE nxrt_nvn)
+    if(NXRT_BUILD_GRAPHICS)
+        target_compile_definitions(xc2_boot_test PRIVATE XC2_NATIVE_GRAPHICS)
+        target_link_libraries(xc2_boot_test PRIVATE nxrt_play)
+    endif()
+    foreach(mode defaults ini cli segments ultrawide tall)
+        set(dir "${CMAKE_CURRENT_BINARY_DIR}/boot-${mode}")
+        file(MAKE_DIRECTORY "${dir}")
+        add_test(NAME retail_boot_${mode} COMMAND xc2_boot_test ${mode})
+        set_tests_properties(retail_boot_${mode} PROPERTIES WORKING_DIRECTORY "${dir}" TIMEOUT 30)
+    endforeach()
+    add_executable(xc2_nvn_api_tests "${runtime_tests}/test_main.cpp"
+        "${runtime_tests}/../src/gfx/nvn/nvn_gpu_stub.cpp"
+        "${runtime_tests}/gfx/test_nvn_builders.cpp" "${runtime_tests}/gfx/test_nvn_blend_color.cpp"
+        "${runtime_tests}/gfx/test_nvn_depth_poly_ms.cpp" "${runtime_tests}/gfx/test_nvn_vertex.cpp"
+        "${runtime_tests}/gfx/test_nvn_program.cpp" "${runtime_tests}/gfx/test_nvn_texture_builder.cpp"
+        "${runtime_tests}/gfx/test_nvn_sampler.cpp" "${runtime_tests}/gfx/test_nvn_cmd_state.cpp"
+        "${runtime_tests}/gfx/test_nvn_cmd_work.cpp")
+    target_include_directories(xc2_nvn_api_tests PRIVATE "${runtime_tests}")
+    target_link_libraries(xc2_nvn_api_tests PRIVATE nxrt_nvn)
+    foreach(group gfx_nvn_builders gfx_nvn_blend_color gfx_nvn_depth_poly_ms gfx_nvn_vertex gfx_nvn_program
+            gfx_nvn_texture_builder gfx_nvn_sampler gfx_nvn_cmd_state gfx_nvn_cmd_work)
+        add_test(NAME ${group} COMMAND xc2_nvn_api_tests ${group})
+    endforeach()
+    add_executable(xc2_shader_pack_test shader_pack.cpp shader_pack_recovery.cpp)
+    target_link_libraries(xc2_shader_pack_test PRIVATE nxrt_nvn)
+    add_test(NAME shader_pack COMMAND xc2_shader_pack_test)
+    set_tests_properties(shader_pack PROPERTIES TIMEOUT 30)
+endif()
+
+if(NXRT_BUILD_GRAPHICS)
+    add_executable(xc2_play_posix_test play_posix.cpp)
+    target_link_libraries(xc2_play_posix_test PRIVATE nxrt_play)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/play-settings")
+    add_test(NAME play_posix COMMAND xc2_play_posix_test)
+    set_tests_properties(play_posix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/play-settings")
+
+    target_link_libraries(nxrt_memory_svc_test PRIVATE nxrt_graphics)
+    target_compile_definitions(nxrt_memory_svc_test PRIVATE TEST_WRITE_WATCH)
+    add_executable(nxrt_texture_tests "${runtime_tests}/test_main.cpp" texture_codec.cpp
+        "${runtime_tests}/gfx/test_nvn_format.cpp" "${runtime_tests}/gfx/test_nvn_texdata.cpp")
+    target_include_directories(nxrt_texture_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
+    target_link_libraries(nxrt_texture_tests PRIVATE nxrt_graphics)
+    add_test(NAME texture_codec COMMAND nxrt_texture_tests texture_codec)
+    add_test(NAME texture_data COMMAND nxrt_texture_tests gfx_nvn_texdata)
+    add_test(NAME texture_formats COMMAND nxrt_texture_tests gfx_nvn_format)
+    add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
+        "${runtime_tests}/gfx/test_nvn_present_pass.cpp" "${runtime_tests}/gfx/test_nvn_scene_clear.cpp"
+        "${runtime_tests}/gfx/test_nvn_pool_import.cpp" "${runtime_tests}/gfx/test_nvn_bind_plan.cpp")
+    target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
+    target_link_libraries(nxrt_graphics_tests PRIVATE nxrt_graphics)
+    add_executable(xc2_staged_pool_test staged_pool.cpp)
+    target_link_libraries(xc2_staged_pool_test PRIVATE nxrt_graphics)
+    add_test(NAME nvn_staged_pool COMMAND xc2_staged_pool_test)
+    add_test(NAME nvn_refused_pool_import COMMAND xc2_staged_pool_test refused)
+    add_test(NAME nvn_disjoint_pool_copy COMMAND xc2_staged_pool_test disjoint)
+    set_tests_properties(nvn_staged_pool nvn_refused_pool_import nvn_disjoint_pool_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    add_test(NAME nvn_pool_import COMMAND nxrt_graphics_tests gfx_nvn_pool_import)
+    add_test(NAME nvn_bind_plan COMMAND nxrt_graphics_tests gfx_nvn_bind_plan)
+    set_tests_properties(nvn_pool_import nvn_bind_plan PROPERTIES TIMEOUT 90)
+    add_test(NAME nvn_mask_clear COMMAND nxrt_graphics_tests gfx_nvn_mask_clear)
+    add_test(NAME nvn_present_pass COMMAND nxrt_graphics_tests gfx_nvn_present_pass)
+    add_test(NAME nvn_scene_clear COMMAND nxrt_graphics_tests gfx_nvn_scene_clear)
+    set_tests_properties(nvn_present_pass nvn_mask_clear nvn_scene_clear PROPERTIES TIMEOUT 90)
+endif()

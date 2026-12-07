@@ -40,3 +40,54 @@ NXTEST(clear_color_reaches_the_screen) {
     CHECK(st.clears >= 1);
     app.shutdown();
 }
+
+NXTEST(offset_pool_buffer_copy_is_visible_to_the_cpu) {
+    // A valid NVN pool can start and end on 4 KiB boundaries inside a larger host page (Apple Silicon).
+    struct Storage : HostMem {
+        ~Storage() { release(); }
+    } backing;
+    App app;
+    REQUIRE(app.init());
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    constexpr size_t backing_size = 64 * 1024, pool_start = 4096, pool_size = 32 * 1024;
+    REQUIRE(backing.alloc(backing_size));
+    std::memset(backing.view, 0x55, backing_size);
+    NVNmemoryPoolBuilder builder{};
+    NVNmemoryPool pool{};
+    app.api.nvnMemoryPoolBuilderSetDevice(&builder, app.device.get());
+    app.api.nvnMemoryPoolBuilderSetDefaults(&builder);
+    app.api.nvnMemoryPoolBuilderSetStorage(&builder, backing.view + pool_start, pool_size);
+    app.api.nvnMemoryPoolBuilderSetFlags(&builder, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    REQUIRE(app.api.nvnMemoryPoolInitialize(&pool, &builder));
+    const auto address = app.api.nvnMemoryPoolGetBufferAddress(&pool);
+    auto* mapped = static_cast<uint8_t*>(app.api.nvnMemoryPoolMap(&pool));
+    REQUIRE(mapped == backing.view + pool_start);
+
+    // The source crosses a 4 KiB boundary. The destination ends at the pool boundary.
+    constexpr size_t count = 16, bytes = count * sizeof(uint32_t);
+    constexpr size_t src = 4096 - bytes / 2, dst = pool_size - bytes;
+    uint32_t pattern[count];
+    for (uint32_t round = 1; round <= 2; ++round) {
+        for (size_t i = 0; i < count; ++i) pattern[i] = round * 0x12340000u + static_cast<uint32_t>(i);
+        std::memcpy(mapped + src, pattern, bytes);
+        app.api.nvnMemoryPoolFlushMappedRange(&pool, src, bytes);
+        app.api.nvnCommandBufferBeginRecording(cb->obj.get());
+        app.api.nvnCommandBufferCopyBufferToBuffer(cb->obj.get(), address + src, address + dst, bytes, 0);
+        app.end_and_submit(*cb);
+        app.finish();
+        app.api.nvnMemoryPoolInvalidateMappedRange(&pool, dst, bytes);
+        CHECK_EQ(std::memcmp(mapped + dst, pattern, bytes), 0);
+    }
+    // Check all untouched bytes, including both sides of the logical pool inside the host allocation.
+    size_t changed = 0;
+    for (size_t i = 0; i < backing_size; ++i) {
+        if (i >= pool_start + src && i < pool_start + src + bytes) continue;
+        if (i >= pool_start + dst && i < pool_start + dst + bytes) continue;
+        if (backing.view[i] != 0x55) ++changed;
+    }
+    CHECK_EQ(changed, 0u);
+    app.api.nvnMemoryPoolFinalize(&pool);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
+}

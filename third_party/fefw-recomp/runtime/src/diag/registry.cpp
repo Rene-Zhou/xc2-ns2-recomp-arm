@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Thread registry and recent-file ring (declared in nxrt/diag.h).
-#include <windows.h>
+#include "host_thread_id.h"
+#ifndef _WIN32
+#include "nxrt/kernel.h"
+#include "posix_thread_sample.h"
+#include "../../platform/posix/read_mapped.h"
+#endif
 
 #include <mutex>
 #include <string>
@@ -16,21 +21,19 @@ std::vector<ThreadRecord> g_threads;
 thread_local ::Ctx* t_ctx = nullptr;
 thread_local size_t t_index = ~size_t(0);
 
-constexpr size_t kRing = 32;
-std::mutex g_files_lock;
-std::string g_files[kRing];
-size_t g_files_next = 0, g_files_count = 0;
 
 }  // namespace
 
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
+    ThreadRecord r;
+#ifdef _WIN32
     HANDLE real = nullptr;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
-    ThreadRecord r;
-    r.name = name ? name : "";
-    r.host_tid = GetCurrentThreadId();
     r.host_handle = real;
+#endif
+    r.name = name ? name : "";
+    r.host_tid = static_cast<uint32_t>(host_thread_id());
     r.ctx = ctx;
     r.guest_tid = guest_tid;
     t_ctx = ctx;
@@ -49,8 +52,10 @@ size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
 
 void diag_unregister_thread() {
     std::lock_guard<std::mutex> lk(g_lock);
-    if (t_index < g_threads.size() && g_threads[t_index].host_tid == GetCurrentThreadId()) {
+    if (t_index < g_threads.size() && g_threads[t_index].host_tid == static_cast<uint32_t>(host_thread_id())) {
+#ifdef _WIN32
         if (g_threads[t_index].host_handle) CloseHandle(g_threads[t_index].host_handle);
+#endif
         g_threads[t_index] = ThreadRecord{};
     }
     t_index = ~size_t(0);
@@ -65,7 +70,12 @@ void diag_set_thread_ctx(::Ctx* ctx) {
     }
 }
 
-::Ctx* diag_thread_ctx() { return t_ctx; }
+::Ctx* diag_thread_ctx() {
+#ifndef _WIN32
+    if (!t_ctx) return kernel::current_ctx();
+#endif
+    return t_ctx;
+}
 
 std::vector<ThreadRecord> diag_threads() {
     std::lock_guard<std::mutex> lk(g_lock);
@@ -78,7 +88,26 @@ std::vector<ThreadRecord> diag_threads() {
     return out;
 }
 
+#ifndef _WIN32
+std::vector<detail::ThreadSample> detail::thread_samples() {
+    std::lock_guard<std::mutex> lk(g_lock);
+    std::vector<ThreadSample> out;
+    for (const auto& rec : g_threads) {
+        if (!rec.host_tid) continue;
+        ThreadSample& s = out.emplace_back();
+        s.rec = rec;
+        // Keep registration and its Ctx alive through the register read.
+        if (rec.ctx) s.have_context = mem::read_mapped(s.registers, &rec.ctx->x[29], sizeof s.registers);
+        s.rec.ctx = nullptr;
+    }
+    return out;
+}
+#endif
+
 std::vector<ThreadRecord> diag_threads_dup() {
+#ifndef _WIN32
+    return diag_threads();
+#else
     std::lock_guard<std::mutex> lk(g_lock);
     std::vector<ThreadRecord> out;
     for (auto& t : g_threads) {
@@ -93,34 +122,16 @@ std::vector<ThreadRecord> diag_threads_dup() {
         out.push_back(std::move(r));
     }
     return out;
+#endif
 }
 
 void diag_threads_release(std::vector<ThreadRecord>& recs) {
+#ifdef _WIN32
     for (ThreadRecord& r : recs)
         if (r.host_handle) CloseHandle(static_cast<HANDLE>(r.host_handle));
+#endif
     recs.clear();
 }
 
-void diag_note_file(const char* what, const char* path) {
-    char buf[600];
-    snprintf(buf, sizeof buf, "[%lu] %s %s", GetCurrentThreadId(), what ? what : "?", path ? path : "(null)");
-    std::lock_guard<std::mutex> lk(g_files_lock);
-    g_files[g_files_next] = buf;
-    g_files_next = (g_files_next + 1) % kRing;
-    if (g_files_count < kRing) g_files_count++;
-}
-
-std::vector<std::string> diag_recent_files() {
-    std::lock_guard<std::mutex> lk(g_files_lock);
-    std::vector<std::string> out;
-    size_t start = (g_files_next + kRing - g_files_count) % kRing;
-    for (size_t i = 0; i < g_files_count; i++) out.push_back(g_files[(start + i) % kRing]);
-    return out;
-}
-
-void diag_clear_recent_files() {
-    std::lock_guard<std::mutex> lk(g_files_lock);
-    g_files_next = g_files_count = 0;
-}
 
 }  // namespace nxrt

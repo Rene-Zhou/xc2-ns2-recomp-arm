@@ -5,9 +5,9 @@
 // the auddmg:u device manager; our host has no such service, and the SDK then read a null device list
 // (nn::audio::devmgr::ListVirtualDeviceNamesImpl, HANDOVER 90). nxnative solves this by replacing the same nn::audio entry points
 // with host ones (dm/host/hle_audio.c, "SDK 21's OutputStream"); here each stream is written straight into the runtime's audio
-// sink (nxrt/audio_sink.h, the one audren uses: XAudio2 or the null sink), so the game's 48 kHz float frames are played as 16-bit
+// sink (nxrt/audio_sink.h, the one audren uses: XAudio2, SDL or the null sink), so the game's 48 kHz float frames are played as 16-bit
 // interleaved blocks.
-#include <windows.h>
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -40,7 +40,7 @@ struct Stream {
     std::vector<int16_t> pcm;
 };
 std::mutex g_mu;
-std::unordered_map<uint64_t, Stream*> g_streams;
+std::unordered_map<uint64_t, Stream> g_streams;
 
 // Calls a guest function with the first n registers set to args and returns its x0; the caller's registers are put back.
 uint64_t call(Ctx* c, uint64_t fn, int n, const uint64_t* args) {
@@ -54,10 +54,9 @@ uint64_t call(Ctx* c, uint64_t fn, int n, const uint64_t* args) {
     return r;
 }
 
-Stream* of(uint64_t g) {
-    std::lock_guard lk(g_mu);
+Stream* find_locked(uint64_t g) {
     auto it = g_streams.find(g);
-    return it == g_streams.end() ? nullptr : it->second;
+    return it == g_streams.end() ? nullptr : &it->second;
 }
 
 void default_device(Ctx* c) {   // (AudioDeviceName*)
@@ -74,7 +73,7 @@ void default_device(Ctx* c) {   // (AudioDeviceName*)
 // device consumes. Our sink does the consuming, so a watcher signals the event when the queued count drops - without it a
 // caller that waits (the movie player does) blocks for ever, which froze the 4K CG at its first frame (measured 2026-11-18).
 void signal_event(uint64_t ev) {
-    if (!ev || !nxrt::mem::is_mapped(ev, 4)) return;
+    if (!ev || !nxrt::mem::is_mapped(ev, 0x29)) return;
     // The SDK's SystemEvent parks its waiters on a futex inside the type, so the handle alone is not enough.
     nxrt::kernel::signal_system_event(ev);
 }
@@ -95,17 +94,17 @@ bool open_stream(Ctx* c, uint64_t g, uint64_t fmt_p, int cap, uint64_t event) {
     if (fmt != kFmtFloat && fmt != kFmtPcm16) return false;
     if (rate && rate != kRate) return false;
     if (ch <= 0 || cap <= 0) return false;
-    Stream* s = new Stream();
-    s->ch = ch;
-    s->fmt = fmt;
-    s->cap = cap;
-    s->state = 1;
-    s->event = event;
     {
         std::lock_guard lk(g_mu);
-        g_streams[g] = s;
+        Stream stream;
+        stream.ch = ch;
+        stream.fmt = fmt;
+        stream.cap = cap;
+        stream.state = 1;
+        stream.event = event;
+        g_streams.insert_or_assign(g, std::move(stream));
+        if (auto sink = nxrt::audio::sink()) sink->open(static_cast<uint32_t>(rate ? rate : kRate), static_cast<uint32_t>(ch));
     }
-    if (auto sink = nxrt::audio::sink()) sink->open(static_cast<uint32_t>(rate ? rate : kRate), static_cast<uint32_t>(ch));
     watch_start();
     // The console's OpenOutputStream creates the stream's system event in the storage the caller passed (the game then waits on it
     // for a buffer to be released). Replacing the function means nobody creates it, and the audio thread's first
@@ -129,31 +128,31 @@ void open_no_event(Ctx* c) {     // (g, buf, size, name, format, cap, flags)
 }
 
 void close_stream(Ctx* c) {
-    Stream* s = nullptr;
+    uint64_t event = 0;
     {
         std::lock_guard lk(g_mu);
-        auto it = g_streams.find(c->x[0]);
-        if (it != g_streams.end()) { s = it->second; g_streams.erase(it); }
-    }
-    if (s) {
-        if (auto sink = nxrt::audio::sink()) sink->close();
-        if (s->event) {
-            const uint64_t destroy = nxrt::nxmodule_find_export("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
-            uint64_t a[1] = {s->event};
-            call(c, destroy, 1, a);
+        if (auto it = g_streams.find(c->x[0]); it != g_streams.end()) {
+            event = it->second.event;
+            g_streams.erase(it);
+            if (auto sink = nxrt::audio::sink()) sink->close();
         }
-        delete s;
+    }
+    if (event) {
+        const uint64_t destroy = nxrt::nxmodule_find_export("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+        call(c, destroy, 1, &event);
     }
     c->x[0] = 0;
 }
 
 void start_stream(Ctx* c) {
-    Stream* s = of(c->x[0]);
+    std::lock_guard lk(g_mu);
+    Stream* s = find_locked(c->x[0]);
     if (s) s->state = 2;
     c->x[0] = 0;
 }
 void stop_stream(Ctx* c) {
-    Stream* s = of(c->x[0]);
+    std::lock_guard lk(g_mu);
+    Stream* s = find_locked(c->x[0]);
     if (s) s->state = 1;
     c->x[0] = 0;
 }
@@ -161,11 +160,13 @@ void purge_stream(Ctx* c) {
     c->x[0] = 0;
 }
 void stream_state(Ctx* c) {
-    Stream* s = of(c->x[0]);
+    std::lock_guard lk(g_mu);
+    Stream* s = find_locked(c->x[0]);
     c->x[0] = s ? static_cast<uint64_t>(s->state) : 0;
 }
 void stream_free(Ctx* c) {
-    Stream* s = of(c->x[0]);
+    std::lock_guard lk(g_mu);
+    Stream* s = find_locked(c->x[0]);
     uint32_t queued = 0;
     if (auto sink = nxrt::audio::sink()) queued = sink->queued_frames();
     c->x[0] = s && s->cap > static_cast<int>(queued) ? static_cast<uint64_t>(s->cap - static_cast<int>(queued)) : 0;
@@ -177,7 +178,8 @@ void stats(Ctx* c) {   // (g, b): zero the statistics struct
 }
 
 void write_stream(Ctx* c) {   // (g, void* data, int frames)
-    Stream* s = of(c->x[0]);
+    std::lock_guard lk(g_mu);
+    Stream* s = find_locked(c->x[0]);
     const uint64_t data = c->x[1];
     const int frames = static_cast<int>(c->x[2]);
     if (!s || frames <= 0 || !data) { c->x[0] = 0; return; }
@@ -199,45 +201,34 @@ void write_stream(Ctx* c) {   // (g, void* data, int frames)
         wrote = sink->write(s->pcm.data(), static_cast<uint32_t>(frames));
         queued = sink->queued_frames();
     }
-    if (wrote > 0) {
-        std::lock_guard lk(g_mu);
-        if (Stream* cur = g_streams.count(c->x[0]) ? g_streams[c->x[0]] : nullptr) {
-            if (queued > cur->last_queued) cur->last_queued = queued;
-        }
-    }
+    if (wrote && queued > s->last_queued) s->last_queued = queued;
     c->x[0] = wrote;
 }
 
 // Signals every stream's event whenever the sink has played some of what it holds. 5 ms is well under the 40 ms a 1920-frame
 // buffer lasts at 48 kHz, so a waiting game wakes before its audio runs dry.
-void watch_loop() {
-    for (;;) {
+void watch_loop(const std::atomic<bool>& stop) {
+    while (!stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        uint32_t queued = 0;
-        if (auto sink = nxrt::audio::sink()) queued = sink->queued_frames();
-        std::vector<uint64_t> wake;
-        {
-            std::lock_guard lk(g_mu);
-            if (g_streams.empty()) continue;
-            for (auto& [g, s] : g_streams) {
-                if (!s->event || s->state != 2) continue;
-                if (queued > s->last_queued) {
-                    s->last_queued = queued;
-                } else if (queued < s->last_queued) {
-                    s->last_queued = queued;
-                    wake.push_back(s->event);
-                } else if (queued == 0) {
-                    wake.push_back(s->event);   // nothing left: there is room for everything the game writes
-                }
-            }
+        std::lock_guard lk(g_mu);
+        if (g_streams.empty()) continue;
+        auto sink = nxrt::audio::sink();
+        const uint32_t queued = sink ? sink->queued_frames() : 0;
+        for (auto& [guest, stream] : g_streams) {
+            if (!stream.event || stream.state != 2) continue;
+            if (!queued || queued < stream.last_queued) signal_event(stream.event);
+            stream.last_queued = queued;
         }
-        for (uint64_t ev : wake) signal_event(ev);
     }
 }
 
 void watch_start() {
-    static std::once_flag once;
-    std::call_once(once, [] { std::thread(watch_loop).detach(); });
+    struct Watcher {
+        std::atomic<bool> stop{false};
+        std::thread thread{[this] { watch_loop(stop); }};
+        ~Watcher() { stop = true; thread.join(); }
+    };
+    static Watcher watcher;
 }
 uint64_t sym(const char* name) { return nxrt::nxmodule_find_export(name); }
 

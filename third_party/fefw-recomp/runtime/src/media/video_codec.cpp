@@ -28,7 +28,10 @@
 // Fences of a decoder complete in sequence order, so "done" is sequence <= the decoder's last completed sequence; any handle that is not
 // one of ours counts as reached (nxrt has no GPU syncpoints: NVN runs on the host).
 #include "nxrt/diag.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include <condition_variable>
 #include <fstream>
 
 #include <algorithm>
@@ -37,6 +40,8 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
+#include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -56,6 +61,7 @@
 #include "nxrt/log.h"
 #include "nxrt/module.h"
 #include "nxrt/video_codec.h"
+#include "film_state.h"
 #include "nv12_convert.h"
 #include "video_nvdec.h"
 #include "video_ffmpeg.h"
@@ -84,6 +90,24 @@ void movie_adec_video_advanced(); // movie_adec.cpp: wake any decoder waiting on
 #endif
 
 namespace nxrt::media {
+
+namespace {
+#ifdef _WIN32
+std::atomic<MovieTextureWrite> texture_write_callback{nxrt::nvn::be::textures_cpu_wrote};
+std::atomic<MovieBegin> film_begin_callback{nxrt::nvn::be::film_texture_begin_film};
+#else
+std::atomic<MovieTextureWrite> texture_write_callback{};
+std::atomic<MovieBegin> film_begin_callback{};
+#endif
+void notify_texture_write(const void* data, uint64_t size) {
+    if (auto notify = texture_write_callback.load()) notify(data, size);
+}
+}
+
+void set_movie_texture_callbacks(MovieTextureWrite write, MovieBegin begin) {
+    texture_write_callback.store(write);
+    film_begin_callback.store(begin);
+}
 
 #if NXRT_HAVE_LIBVPX || NXRT_HAVE_DAV1D
 namespace {
@@ -119,6 +143,7 @@ constexpr size_t kBacklog = 1;   // decoded pictures waiting for a buffer before
 
 bool g_log = false;
 int g_threads = 4;
+#ifdef _WIN32
 thread_local bool t_on_worker = false;   // the decode worker: the only thread allowed to take a hardware decoder
 bool g_hwdec = true;   // [media] hwdec: hardware decoding through FFmpeg's hwaccel (video_ffmpeg.cpp)
 // [media] hwdec_nvdec (off by default): our own nvcuvid backend (video_nvdec.cpp). The driver's parser rejects one temporal
@@ -126,6 +151,7 @@ bool g_hwdec = true;   // [media] hwdec: hardware decoding through FFmpeg's hwac
 // kills the process, so it must never be what a player falls into after FFmpeg's hwaccel declines. Kept behind a switch for
 // whoever works out the framing the driver wants.
 bool g_nvdec = false;
+#endif
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> s_created{0}, s_destroyed{0}, s_packets{0}, s_decoded{0}, s_delivered{0}, s_read{0}, s_errors{0};
 std::mutex g_err_mu;
@@ -226,27 +252,7 @@ bool film_trace_on() {
 std::atomic<int> g_signals_owed{0};   // signals the decoder workers owe; svc.cpp drains them on any guest call
 // True between CreateDecoder and Finalize: lets the NVN side log the textures that appear while a film is running, with their
 // storage addresses, so the frame buffer the client reads into can be matched against them (2026-11-21).
-std::atomic<bool> g_film_active{false};
 
-// The guest buffers the client has read a picture into. The movie library puts them into a texture with a GPU copy, not a CPU
-// upload (no 4K texture is ever uploaded during a film), so the copy is where the frame either reaches the screen or does not.
-struct FilmRange {
-    uint64_t addr = 0;
-    uint64_t size = 0;
-};
-std::mutex g_film_range_mu;
-FilmRange g_film_ranges[16];
-int g_film_range_n = 0;
-
-void film_range_note(uint64_t addr, uint64_t size) {
-    if (!addr || size < 4096) return;
-    std::lock_guard<std::mutex> lk(g_film_range_mu);
-    for (int i = 0; i < g_film_range_n; ++i)
-        if (g_film_ranges[i].addr == addr) return;
-    if (g_film_range_n < 16) g_film_ranges[g_film_range_n++] = FilmRange{addr, size};
-}
-
-// True when [addr, addr+size) overlaps a buffer a film frame was read into.
 
 void film_state_tick();   // defined after the decoder registry
 void film_trace(const char* what, unsigned long long a = 0, unsigned long long b = 0, unsigned long long c = 0) {
@@ -294,12 +300,14 @@ struct Pending {
 };
 struct Decoder {
     ~Decoder();
+#ifdef _WIN32
     // NVDEC: the GPU's own decoder when the GPU is NVIDIA (video_nvdec.cpp). Null while the CPU path decodes or when the
     // hardware path is off or unavailable; every failure falls back to libvpx/dav1d for the rest of the stream.
     NvDec* nv = nullptr;
     bool nv_tried = false;
     FfDec* ff = nullptr;      // FFmpeg's libavcodec + D3D11VA: the path the emulators use
     bool ff_tried = false;
+#endif
     uint32_t id = 0;
     int codec = 9;   // 8 VP8, 9 VP9, 10 AV1 (dav1d; the SDK 3.0.1 movie library decodes AV1)
     std::mutex mu;
@@ -632,9 +640,6 @@ void after_change(::Ctx* c, Decoder& d, bool fences) {
 
 }  // namespace
 
-// See the note above g_film_ranges: true when [addr, addr+size) overlaps a buffer a film frame was read into. Outside the
-// anonymous namespace so the NVN copy path can ask (api_cmd_work.cpp).
-bool media_film_active() { return g_film_active.load(std::memory_order_relaxed); }
 int64_t media_film_video_pts() { return g_film_video_pts.load(std::memory_order_relaxed); }
 
 bool media_decoder_has_backlog() {
@@ -683,16 +688,6 @@ void media_dump_state(const char* why) {
     }
 }
 
-bool media_film_range_hit(uint64_t addr, uint64_t size) {
-    if (!addr || !size) return false;
-    std::lock_guard<std::mutex> lk(g_film_range_mu);
-    for (int i = 0; i < g_film_range_n; ++i) {
-        const FilmRange& r = g_film_ranges[i];
-        if (addr < r.addr + r.size && r.addr < addr + size) return true;
-    }
-    return false;
-}
-
 // Delivers signals the decoder workers owe (see g_signals_owed). Called from the SVC dispatcher with the calling guest thread's
 // context, which is the only place a guest event may be signalled.
 void media_drain_signals(::Ctx* c) {
@@ -735,6 +730,7 @@ void media_drain_signals(::Ctx* c) {
 
 namespace {
 void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std::vector<Picture>& out) {
+#ifdef _WIN32
     // [media] hwdec (default on): let the GPU's decoder do VP8/VP9/AV1 when it is an NVIDIA one. It decodes 4K AV1 far
     // faster than dav1d on the CPU, which is what the DLC openings need to play in real time (2026-11-20).
     // Hardware decoding only on the worker thread: a decode in the player's own submit call blocks the player - the
@@ -810,6 +806,7 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             d.nv = nullptr;
         }
     }
+#endif
 #if NXRT_HAVE_DAV1D
     if (d.codec == 10) {   // AV1 (nn::codec's Av1DecoderType): the SDK 3.0.1 movie library's video path
         auto drain_dav1d = [&] {
@@ -1029,8 +1026,8 @@ void read_nv12(::Ctx* c) {
     // built over these buffers is what reaches the screen. A write through this pointer comes from the host, not from the
     // guest's own store, so the texture write-watch never records it and the overlay keeps showing the first frame. Mark the
     // range the way the runtime does after its own CPU writes (2026-11-21).
-    nxrt::nvn::be::textures_cpu_wrote(ydst, static_cast<uint64_t>(h) * ystride);
-    if (uvdst) nxrt::nvn::be::textures_cpu_wrote(uvdst, static_cast<uint64_t>(h / 2) * uvstride);
+    notify_texture_write(ydst, static_cast<uint64_t>(h) * ystride);
+    if (uvdst) notify_texture_write(uvdst, static_cast<uint64_t>(h / 2) * uvstride);
     if (g_log) {
         static std::atomic<uint32_t> stat_n{0};
         if (stat_n.fetch_add(1, std::memory_order_relaxed) < 4 && p && !p->imgs.empty() && !nv12.empty()) {
@@ -1076,7 +1073,7 @@ void read_rgba(::Ctx* c) {   // BT.709 limited range
         }
     }
     // As in read_nv12: a host-side write must be announced or the texture over this buffer is never uploaded again.
-    if (dst) nxrt::nvn::be::textures_cpu_wrote(dst, static_cast<uint64_t>(h) * stride);
+    if (dst) notify_texture_write(dst, static_cast<uint64_t>(h) * stride);
     RET(0);
 }
 void read_rgba_hdr(::Ctx* c) {   // same pixels as Rgba; the transfer function is applied by the player's shader
@@ -1104,9 +1101,9 @@ void calc_work(::Ctx* c) {   // Calculate*DecoderWorkBuffer(size*, align*, ...)
 }
 void create_decoder(::Ctx* c, int codec, uint32_t w, uint32_t h) {
     const uint64_t g = A(0);
-    g_film_active.store(true, std::memory_order_relaxed);
+    set_film_active(true);
     player_trace_new_film();   // each film gets its own budget of stall dumps (movie_trace.cpp)
-    nxrt::nvn::be::film_texture_begin_film();   // and its own set of 4K textures to watch (nvn_texture_registry.cpp)
+    if (auto begin = film_begin_callback.load()) begin();   // and its own set of 4K textures to watch (nvn_texture_registry.cpp)
     auto d = std::make_shared<Decoder>();
     d->codec = codec;
     {
@@ -1175,17 +1172,21 @@ void finalize_decoder(::Ctx* c) {
 #if NXRT_HAVE_DAV1D
             av1_close(*d);
 #endif
+#ifdef _WIN32
             if (d->nv) { nvdec_destroy(d->nv); d->nv = nullptr; }
             if (d->ff) { ffdec_destroy(d->ff); d->ff = nullptr; }
+#endif
         }
         if (!d->film_end_signaled) {
             d->film_end_signaled = true;
             movie_adec_film_end();
+#ifdef _WIN32
             hitch_note_film_end();
+#endif
         }
         if (no_live_decoders) {
             g_film_video_pts.store(0, std::memory_order_relaxed);
-            g_film_active.store(false, std::memory_order_relaxed);
+            set_film_active(false);
         }
         NXLOG_I("vcodec", "decoder %u finalized after %llu pictures", d->id, (unsigned long long)d->pictures);
         s_destroyed++;
@@ -1349,7 +1350,9 @@ void decode_one(Decoder& d) {
             d.eos_pending = true;
             NXLOG_I("vcodec", "decoder %u: end of stream after %llu pictures (%zu still queued)", d.id,
                     (unsigned long long)d.pictures, d.pending.size());
+#ifdef _WIN32
             hitch_note_film_end();   // the hitch summaries say how long ago this was, so a slow stretch after a cutscene is visible
+#endif
         }
         if (out.empty()) {
             if (is_eos) {
@@ -1376,6 +1379,7 @@ void decode_one(Decoder& d) {
 // adding to them. It only fills ready: fences are completed on the guest thread (Assign in Acquire / Submit), which is the only
 // place a guest event may be signalled.
 void worker_loop(Decoder& d) {
+#ifdef _WIN32
     t_on_worker = true;
     // The film starts while the game is still loading, and the player's own thread is what loses the CPU then (frames every
     // 2-8 s for the first ~20 s). Keeping the decoders off its way is right for the steady state - but not for the FIRST
@@ -1384,6 +1388,7 @@ void worker_loop(Decoder& d) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     if (g_hwdec) ffdec_prewarm();
     bool lowered = false;
+#endif
     std::unique_lock<std::mutex> lk(d.mu);
     const auto born = std::chrono::steady_clock::now();
     for (;;) {
@@ -1414,10 +1419,12 @@ void worker_loop(Decoder& d) {
         lk.unlock();
         decode_one(d);
         lk.lock();
+#ifdef _WIN32
         if (!lowered && !d.ready.empty()) {
             lowered = true;   // the first picture exists: from here on the worker stays out of the player's way
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
+#endif
         // Pictures go into the buffers waiting in "pend" at once: the client polls those sync handles, so a picture that
         // only moved on the next guest call would look like a stalled film.
         assign(d);
@@ -1430,8 +1437,10 @@ Decoder::~Decoder() {
     }
     cv.notify_all();
     if (worker.joinable()) worker.join();
+#ifdef _WIN32
     if (nv) nvdec_destroy(nv);
     if (ff) ffdec_destroy(ff);
+#endif
 }
 // The body shared by the two Submit*DecoderInputBuffer shapes: SDK 3.0.1's AV1 one has no size_t* out parameter, the VP8 / VP9 one
 // has it first.
@@ -1567,13 +1576,11 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
     if (auto d = dec_of(A(0))) {
         size_t n_pend = 0, n_fifo = 0;
         uint64_t gen = 0;
-        bool had_eos = false;   // the client is giving back the end-of-stream output without acting on it
         {
             std::lock_guard<std::mutex> lk(d->mu);
             const uint32_t i = static_cast<uint32_t>(A(1));
             if (i < d->slot.size() && d->slot[i].reg) {
                 Decoder::Slot& s = d->slot[i];
-                had_eos = s.eos;
                 s.gen++;                 // the next picture written here signals this generation
                 s.filled = false;
                 if (d->pend.size() < 32) d->pend.push_back(i);
@@ -1591,25 +1598,6 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
             if (k < 32)
                 NXLOG_I("vcodec", "release #%u: decoder %u index %u gen %llu -> pend %zu fifo %zu", k, d->id,
                         static_cast<uint32_t>(A(1)), static_cast<unsigned long long>(gen), n_pend, n_fifo);
-        }
-        // If this is the end-of-stream output coming back, the client did not treat it as the end: say so with its caller, and
-        // write down where the player's threads are. Without the stack this reads as "the film ended and the player ignored
-        // it", which says nothing about what the player is waiting for (measured on a 4060 Laptop, 2026-11-22: the second
-        // film's end was delivered and released, then the player sent message 1 nine times and stopped).
-        if (had_eos) {
-            static std::atomic<uint32_t> n_unhandled{0};
-            NXLOG_W("vcodec", "decoder %u: the client released the end-of-stream buffer %u without acting on it, lr 0x%llx", d->id,
-                    static_cast<uint32_t>(A(1)), (unsigned long long)c->x[30]);
-            if (n_unhandled.fetch_add(1, std::memory_order_relaxed) < 4) {
-                media_dump_state("eos-unhandled");
-                const std::string dump = nxrt::diag_thread_dump();
-                std::ofstream f("eos_unhandled.txt", std::ios::binary | std::ios::trunc);
-                if (f) {
-                    f << "end of stream released unhandled by decoder " << d->id << ", lr 0x" << std::hex
-                      << static_cast<unsigned long long>(c->x[30]) << std::dec << "\n" << dump;
-                }
-                NXLOG_W("vcodec", "eos_unhandled.txt written (%zu bytes)", dump.size());
-            }
         }
     }
     RET(0);
@@ -1958,8 +1946,10 @@ bool install_video_codec_hle() {
     // single 3840x2160 frame stops splitting usefully. Half the cores, at least 4, at most 8.
     const int64_t def_threads = std::min<int64_t>(8, std::max<int64_t>(4, static_cast<int64_t>(std::thread::hardware_concurrency()) / 2));
     g_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("media", "video_decoder_threads", def_threads), 1, 16));
+#ifdef _WIN32
     g_hwdec = config_get_bool("media", "hwdec", true);
     g_nvdec = config_get_bool("media", "hwdec_nvdec", false);
+#endif
     // ffdec_prewarm() is deferred to worker_loop when the first movie decoder is created: running av_hwdevice_ctx_create(VULKAN)
     // on a detached thread at t=0.001s raced the main thread's gfx::Device::create() inside amdvlk64.dll on RX 9070 XT (#42).
         // Diagnostic: the player drops a frame whose timestamp is more than a frame or so behind its own movie clock, and a software 4K

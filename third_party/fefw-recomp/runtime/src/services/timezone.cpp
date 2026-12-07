@@ -17,6 +17,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #endif
 
 namespace nxrt::services::tz {
@@ -341,7 +346,8 @@ int64_t resolve_systemtime(const SYSTEMTIME& st, int year) {
 
 // Builds the rule from the host's dynamic zone: for each year 1970..2037 the DST transitions of GetTimeZoneInformationForYear.
 // Returns false when anything cannot be read or does not fit a rule.
-bool build_host_rule(RuleImage& img, std::string& name) {
+bool host_transitions(std::string& name, std::vector<HostType>& types,
+                      std::vector<HostTransition>& trans, int& default_ty) {
     DYNAMIC_TIME_ZONE_INFORMATION dtzi{};
     if (GetDynamicTimeZoneInformation(&dtzi) == TIME_ZONE_ID_INVALID) return false;
     const std::string key = wide_to_utf8(dtzi.TimeZoneKeyName);
@@ -354,8 +360,6 @@ bool build_host_rule(RuleImage& img, std::string& name) {
         return isdst ? map->dst_abbr : map->std_abbr;
     };
 
-    std::vector<HostType> types;
-    std::vector<HostTransition> trans;
     int std_1970 = -1;
     for (int year = 1970; year <= 2037; ++year) {
         TIME_ZONE_INFORMATION tzi{};
@@ -377,7 +381,71 @@ bool build_host_rule(RuleImage& img, std::string& name) {
     std::sort(trans.begin(), trans.end(), [](const HostTransition& a, const HostTransition& b) { return a.at < b.at; });
 
     // The type in effect before the first transition is the table's default; it must be type 0.
-    const int default_ty = trans.empty() ? std_1970 : trans[0].before;
+    default_ty = trans.empty() ? std_1970 : trans[0].before;
+    return true;
+}
+#else
+std::string host_zone_name() {
+    std::string name;
+    if (const char* tz = std::getenv("TZ")) {
+        name = *tz == ':' ? tz + 1 : tz;
+        if (name.empty()) return "UTC";
+    } else {
+        std::error_code ec;
+        name = std::filesystem::read_symlink("/etc/localtime", ec).string();
+        if (ec) {
+            // Some Linux installations copy /etc/localtime instead of symlinking it.
+            std::ifstream zone("/etc/timezone");
+            std::getline(zone, name);
+        }
+    }
+    constexpr char prefix[] = "zoneinfo/";
+    const auto start = name.rfind(prefix);
+    if (start != std::string::npos) name.erase(0, start + sizeof(prefix) - 1);
+    return name.empty() ? "localtime" : name;
+}
+
+int host_type_at(std::vector<HostType>& types, int64_t posix) {
+    const time_t timestamp = static_cast<time_t>(posix);
+    std::tm local{};
+    if (!localtime_r(&timestamp, &local) || !local.tm_zone) return -1;
+    return find_or_add(types, static_cast<int32_t>(local.tm_gmtoff), local.tm_isdst > 0, local.tm_zone);
+}
+
+bool host_transitions(std::string& name, std::vector<HostType>& types,
+                      std::vector<HostTransition>& trans, int& default_ty) {
+    tzset();
+    name = host_zone_name();
+    default_ty = host_type_at(types, 0);
+    if (default_ty < 0) return false;
+    // Sample the host IANA rules daily from 1970 through 2099. When the type changes,
+    // locate the exact transition second for the guest's own calendar conversions.
+    const int64_t end = days_from_civil(2100, 1, 1) * kSecondsPerDay;
+    int previous = default_ty;
+    for (int64_t day = kSecondsPerDay; day <= end; day += kSecondsPerDay) {
+        const int current = host_type_at(types, day);
+        if (current < 0) return false;
+        if (current == previous) continue;
+        int64_t low = day - kSecondsPerDay, high = day;
+        while (high - low > 1) {
+            const int64_t mid = low + (high - low) / 2;
+            const int type = host_type_at(types, mid);
+            if (type < 0) return false;
+            if (type == previous) low = mid;
+            else high = mid;
+        }
+        trans.push_back({high, previous, current});
+        previous = current;
+    }
+    return true;
+}
+#endif
+
+bool build_host_rule(RuleImage& img, std::string& name) {
+    std::vector<HostType> types;
+    std::vector<HostTransition> trans;
+    int default_ty;
+    if (!host_transitions(name, types, trans, default_ty)) return false;
     if (types.size() > static_cast<size_t>(kMaxTypes)) return false;
     auto remap = [&](int i) {
         if (i == 0) return default_ty;
@@ -435,7 +503,6 @@ bool build_host_rule(RuleImage& img, std::string& name) {
     img.defaulttype = 0;
     return valid_rule(img);
 }
-#endif
 
 }  // namespace
 
@@ -453,7 +520,6 @@ void make_utc_rule(uint8_t* out) {
 }
 
 bool make_host_rule(uint8_t* out, std::string* name_out) {
-#ifdef _WIN32
     auto img = std::make_unique<RuleImage>();
     std::string name;
     if (build_host_rule(*img, name)) {
@@ -461,7 +527,6 @@ bool make_host_rule(uint8_t* out, std::string* name_out) {
         if (name_out) *name_out = name;
         return true;
     }
-#endif
     make_utc_rule(out);
     if (name_out) *name_out = "UTC";
     return false;

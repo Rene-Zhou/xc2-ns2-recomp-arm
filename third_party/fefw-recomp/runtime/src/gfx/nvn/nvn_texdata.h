@@ -66,7 +66,7 @@ VkFormat cache_entry_format(const Texture& t);
 // Texture content override (nxrt/tex_override.h). apply: when a hook is set and it answers for the texture, replaces bc7 (the tight
 // linear BC7 blocks of the w x h texture) with the encoded answer.
 bool texture_override_active();
-bool texture_override_apply(const Texture& t, uint32_t w, uint32_t h, std::vector<uint8_t>& bc7);
+bool texture_override_apply(const Texture& t, const uint8_t* src, uint32_t w, uint32_t h, std::vector<uint8_t>& bc7);
 
 // Texture pixel edit (nxrt/tex_edit.h; nvn_tex_edit.cpp). prepare_texture asks match for 2D ASTC textures it transcodes or decodes; for a
 // non-zero id it serves the kept data of (id, generation, format) or makes it (decode, the host's edit per level, encode at tex_edit_quality)

@@ -11,12 +11,13 @@
 #include <span>
 #include <thread>
 #include <vector>
-#include <windows.h>
 
 #include "svc_test_util.h"
 
 #include "nxrt/config.h"
+#ifdef _WIN32
 #include "../src/services/amiibo.h"
+#endif
 
 NXTEST_GROUP(svc_misc)
 
@@ -31,8 +32,8 @@ NXTEST(misc_csrng_generates_bytes) {
     nxsvc::Env env;
     nxsvc::Session s = nxsvc::connect("csrng");
     REQUIRE(s.valid());
-    uint8_t a[32] = {};
-    uint8_t b[32] = {};
+    auto& a = nxsvc::guest_array<32>();
+    auto& b = nxsvc::guest_array<32>();
     // IRandomInterface::GenerateRandomBytes (cmd 0) takes one output buffer.
     nxsvc::Reply r1 = s.call(0, nxsvc::Args().buf_b(a, sizeof a));
     CHECK(r1.ok());
@@ -129,9 +130,7 @@ NXTEST(misc_aoc_base_id_and_empty_list) {
 NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
     nxsvc::Env env;
     config_clear();
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_aoc_98_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "nxrt_aoc_98_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
@@ -148,7 +147,7 @@ NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
     REQUIRE(cnt.ok());
     CHECK_EQ(cnt.get<int32_t>(0), 2);
 
-    uint32_t listed[8]{};
+    auto& listed = nxsvc::guest_array<8, uint32_t>();
     nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).buf_b(listed, sizeof listed));
     REQUIRE(lst.ok());
     CHECK_EQ(lst.get<int32_t>(0), 2);
@@ -163,16 +162,16 @@ NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
 NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
     nxsvc::Env env;
     config_clear();
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_aoc_unicode_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "nxrt_aoc_unicode_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
     // Non-ASCII folder name and an unpaired surrogate UTF-16 folder name (issue #25).
-    std::filesystem::create_directories(dir / L"\u4e2d\u6587\u76ee\u5f55", ec);
+    std::filesystem::create_directories(dir / u8"\u4e2d\u6587\u76ee\u5f55", ec);
+#ifdef _WIN32
     const std::wstring bad_utf16 = std::wstring(L"dlc_") + static_cast<wchar_t>(0xD800) + L"_folder";
     std::filesystem::create_directories(dir / bad_utf16, ec);
+#endif
     config_set("process", "program_id", "0x0100E95004038000");
     config_set("aoc", "dir", dir.string().c_str());
     config_set("aoc", "list", "1");
@@ -180,7 +179,7 @@ NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
 
     nxsvc::Session s = nxsvc::connect("aoc:u");
     REQUIRE(s.valid());
-    uint32_t listed[8]{};
+    auto& listed = nxsvc::guest_array<8, uint32_t>();
     nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).buf_b(listed, sizeof listed));
     REQUIRE(lst.ok());
     CHECK_EQ(lst.get<int32_t>(0), 1);
@@ -198,18 +197,17 @@ NXTEST(misc_caps_album_is_empty) {
     // SetShimLibraryVersion (cmd 32): u64 version, u64 AppletResourceUserId, PID-descriptor.
     CHECK(s.call(32, nxsvc::Args().with_pid().u64(1).u64(0)).ok());
     // GetAlbumFileList3AaeAruid (cmd 142): PID-descriptor, u16 content type, u64 start, u64 end, u64 aruid; output buffer, count u64.
-    uint8_t out[0x60];
+    auto& out = nxsvc::guest_array<0x60>();
     std::memset(out, 0xEE, sizeof out);
     nxsvc::Reply list = s.call(142, nxsvc::Args().with_pid().u16(0).align(8).u64(0).u64(0).u64(0).buf_b(out, sizeof out));
     REQUIRE(list.ok());
     CHECK_EQ(list.get<uint64_t>(0), 0u);
 }
 
+#ifdef _WIN32
 NXTEST(misc_caps_su_saves_png) {
     nxsvc::Env env;
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_album_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "nxrt_album_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     config_set("album", "dir", dir.string().c_str());
@@ -219,7 +217,7 @@ NXTEST(misc_caps_su_saves_png) {
     // option, u64 aruid; buffer 0 the 0x404-byte ApplicationData, buffer 1 the RGBA8 image.
     std::vector<uint8_t> img(1280 * 720 * 4, 0x80);
     std::vector<uint8_t> app(0x404, 0);
-    nxsvc::Reply r = s.call(205, nxsvc::Args().u32(0).pad(0x3C).u32(0).align(8).u64(0).buf_a(app.data(), app.size()).buf_a(img.data(), img.size()));
+    nxsvc::Reply r = s.call(205, nxsvc::Args().u32(0).pad(0x3C).u32(0).align(8).u64(0).send_bytes(app.data(), app.size()).send_bytes(img.data(), img.size()));
     REQUIRE(r.ok());
     // ApplicationAlbumEntry: u64 file size first, the last byte 1.
     CHECK(r.get<uint64_t>(0) > 0);
@@ -231,6 +229,8 @@ NXTEST(misc_caps_su_saves_png) {
     std::filesystem::remove_all(dir, ec);
     config_clear();
 }
+
+#endif
 
 NXTEST(misc_mii_empty_database) {
     nxsvc::Env env;
@@ -267,7 +267,7 @@ NXTEST(misc_nfc_user_no_device) {
     REQUIRE(st.ok());
     CHECK_EQ(st.get<uint32_t>(0), 0u);
     // ListDevices (cmd 404): output array of device handles, s32 count = 0.
-    uint8_t arr[0x40];
+    auto& arr = nxsvc::guest_array<0x40>();
     std::memset(arr, 0xEE, sizeof arr);
     nxsvc::Reply list = u.call(404, nxsvc::Args().buf_b(arr, sizeof arr));
     REQUIRE(list.ok());
@@ -282,7 +282,7 @@ NXTEST(misc_nfp_user_no_device) {
     REQUIRE(user.ok());
     nxsvc::Session u = s.sub(user);
     REQUIRE(u.valid());
-    uint8_t arr[0x40];
+    auto& arr = nxsvc::guest_array<0x40>();
     nxsvc::Reply list = u.call(2, nxsvc::Args().buf_b(arr, sizeof arr));
     REQUIRE(list.ok());
     CHECK_EQ(list.get<int32_t>(0), 0);
@@ -291,6 +291,7 @@ NXTEST(misc_nfp_user_no_device) {
     CHECK(det.result != 0u);
 }
 
+#ifdef _WIN32
 namespace {
 
 namespace amiibo = services::amiibo;
@@ -430,6 +431,8 @@ NXTEST(misc_nfp_scan_mount_unmount) {
     CHECK_EQ(nfp.value(), 0u);
 }
 
+#endif
+
 NXTEST(misc_ectx_accepts_context) {
     nxsvc::Env env;
     nxsvc::Session s = nxsvc::connect("ectx:aw");
@@ -441,7 +444,7 @@ NXTEST(misc_ectx_accepts_context) {
     REQUIRE(r.valid());
     // Complete (cmd 0): s32 result, input buffer of the raw context -> s32 context_descriptor.
     uint8_t raw[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    nxsvc::Reply c = r.call(0, nxsvc::Args().i32(0).buf_a(raw, sizeof raw));
+    nxsvc::Reply c = r.call(0, nxsvc::Args().i32(0).send_bytes(raw, sizeof raw));
     REQUIRE(c.ok());
     CHECK_EQ(c.get<int32_t>(0), 0);
 }

@@ -127,7 +127,7 @@ HostSink& host() {
 // film that kept the queue deep left the game 0 free frames and its audio stopped, and the other way round the film's writes
 // pushed the game's frames out and the film skipped ahead (measured 2026-11-21). Two voices never contend.
 std::shared_ptr<nxrt::audio::AudioSink> own_sink() {
-    std::shared_ptr<nxrt::audio::AudioSink> s = nxrt::audio::make_xaudio2_sink();
+    std::shared_ptr<nxrt::audio::AudioSink> s = nxrt::audio::make_device_sink();
     if (!s) s = std::make_shared<nxrt::audio::NullSink>();
     const std::string wav = nxrt::config_get_str("audio", "wav_dump", "");
     if (!wav.empty()) s = nxrt::audio::make_wav_tee(s, wav);

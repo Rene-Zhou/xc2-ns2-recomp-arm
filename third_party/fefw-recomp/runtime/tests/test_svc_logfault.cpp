@@ -152,7 +152,7 @@ NXTEST(lm_single_packet_all_fields) {
     chunk(chunks, 5, "boot");                           // FunctionName
     chunk(chunks, 6, "Metroid");                        // ModuleName
     std::vector<uint8_t> p = packet(0x3 /* Head | Tail */, 1 /* Info */, chunks);
-    nxsvc::Reply r = logger.call(0, nxsvc::Args().buf_a(p.data(), p.size()));
+    nxsvc::Reply r = logger.call(0, nxsvc::Args().send_bytes(p.data(), p.size()));
     CHECK_EQ(r.result, 0u);
     CHECK_EQ(count_lines(cap, "guestlog"), 1);
     int at = -1;
@@ -183,14 +183,15 @@ NXTEST(lm_head_tail_multi_packet_assembles_text) {
     std::vector<uint8_t> c3;
     chunk(c3, 2, "three");
 
-    nxsvc::Reply r1 = logger.call(0, nxsvc::Args().buf_a(packet(0x1, 2, c1).data(), 0x18 + c1.size()));
+    std::vector<uint8_t> p1 = packet(0x1, 2, c1);
+    nxsvc::Reply r1 = logger.call(0, nxsvc::Args().send_bytes(p1.data(), p1.size()));
     CHECK_EQ(r1.result, 0u);
     CHECK_EQ(count_lines(cap, "guestlog"), 0);   // not complete yet
     std::vector<uint8_t> p2 = packet(0x0, 2, c2);
-    nxsvc::Reply r2 = logger.call(0, nxsvc::Args().buf_a(p2.data(), p2.size()));
+    nxsvc::Reply r2 = logger.call(0, nxsvc::Args().send_bytes(p2.data(), p2.size()));
     CHECK_EQ(r2.result, 0u);
     std::vector<uint8_t> p3 = packet(0x2, 2, c3);
-    nxsvc::Reply r3 = logger.call(0, nxsvc::Args().buf_a(p3.data(), p3.size()));
+    nxsvc::Reply r3 = logger.call(0, nxsvc::Args().send_bytes(p3.data(), p3.size()));
     CHECK_EQ(r3.result, 0u);
     CHECK_EQ(count_lines(cap, "guestlog"), 1);
     int at = -1;
@@ -213,7 +214,7 @@ NXTEST(lm_severity_maps_to_runtime_level) {
         std::vector<uint8_t> c;
         chunk(c, 2, "s" + std::to_string(sev));
         std::vector<uint8_t> p = packet(0x3, sev, c);
-        CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(p.data(), p.size())).result, 0u);
+        CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(p.data(), p.size())).result, 0u);
         int at = -1;
         CHECK_EQ(count_lines(cap, "guestlog: s" + std::to_string(sev), &at), 1);
         if (at >= 0) CHECK(cap.levels[static_cast<size_t>(at)] == want[sev]);
@@ -232,7 +233,7 @@ NXTEST(lm_malformed_packets_answer_success) {
 
     // a) shorter than the 0x18-byte header
     uint8_t shortp[10] = {};
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(shortp, sizeof shortp)).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(shortp, sizeof shortp)).result, 0u);
     CHECK_EQ(count_lines(cap, "shorter than its 0x18-byte header"), 1);
 
     // b) payload size in the header (5) does not match the buffer (0x18 + 3)
@@ -240,26 +241,26 @@ NXTEST(lm_malformed_packets_answer_success) {
     chunk(c, 2, "x");
     std::vector<uint8_t> b = packet(0x3, 1, c);
     b[0x14] = 5;
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(b.data(), b.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(b.data(), b.size())).result, 0u);
     CHECK_EQ(count_lines(cap, "size mismatch"), 1);
 
     // c) a chunk that claims 100 bytes in a 3-byte payload
     std::vector<uint8_t> bad = {2, 100, 'a', 'b', 'c'};
     std::vector<uint8_t> pc = packet(0x3, 1, bad);
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(pc.data(), pc.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(pc.data(), pc.size())).result, 0u);
     CHECK_EQ(count_lines(cap, "malformed log chunk"), 1);
 
     // d) a LEB128 number that never ends (0x82 has the continuation bit, no byte follows)
     std::vector<uint8_t> trunc = {0x82};
     std::vector<uint8_t> pd = packet(0x3, 1, trunc);
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(pd.data(), pd.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(pd.data(), pd.size())).result, 0u);
     CHECK_EQ(count_lines(cap, "malformed log chunk"), 2);
 
     // The logger still works afterwards.
     std::vector<uint8_t> ok;
     chunk(ok, 2, "after");
     std::vector<uint8_t> po = packet(0x3, 1, ok);
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(po.data(), po.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(po.data(), po.size())).result, 0u);
     CHECK_EQ(count_lines(cap, "guestlog: after"), 1);
 }
 
@@ -275,11 +276,11 @@ NXTEST(lm_new_head_discards_unfinished_message) {
     std::vector<uint8_t> c1;
     chunk(c1, 2, "abandoned");
     std::vector<uint8_t> p1 = packet(0x1, 1, c1);      // head without tail
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(p1.data(), p1.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(p1.data(), p1.size())).result, 0u);
     std::vector<uint8_t> c2;
     chunk(c2, 2, "fresh");
     std::vector<uint8_t> p2 = packet(0x3, 1, c2);      // a new complete message
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(p2.data(), p2.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(p2.data(), p2.size())).result, 0u);
     CHECK_EQ(count_lines(cap, "a new message started before the previous one was completed"), 1);
     CHECK_EQ(count_lines(cap, "abandoned"), 0);
     CHECK_EQ(count_lines(cap, "guestlog: fresh"), 1);
@@ -304,7 +305,7 @@ NXTEST(lm_drop_count_thread_and_multibyte_length) {
     c.push_back(0x01);                                           // size 200
     c.insert(c.end(), text.begin(), text.end());
     std::vector<uint8_t> p = packet(0x3, 1, c);
-    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(p.data(), p.size())).result, 0u);
+    CHECK_EQ(logger.call(0, nxsvc::Args().send_bytes(p.data(), p.size())).result, 0u);
     CHECK_EQ(count_lines(cap, "guestlog: " + text + " (thread worker, 3 packets dropped)"), 1);
 }
 
@@ -394,7 +395,7 @@ NXTEST(fatal_policy_and_cpu_context_report) {
     std::memcpy(ctx + 0x240, &count, 4);
     std::memcpy(ctx + 0x130, &s0, 8);
     std::memcpy(ctx + 0x138, &s1, 8);
-    nxsvc::Reply c = fu.call(2, nxsvc::Args().u64(0x201).u32(2).buf_a(ctx, sizeof ctx));
+    nxsvc::Reply c = fu.call(2, nxsvc::Args().u64(0x201).u32(2).send_bytes(ctx, sizeof ctx));
     CHECK_EQ(c.result, 0u);
     const std::string rep = read_file("nxrt_fatal_test2.txt");
     CHECK(rep.find("FatalPolicy: ErrorScreen (2)") != std::string::npos);
@@ -424,7 +425,7 @@ NXTEST(fatal_context_absent_or_short) {
     CHECK(read_file("nxrt_fatal_test3.txt").find("CPU context: (none)") != std::string::npos);
     // A buffer shorter than 0x250 bytes: reported without the context, with a warning.
     uint8_t small[0x100] = {};
-    CHECK_EQ(fu.call(2, nxsvc::Args().u64(0x201).u32(0).buf_a(small, sizeof small)).result, 0u);
+    CHECK_EQ(fu.call(2, nxsvc::Args().u64(0x201).u32(0).send_bytes(small, sizeof small)).result, 0u);
     CHECK_EQ(count_lines(cap, "CPU context buffer is 256 bytes, need 0x250"), 1);
     std::remove("nxrt_fatal_test3.txt");
     config_clear();

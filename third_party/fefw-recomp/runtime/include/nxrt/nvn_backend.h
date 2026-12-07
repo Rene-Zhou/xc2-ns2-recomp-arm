@@ -16,6 +16,8 @@
 
 #include "nxrt/gfx.h"
 
+struct Ctx;
+
 namespace nxrt {
 class FrameLimiter;
 }
@@ -28,6 +30,8 @@ struct BackendDesc {
     FrameLimiter* limiter = nullptr;          // optional: begin_frame() is called before each presented frame
     bool keep_aspect = false;                 // present with letterbox bars instead of stretching to the window
     bool register_entry_points = true;        // false for tests that call the Vulkan layer directly
+    void (*movie_tick)() = nullptr;
+    void (*movie_tick_guest)(::Ctx*) = nullptr;
 };
 
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails

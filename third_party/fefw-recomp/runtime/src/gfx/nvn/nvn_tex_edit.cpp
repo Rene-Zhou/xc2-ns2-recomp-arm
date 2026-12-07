@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture pixel edit hook (nxrt/tex_edit.h): storage of the hooks, the edited data kept in memory, the background rebuild after a change.
 // prepare_texture (nvn_texdata.cpp) does the decode, the host edit and the encode; this file decides when.
-#include <windows.h>
+#include "nvn_texture_memory.h"
+#include "nvn_texture_worker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -70,21 +71,32 @@ bool hooks_copy(gfx::TexEditHooks& h) {
     return true;
 }
 
-// The host's match on the game's storage, under SEH (a page the game unmapped must not take the process down).
+// The match callback can run after a page of the game's storage was unmapped.
 uint64_t match_guarded(const gfx::TexEditHooks& h, const gfx::TexEditReq& r) {
+#ifdef _WIN32
     __try {
         return h.match(r, h.user);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    std::vector<uint8_t> snapshot;
+    gfx::TexEditReq req = r;
+    req.tiled = texture_source(r.tiled, r.tiled_size, snapshot);
+    return req.tiled ? h.match(req, h.user) : 0;
+#endif
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out) {
+#ifdef _WIN32
     __try {
         return prepare_texture(t, caps, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    return prepare_texture(t, caps, out);
+#endif
 }
 
 bool candidate(const Texture& t, void*) {
@@ -157,13 +169,13 @@ void rebuild_once() {
 
 void worker_main() {
     log_set_thread_name("nvn-texedit");
+    lower_texture_worker_priority();
     State& s = S();
     std::unique_lock<std::mutex> lk(s.mu);
     for (;;) {
         s.cv_work.wait(lk, [&] { return s.want_rebuild; });
         s.want_rebuild = false;
         lk.unlock();
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         rebuild_once();
         lk.lock();
     }

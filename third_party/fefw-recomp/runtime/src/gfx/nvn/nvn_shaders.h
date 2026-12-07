@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+namespace nxrt::services::fs { class VFile; }
+
 namespace nxrt::nvn::be {
 
 // ---- hashing ----------------------------------------------------------------------------------------------------
@@ -301,6 +303,10 @@ public:
     // Opens `dir`: reads results.tsv once and indexes its lines by the hash in column 1. False (logged) if results.tsv
     // cannot be read or has no "resources" column. A cache opens once: a second open() returns false.
     bool open(const std::string& dir);
+#ifndef _WIN32
+    // Native prefill: make the recorded stencil sampler available to the offline retyper.
+    bool export_for_sampler_retype(const std::string& hash);
+#endif
     // The stage whose code block is at `code` (guest = host memory) with control section `control`. Hashes the block,
     // loads <hash>.spv on first use and keeps the ShaderInfo for the life of the process (the pointer stays valid).
     // Null if there is no usable .spv (logged once per hash) or the control section is malformed.
@@ -366,7 +372,7 @@ private:
     void pack_prefetch();                                              // own thread
     void preload_done();                                               // the last preload worker as it ends
     void pack_build(size_t missing);                                   // own thread
-    void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
+    std::shared_ptr<services::fs::VFile> pack_file_;                  // set in open(), then read-only
     uint64_t pack_data_end_ = 0;
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
     std::atomic<bool> pack_stop_{false};

@@ -6,7 +6,12 @@
 // buffers. Scene tests build on it (tests/gfx/test_nvn_scene_*.cpp). Nothing here is game data: shaders and textures of the real
 // game are read at run time from work/ (shader_cache/corpus_code and survey/textures), never committed.
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -67,21 +72,34 @@ inline bool real_data_available() {
 
 // Host memory for pools: a pagefile-backed section viewed twice, like the runtime's heap (the back end imports the second view).
 struct HostMem {
+#ifdef _WIN32
     HANDLE section = nullptr;
+#endif
     uint8_t* view = nullptr;
     size_t size = 0;
     bool alloc(size_t n) {
+#ifdef _WIN32
         size = (n + 0xfff) & ~size_t(0xfff);
         section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(size) >> 32), static_cast<DWORD>(size), nullptr);
         if (!section) return false;
         view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size));
+#else
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        size = (n + page - 1) & ~(page - 1);
+        void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        view = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+#endif
         return view != nullptr;
     }
     void release() {
+#ifdef _WIN32
         if (view) UnmapViewOfFile(view);
         if (section) CloseHandle(section);
-        view = nullptr;
         section = nullptr;
+#else
+        if (view) munmap(view, size);
+#endif
+        view = nullptr;
     }
 };
 
@@ -371,6 +389,7 @@ public:
         uint32_t w = 0, h = 0;
         rend->capture_next_frame(px, &w, &h);
         api.nvnQueuePresentTexture(queue.get(), window.get(), idx);
+        finish();  // The present runs on the render thread, which writes the three capture outputs.
         return w == width && h == height && !px->empty();
     }
 

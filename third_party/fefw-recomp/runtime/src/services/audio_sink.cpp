@@ -20,6 +20,9 @@ namespace nxrt::audio {
 namespace {
 std::mutex g_mu;
 std::shared_ptr<AudioSink> g_sink;
+#ifndef _WIN32
+std::atomic<DeviceSinkFactory> g_device_sink_factory{nullptr};
+#endif
 
 std::atomic<float> g_volume{1.0f};
 std::atomic<bool> g_muted{false};
@@ -64,6 +67,17 @@ GaugeHook gauge_queued_frames_low("audio.queued_frames_low", [] { return static_
 
 void NullSink::close() { NXLOG_I("audio", "%s", format_stats(name(), stats()).c_str()); }
 
+#ifndef _WIN32
+void set_device_sink_factory(DeviceSinkFactory factory) {
+    g_device_sink_factory.store(factory, std::memory_order_release);
+}
+
+std::shared_ptr<AudioSink> make_device_sink() {
+    if (const auto factory = g_device_sink_factory.load(std::memory_order_acquire)) return factory();
+    return nullptr;
+}
+#endif
+
 void set_sink(std::shared_ptr<AudioSink> s) {
     std::shared_ptr<AudioSink> old;
     {
@@ -81,18 +95,18 @@ std::shared_ptr<AudioSink> sink() {
         const std::string want = config_get_str("audio", "sink", "auto");
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
-        } else if (want == "xaudio2" || want == "auto") {
-            chosen = make_xaudio2_sink();
+        } else if (want == device_sink_name || want == "auto") {
+            chosen = make_device_sink();
             if (!chosen) {
-                NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
+                NXLOG_W("audio", "%s is unavailable: using the null sink", device_sink_name);
             } else if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
-                NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
+                NXLOG_W("audio", "%s cannot open an output device: using the null sink", device_sink_name);
                 chosen.reset();
             } else {
                 chosen->close();
             }
         } else if (want != "null") {
-            NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
+            NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, %s, paced, null): using the null sink", want.c_str(), device_sink_name);
         }
         if (!chosen) chosen = std::make_shared<NullSink>();
         const std::string wav = config_get_str("audio", "wav_dump", "");

@@ -88,6 +88,7 @@ void check_i420_case(uint32_t src_w, uint32_t src_h, ptrdiff_t sy, ptrdiff_t su,
 
 }  // namespace
 
+#ifdef _WIN32
 NXTEST(hwdec_ladder_keeps_the_known_good_path_first) {
     // NVIDIA keeps Vulkan Video first: that is what ships, and it decoded 4K AV1 on the RTX 4060 laptop we could test
     // (3da072e). CUDA follows as the rescue for the cards where the second Vulkan device takes the process down
@@ -107,6 +108,8 @@ NXTEST(hwdec_ladder_keeps_the_known_good_path_first) {
     CHECK(media::hwdec_ladder(0x0u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
     CHECK(media::hwdec_ladder(0x13B5u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
 }
+
+#endif
 
 NXTEST(i420_to_nv12_matches_scalar_even_and_odd) {
     // Unaligned width with padded strides and odd chroma tail
@@ -177,6 +180,68 @@ NXTEST(finalize_mid_film_joins_worker_and_ends_audio_decoder) {
     CHECK_EQ(r, 0ull);
     CHECK_EQ(acquired, reinterpret_cast<uint64_t>(af0));
     CHECK_EQ(af0[0x10], 1);
+
+    call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {reinterpret_cast<uint64_t>(adec_obj)});
+    game::set_current(saved_info);
+}
+
+// Handover 80 §368: the DLC's second CG froze for 35 s because a burst delivery left two frames in `ready` while the AutoClear
+// output event can hold one signal. The client wakes once per AcquireAudioFrame, so the frame that carries the end flag - the
+// audio track ends about 0.8 s before the picture - was never picked up and AllTracksEndOfStream waited out its timeout.
+// The fix re-signals inside adec_acquire while `ready` still holds a frame; this asserts the wake, not just the delivery.
+NXTEST(adec_resignals_so_the_end_frame_is_not_stranded) {
+    const game::Info* saved_info = &game::info();
+    game::Info sw2 = *saved_info;
+    sw2.platform = game::Platform::Switch2;
+    sw2.movie_video_decoder = true;
+    game::set_current(&sw2);
+
+    CHECK(media::install_video_codec_hle());
+    CHECK(media::install_audio_decoder_hle());
+
+    alignas(16) uint8_t adec_obj[64]{};
+    alignas(16) uint8_t af0[0x40]{}, af1[0x40]{};
+    alignas(16) uint8_t abuf0[0x40]{}, abuf1[0x40]{};
+    std::vector<uint8_t> pcm0(4096, 0), pcm1(4096, 0);
+    uint64_t b0 = reinterpret_cast<uint64_t>(abuf0), b1 = reinterpret_cast<uint64_t>(abuf1);
+    uint64_t d0 = reinterpret_cast<uint64_t>(pcm0.data()), d1 = reinterpret_cast<uint64_t>(pcm1.data());
+    uint64_t c0 = pcm0.size(), c1 = pcm1.size();
+    std::memcpy(af0 + 0x00, &b0, 8);
+    std::memcpy(abuf0 + 0x00, &d0, 8);
+    std::memcpy(abuf0 + 0x08, &c0, 8);
+    std::memcpy(af1 + 0x00, &b1, 8);
+    std::memcpy(abuf1 + 0x00, &d1, 8);
+    std::memcpy(abuf1 + 0x08, &c1, 8);
+
+    uint64_t frame_list[2] = {reinterpret_cast<uint64_t>(af0), reinterpret_cast<uint64_t>(af1)};
+    call_hle("_ZN5movie12AudioDecoder10InitializeEPvmN2nn5movie13MediaMimeTypeENS_24AudioDecoderOutputFormatENS_14AudioCodecModeE",
+             {reinterpret_cast<uint64_t>(adec_obj), 0, 0, 66, 2, 1});
+    call_hle("_ZN5movie12AudioDecoder18RegisterAudioFrameEPPNS_10AudioFrameEi",
+             {reinterpret_cast<uint64_t>(adec_obj), reinterpret_cast<uint64_t>(frame_list), 2});
+
+    // The burst: both frames land in `ready` and the event is signalled once, which is all an AutoClear event can hold.
+    media::adec_test_seed_ready(reinterpret_cast<uint64_t>(adec_obj), 2);
+    CHECK(media::adec_test_take_output_signal(reinterpret_cast<uint64_t>(adec_obj)));
+
+    uint64_t got = 0;
+    int32_t rc_flag = -1;
+    call_hle("_ZN5movie12AudioDecoder17AcquireAudioFrameEPPNS_10AudioFrameEPi",
+             {reinterpret_cast<uint64_t>(adec_obj), reinterpret_cast<uint64_t>(&got), reinterpret_cast<uint64_t>(&rc_flag)});
+    const uint64_t first = got;
+    CHECK(first == reinterpret_cast<uint64_t>(af0) || first == reinterpret_cast<uint64_t>(af1));
+    // The frame still in `ready` is the one the burst left behind: it is the one that carries the end flag when the audio track
+    // ends first, and the one §368 stranded.
+    const uint64_t second = first == reinterpret_cast<uint64_t>(af0) ? reinterpret_cast<uint64_t>(af1) : reinterpret_cast<uint64_t>(af0);
+    *reinterpret_cast<uint8_t*>(second + 0x10) = 1;
+    // Without the re-signal the client never wakes again and the film stalls to its 35 s timeout.
+    CHECK(media::adec_test_take_output_signal(reinterpret_cast<uint64_t>(adec_obj)));
+
+    got = 0;
+    rc_flag = -1;
+    call_hle("_ZN5movie12AudioDecoder17AcquireAudioFrameEPPNS_10AudioFrameEPi",
+             {reinterpret_cast<uint64_t>(adec_obj), reinterpret_cast<uint64_t>(&got), reinterpret_cast<uint64_t>(&rc_flag)});
+    CHECK_EQ(got, second);
+    CHECK_EQ(*reinterpret_cast<uint8_t*>(second + 0x10), 1);
 
     call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {reinterpret_cast<uint64_t>(adec_obj)});
     game::set_current(saved_info);

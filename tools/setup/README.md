@@ -1,6 +1,6 @@
 # tools/setup — the first-run engine
 
-One script that takes a checkout and an empty folder to a playable install. The launcher
+The Windows setup script takes a checkout and an empty folder to a playable install. The launcher
 (`third_party/fefw-recomp/runtime/apps/launcher`) is only the view: it runs this and reads
 `<install>/setup/status.json` back to draw its checklist.
 
@@ -9,7 +9,43 @@ python tools\setup\xc2_setup.py --repo . --install D:\XC2 --nup D:\dumps\xc2.nup
 python tools\setup\xc2_setup.py --repo . --install D:\XC2 --exefs D:\dump\xc2ns301 --romfs D:\dump\romfs
 ```
 
-## The seven steps
+## Arm64 tools package
+
+On native Linux Arm64 or Apple Silicon, use CMake 3.25+, Python 3 and .NET SDK 10.0.403. From the checkout, build an archive and its checksum with:
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+build=$(mktemp -d)
+cmake -S "$repo/tools/shader" -B "$build"
+cmake --build "$build"
+(cd "$build" && cpack -G TGZ)
+```
+
+Extract the archive into an empty directory. The shader translator includes the .NET runtime. The package includes the SDL/Vulkan player sources and CMake project for lifting, linking and installing a seven-module executable from the player's own 3.0.1 ExeFS. See the [Arm64 guide](../../docs/ARM64.md) for the commands.
+
+Installing the player requires Python 3.12, CMake 3.25+, a C++20 compiler, `patch`, pkg-config and the development libraries for dav1d, Vorbis and Ogg. The installed player loads the system codec libraries.
+
+On Linux, provide a Vulkan 1.3 driver, the Vulkan loader and development files for X11 or Wayland. Ubuntu CI uses `pkg-config libdav1d-dev libvorbis-dev libogg-dev` for the codecs, `libvulkan1 mesa-vulkan-drivers` for Vulkan and the following X11 packages:
+
+```bash
+sudo apt-get install libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
+```
+
+For a Wayland build, install your distribution's development files for `wayland-client`, `wayland-egl`, `wayland-cursor`, EGL and xkbcommon, plus `wayland-scanner`. SDL checks for a desktop backend during configuration. For manual headless development builds, pass `-DSDL_UNIX_CONSOLE_BUILD=ON` to CMake.
+
+On macOS, run the following in the terminal used for setup and play:
+
+```bash
+brew install molten-vk vulkan-loader dav1d libvorbis libogg pkgconf
+export VK_DRIVER_FILES="$(brew list molten-vk | awk '/MoltenVK_icd.json$/ {print; exit}')"
+export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix molten-vk)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib"
+```
+
+From the extracted package, run `python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL" --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS"`. This links the input directories, creates a local Python build environment, builds and installs the executable, then prepares its cache. Launch the installed player with `"$XC2_INSTALL/xc2-play"` from any directory. It reads the installed launch settings and shader cache, writes `logs/player.log` and opens an SDL window. Pass `--gfx headless` to run without a window. Setup and play share one installation lock.
+
+The native cache entry point is `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"`. The installation directory supplies `exefs/`, `romfs/bf2.ard` and the locally linked `xc2_boot`. The native runner captures runtime shader blocks, waits for the operator to exit, and translates captured blocks even after an incomplete run. For retail 3.0.1, setup requires a recorded game frame, at least 12,132 indexed archive translations and five translated programs observed in game requests outside that archive. Refreshing translations retains valid shaders stored only in the existing preload pack. In a terminal, Ctrl+C closes the foreground run. Setup records that result separately in `setup/status.json` and retains the archive shaders if prefill cannot finish.
+
+## The seven Windows steps
 
 Each one is skipped when its artifact is already there, so a second run is nearly free.
 

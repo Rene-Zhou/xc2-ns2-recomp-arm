@@ -7,7 +7,10 @@
 #endif
 #include "fs_romfs.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include "fs_volume_host.h"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +33,16 @@
 #include "nxrt/write_watch.h"
 
 namespace nxrt::services::fs {
+#ifndef _WIN32
+namespace romfs_detail {
+// POSIX file APIs accept the UTF-8 bytes used for guest names directly.
+bool to_utf8(const std::filesystem::path::string_type& path, std::string& out) {
+    out = path;
+    return true;
+}
+}  // namespace romfs_detail
+#endif
+
 namespace {
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;     // "no entry" in every link field
@@ -73,7 +86,10 @@ uint64_t bucket_count(uint64_t n) {
     return c;
 }
 
-bool to_utf8(const std::wstring& w, std::string& out) {
+using NativePath = std::filesystem::path::string_type;
+
+#ifdef _WIN32
+bool to_utf8(const NativePath& w, std::string& out) {
     out.clear();
     if (w.empty()) return true;
     const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -82,7 +98,7 @@ bool to_utf8(const std::wstring& w, std::string& out) {
     return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr) == n;
 }
 
-bool to_wide(const std::string& s, std::wstring& out) {
+bool from_utf8(const std::string& s, NativePath& out) {
     out.clear();
     if (s.empty()) return false;
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -92,18 +108,24 @@ bool to_wide(const std::string& s, std::wstring& out) {
 }
 
 // Host paths that may exceed MAX_PATH get the extended-length prefix. The input must already use backslashes.
-std::wstring long_path(std::wstring p) {
+NativePath long_path(NativePath p) {
     std::replace(p.begin(), p.end(), L'/', L'\\');
     if (p.size() < kLongPath || p.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
 }
+#else
+using romfs_detail::to_utf8;
+bool from_utf8(const std::string& text, NativePath& out) { out = text; return !out.empty(); }
+NativePath long_path(NativePath path) { return path; }
+#endif
+
 
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
     std::string name;            // UTF-8; empty for the root
     std::string path;            // image path: "" for the root, "/a/b" otherwise
-    std::wstring host;           // host path to open
+    NativePath host;           // host path to open
     bool is_dir = false;
     bool is_blob = false;
     uint64_t size = 0;           // files only
@@ -117,28 +139,13 @@ struct Node {
     uint64_t data = 0;           // files: offset of the data from the partition start
 };
 
-bool read_whole_host_file(const std::wstring& path, std::vector<uint8_t>& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > (128ll << 20)) {
-        CloseHandle(h);
-        return false;
-    }
-    out.resize(static_cast<size_t>(sz.QuadPart));
-    size_t pos = 0;
-    while (pos < out.size()) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - pos, 1u << 24));
-        DWORD got = 0;
-        if (!ReadFile(h, out.data() + pos, chunk, &got, nullptr) || got == 0) {
-            CloseHandle(h);
-            return false;
-        }
-        pos += got;
-    }
-    CloseHandle(h);
-    return true;
+bool read_whole_host_file(const NativePath& path, std::vector<uint8_t>& out) {
+    auto file = volume_host::open(path, kModeRead, false);
+    int64_t size = 0;
+    if (!file || file->get_size(&size) || size < 0 || size > (128ll << 20)) return false;
+    out.resize(static_cast<size_t>(size));
+    uint64_t got = 0;
+    return file->read(0, out.data(), out.size(), &got) == 0 && got == out.size();
 }
 
 std::string shown(const Node& n) { return n.path.empty() ? std::string("/") : n.path; }
@@ -199,7 +206,7 @@ std::map<std::string, std::vector<std::string>> read_mod_layers(const std::files
     std::error_code ec;
     const std::filesystem::path p = mods_dir / ".mod_layers.tsv";
     if (!std::filesystem::is_regular_file(p, ec)) return out;
-    std::ifstream in(long_path(p), std::ios::binary);
+    std::ifstream in(std::filesystem::path(long_path(p.native())), std::ios::binary);
     if (!in) return out;
     std::string line;
     while (std::getline(in, line)) {
@@ -275,7 +282,7 @@ std::filesystem::path mod_romfs_root(const std::filesystem::path& mod) {
         for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             if (!it->is_directory(ec)) continue;
             std::string tid;
-            if (!to_utf8(it->path().filename().wstring(), tid) || !is_hex16(tid)) continue;
+            if (!to_utf8(it->path().filename().native(), tid) || !is_hex16(tid)) continue;
             const std::filesystem::path cand = dir(it->path() / "romfs");
             if (cand.empty()) continue;
             const std::string low = lower_ascii(tid);
@@ -297,7 +304,7 @@ Node* find_kid(Node& dir, const std::string& name) {
 }
 
 struct LooseModFile {
-    std::wstring path;
+    NativePath path;
     uint64_t size = 0;
     std::string owner;
 };
@@ -310,7 +317,7 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
     std::filesystem::directory_iterator it(host, ec), end;
     for (; !ec && it != end; it.increment(ec)) {
         std::string name;
-        if (!to_utf8(it->path().filename().wstring(), name) || name.empty()) {
+        if (!to_utf8(it->path().filename().native(), name) || name.empty()) {
             NXLOG_W("mods", "mod %s: cannot use a file name under %s", st.name.c_str(), shown(dir).c_str());
             continue;
         }
@@ -331,7 +338,7 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
                 k.name = name;
                 k.path = dir.path + "/" + name;
                 k.is_dir = true;
-                k.host = long_path(it->path().wstring());
+                k.host = long_path(it->path().native());
                 dir.kids.push_back(std::move(k));
                 kid = &dir.kids.back();
             }
@@ -349,7 +356,7 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
             NXLOG_W("mods", "mod %s: cannot read the size of %s", st.name.c_str(), (dir.path + "/" + name).c_str());
             continue;
         }
-        const std::wstring wfile = long_path(it->path().wstring());
+        const NativePath wfile = long_path(it->path().native());
         const std::string full_rel = dir.path + "/" + name;
         if (loose_out) {
             std::string key = lower_ascii(full_rel);
@@ -382,7 +389,7 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
 struct TailSlice {
     enum class Kind : uint8_t { RawFile = 0, StoredXbc1 = 1 };
     Kind kind = Kind::RawFile;
-    std::wstring path;              // <mod>/.ard/append.bin OR loose mod file
+    NativePath path;              // <mod>/.ard/append.bin OR loose mod file
     uint64_t offset = 0;            // relative byte offset within the virtual concatenated tail [0, tail_size)
     uint64_t size = 0;              // virtual byte size served by this slice
     uint64_t raw_size = 0;          // StoredXbc1: uncompressed loose file size
@@ -392,14 +399,14 @@ struct TailSlice {
 };
 
 struct ArhLayer {
-    std::wstring path;    // <mod>/romfs/bf2.arh
+    NativePath path;    // <mod>/romfs/bf2.arh
     uint64_t tail_base = 0;
     bool has_tail = false;
     std::string owner;
 };
 
 struct ModsResult {
-    std::map<std::string, std::wstring> recs;       // lower-case normalized path (forward slashes) -> <mod>/.ard/<name>.rec
+    std::map<std::string, NativePath> recs;       // lower-case normalized path (forward slashes) -> <mod>/.ard/<name>.rec
     std::map<std::string, LooseModFile> loose;      // lower-case normalized romfs path -> loose file (for bf2.ard auto-override)
     std::vector<TailSlice> tails;                   // lowest -> highest priority, concatenated at ard_real_size
     std::vector<ArhLayer> arh_layers;               // lowest -> highest priority bf2.arh overrides
@@ -506,27 +513,26 @@ std::map<std::string, ArhEntryInfo> decode_arh_path_map(const std::vector<uint8_
     return out;
 }
 
-bool compute_file_adler32(const std::wstring& path, uint32_t* out_adler, uint8_t first4[4]) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+bool compute_file_adler32(const NativePath& path, uint32_t* out_adler, uint8_t first4[4]) {
+    auto file = volume_host::open(path, kModeRead, false);
+    if (!file) return false;
     uint32_t s1 = 1, s2 = 0;
     uint8_t buf[65536];
-    DWORD got = 0;
-    bool first = true;
+    int64_t offset = 0;
     std::memset(first4, 0, 4);
-    while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0) {
-        if (first) {
-            std::memcpy(first4, buf, std::min<DWORD>(got, 4));
-            first = false;
-        }
-        for (DWORD i = 0; i < got; ++i) {
+    for (;;) {
+        uint64_t got = 0;
+        if (file->read(offset, buf, sizeof buf, &got)) return false;
+        if (!got) break;
+        if (!offset) std::memcpy(first4, buf, std::min<uint64_t>(got, 4));
+        for (size_t i = 0; i < got; ++i) {
             s1 += buf[i];
             if (s1 >= 65521u) s1 -= 65521u;
             s2 += s1;
             if (s2 >= 65521u) s2 -= 65521u;
         }
+        offset += static_cast<int64_t>(got);
     }
-    CloseHandle(h);
     *out_adler = (s2 << 16) | s1;
     return true;
 }
@@ -542,7 +548,7 @@ std::string normalize_rel_key(std::string rel) {
 
 // Composes multiple mod bf2.arh files over the vanilla bf2.arh so entries repointed into each mod's append.bin
 // are relocated by that mod's tail_base without colliding at +0. Priority runs lowest -> highest (last writer wins).
-bool compose_arh_layers(const std::wstring& vanilla_arh, uint64_t ard_real_size,
+bool compose_arh_layers(const NativePath& vanilla_arh, uint64_t ard_real_size,
                         const std::vector<ArhLayer>& layers, std::vector<uint8_t>& merged) {
     auto get32 = [](const uint8_t* p) -> uint32_t {
         return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -605,7 +611,7 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
     std::vector<std::string> present;
     for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::string name;
-        if (!to_utf8(it->path().filename().wstring(), name)) continue;
+        if (!to_utf8(it->path().filename().native(), name)) continue;
         if (name.empty() || name[0] == '.') continue;  // skip launcher side-files (.mod_layers.tsv, etc.)
         if (std::filesystem::is_directory(it->symlink_status(ec))) present.push_back(name);
     }
@@ -663,10 +669,10 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
                     for (std::filesystem::recursive_directory_iterator it(opt_ard, lec), end; !lec && it != end; it.increment(lec)) {
                         if (!it->is_regular_file(lec)) continue;
                         std::string a_rel;
-                        if (!to_utf8(it->path().lexically_relative(opt_ard).wstring(), a_rel)) continue;
+                        if (!to_utf8(it->path().lexically_relative(opt_ard).native(), a_rel)) continue;
                         if (a_rel.size() < 5 || a_rel.compare(a_rel.size() - 4, 4, ".rec") != 0) continue;
                         a_rel.resize(a_rel.size() - 4);
-                        out.recs[normalize_rel_key(std::move(a_rel))] = long_path(it->path().wstring());
+                        out.recs[normalize_rel_key(std::move(a_rel))] = long_path(it->path().native());
                     }
                 }
             }
@@ -686,10 +692,10 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
                 for (std::filesystem::recursive_directory_iterator it(recs_dir, rec_ec), end; !rec_ec && it != end; it.increment(rec_ec)) {
                     if (!it->is_regular_file(rec_ec)) continue;
                     std::string rel;
-                    if (!to_utf8(it->path().lexically_relative(recs_dir).wstring(), rel)) continue;
+                    if (!to_utf8(it->path().lexically_relative(recs_dir).native(), rel)) continue;
                     if (rel.size() < 5 || rel.compare(rel.size() - 4, 4, ".rec") != 0) continue;
                     rel.resize(rel.size() - 4);
-                    out.recs[normalize_rel_key(std::move(rel))] = long_path(it->path().wstring());
+                    out.recs[normalize_rel_key(std::move(rel))] = long_path(it->path().native());
                 }
                 NXLOG_I("mods", "mods: %s: %zu archive record(s)", name.c_str(), out.recs.size() - before);
                 std::error_code tail_ec;
@@ -701,7 +707,7 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
                         this_has_tail = true;
                         TailSlice sl;
                         sl.kind = TailSlice::Kind::RawFile;
-                        sl.path = long_path(tail.wstring());
+                        sl.path = long_path(tail.native());
                         sl.offset = this_tail_base;
                         sl.size = sz;
                         sl.owner = name;
@@ -715,7 +721,7 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
             std::error_code arh_ec;
             const std::filesystem::path mod_arh = r / "bf2.arh";
             if (std::filesystem::is_regular_file(mod_arh, arh_ec)) {
-                out.arh_layers.push_back(ArhLayer{long_path(mod_arh.wstring()), this_tail_base, this_has_tail, name});
+                out.arh_layers.push_back(ArhLayer{long_path(mod_arh.native()), this_tail_base, this_has_tail, name});
             }
         }
         NXLOG_I("mods", "mods: %s: %u file(s), %u replaced, %u added", name.c_str(), st.files, st.replaced, st.added);
@@ -744,7 +750,7 @@ bool scan(Node& dir, std::string& msg) {
         if (it == end) break;
         const std::filesystem::directory_entry& e = *it;
         std::string name;
-        if (!to_utf8(e.path().filename().wstring(), name) || name.empty() || name.size() > kMaxName) {
+        if (!to_utf8(e.path().filename().native(), name) || name.empty() || name.size() > kMaxName) {
             msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + name;
             return false;
         }
@@ -755,7 +761,7 @@ bool scan(Node& dir, std::string& msg) {
             msg = "path too long for a RomFS (0x300 bytes): " + k.path;
             return false;
         }
-        k.host = long_path(e.path().wstring());
+        k.host = long_path(e.path().native());
         std::error_code sec;
         const std::filesystem::file_status st = e.symlink_status(sec);
         if (sec) {
@@ -854,7 +860,7 @@ struct Segment {
 };
 
 struct FileRec {
-    std::wstring host;
+    NativePath host;
     uint64_t size = 0;
     uint64_t image_off = 0;
     uint64_t src = 0;            // offset of the data in the host file
@@ -872,8 +878,8 @@ struct Layout {
     std::vector<Segment> segs;          // contiguous, covering [0, size)
     std::vector<FileRec> files;         // in data order
     std::map<std::string, uint32_t> by_path;
-    std::map<std::string, std::wstring> ard_recs;   // M2: lower-case name -> <mod>/.ard/<name>.rec
-    std::map<uint64_t, std::pair<std::wstring, uint64_t>> ard_prebound;   // M2: bf2.arh exact offset -> (.rec path, size)
+    std::map<std::string, NativePath> ard_recs;   // M2: lower-case name -> <mod>/.ard/<name>.rec
+    std::map<uint64_t, std::pair<NativePath, uint64_t>> ard_prebound;   // M2: bf2.arh exact offset -> (.rec path, size)
     std::vector<TailSlice> ard_tails;               // M2b: concatenated <mod>/.ard/append.bin + loose romfs->ard slices
     uint64_t ard_tail_size = 0;
 };
@@ -881,9 +887,9 @@ struct Layout {
 // Lays out the host folder: entries sorted by full path in each table, file data in that order, 16-byte aligned.
 bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     std::string msg;
-    std::wstring wdir;
+    NativePath wdir;
     const bool packaged = nup::is_nup(host_dir);
-    if (!to_wide(host_dir, wdir)) {
+    if (!from_utf8(host_dir, wdir)) {
         if (err) *err = "host folder name is empty or not valid UTF-8";
         return false;
     }
@@ -895,7 +901,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     }
     Node root;
     root.is_dir = true;
-    root.host = long_path(abs.wstring());
+    root.host = long_path(abs.native());
     if (!(packaged ? scan_nup(host_dir, root, msg) : scan(root, msg))) {
         if (err) *err = msg;
         return false;
@@ -905,7 +911,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     // its own romfs, so mods only apply to the folder route.
     if (packaged) NXLOG_I("mods", "mods: not applied - the romfs comes from a package");
     else {
-        std::wstring vanilla_arh;
+        NativePath vanilla_arh;
         uint64_t vanilla_ard_size = 0;
         for (const Node& k : root.kids) {
             if (!k.is_dir && k.name == "bf2.arh") vanilla_arh = k.host;
@@ -934,7 +940,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
 
         // M2 (.ard/*.rec): pre-bind full logical paths directly to their bf2.arh offsets, and warn on unmatched .rec.
         if (!L.ard_recs.empty() && !arh_map.empty()) {
-            std::map<std::string, std::wstring> extra_basenames;
+            std::map<std::string, NativePath> extra_basenames;
             for (const auto& kv : L.ard_recs) {
                 auto hit = arh_map.find(kv.first);
                 if (hit != arh_map.end()) {
@@ -1207,21 +1213,10 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     return true;
 }
 
-// One host file kept open. The box closes its handle when the last reader and the cache have let go of it.
-struct HandleBox {
-    HANDLE h = INVALID_HANDLE_VALUE;
-    HandleBox() = default;
-    HandleBox(const HandleBox&) = delete;
-    HandleBox& operator=(const HandleBox&) = delete;
-    ~HandleBox() {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    }
-};
-
 struct OpenSlot {
     uint32_t file = kNone;
     uint64_t used = 0;
-    std::shared_ptr<HandleBox> box;
+    std::shared_ptr<VFile> box;
 };
 
 }  // namespace
@@ -1244,7 +1239,7 @@ struct RomfsImage::Impl {
     mutable uint64_t tick = 0;
 
     // The handle for file idx, opened if it is not cached. The least recently used entry is dropped when the cache is full.
-    std::shared_ptr<HandleBox> acquire(uint32_t idx) const {
+    std::shared_ptr<VFile> acquire(uint32_t idx) const {
         std::lock_guard<std::mutex> lk(mu);
         for (OpenSlot& s : cache) {
             if (s.file == idx) {
@@ -1253,11 +1248,8 @@ struct RomfsImage::Impl {
             }
         }
         const FileRec& f = l.files[idx];
-        HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return nullptr;
-        auto box = std::make_shared<HandleBox>();
-        box->h = h;
+        auto box = volume_host::open(f.host, kModeRead, false);
+        if (!box) return nullptr;
         if (cache.size() < kOpenFiles) {
             cache.push_back(OpenSlot{idx, ++tick, box});
         } else {
@@ -1270,22 +1262,10 @@ struct RomfsImage::Impl {
 
     // Positioned reads (OVERLAPPED offset), so concurrent readers of one handle need no seek lock.
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
-        std::shared_ptr<HandleBox> box = acquire(idx);
+        std::shared_ptr<VFile> box = acquire(idx);
         if (!box) return false;
-        const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
-        while (n > 0) {
-            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
-            ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
-            DWORD got = 0;
-            // A short read means the file shrank since build(): an error, not zeros.
-            if (!ReadFile(box->h, out, chunk, &got, &ov) || got != chunk) return false;
-            out += chunk;
-            ofs += chunk;
-            n -= chunk;
-        }
-        return true;
+        uint64_t got = 0;
+        return box->read(static_cast<int64_t>(ofs), out, n, &got) == 0 && got == n;
     }
 
     // ---- M2: archive records served from a mod's pre-built .ard files ------------------------------------------------
@@ -1293,11 +1273,11 @@ struct RomfsImage::Impl {
     // original comp), because the runtime has no zlib. Here we only slice it: the game asks for 0x30 bytes at a record
     // offset, then for the comp it read from that header, and both land in the same .rec at the same relative offsets.
     struct ArdRec {
-        std::wstring path;
+        NativePath path;
         uint64_t size = 0;
     };
     size_t ard_index = static_cast<size_t>(-1);          // the file index of bf2.ard, when the romfs holds one
-    std::map<std::string, std::wstring> ard_recs;         // lower-case logical name -> <mod>/.ard/<name>.rec
+    std::map<std::string, NativePath> ard_recs;         // lower-case logical name -> <mod>/.ard/<name>.rec
     mutable std::map<uint64_t, ArdRec> ard_at;            // record offset -> .rec + byte size, learned when its header is read
     std::vector<TailSlice> ard_tails;                     // sorted by .offset, served past the real archive
     uint64_t ard_tail_size = 0;
@@ -1318,7 +1298,7 @@ struct RomfsImage::Impl {
         };
         while (len > 0) {
             if (at < 0x30ull) {
-                const uint64_t n = std::min(len, 0x30ull - at);
+                const uint64_t n = std::min<uint64_t>(len, 0x30ull - at);
                 std::memcpy(dst, sl.xbc1_hdr.data() + at, static_cast<size_t>(n));
                 dst += n; at += n; len -= n;
             } else if (at < blocks_start) {
@@ -1328,7 +1308,7 @@ struct RomfsImage::Impl {
             } else if (at < trailer_start) {
                 const uint64_t rel = at - blocks_start;
                 constexpr uint64_t kFullBlock = 5ull + 65535ull;
-                const uint64_t bi = std::min(rel / kFullBlock, blocks - 1ull);
+                const uint64_t bi = std::min<uint64_t>(rel / kFullBlock, blocks - 1ull);
                 const uint64_t b_start = bi * kFullBlock;
                 const uint64_t raw_off = bi * 65535ull;
                 const uint16_t blen = static_cast<uint16_t>(std::min<uint64_t>(65535ull, sl.raw_size - raw_off));
@@ -1340,7 +1320,7 @@ struct RomfsImage::Impl {
                 };
                 const uint64_t in_b = rel - b_start;
                 if (in_b < 5ull) {
-                    const uint64_t n = std::min(len, 5ull - in_b);
+                    const uint64_t n = std::min<uint64_t>(len, 5ull - in_b);
                     std::memcpy(dst, bhdr + in_b, static_cast<size_t>(n));
                     dst += n; at += n; len -= n;
                 } else {
@@ -1381,31 +1361,21 @@ struct RomfsImage::Impl {
 
     static constexpr uint64_t kArdHeader = 0x30;
 
-    bool read_rec(const std::wstring& path, uint64_t at, uint8_t* dst, uint64_t len, uint64_t* file_size = nullptr) const {
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
+    bool read_rec(const NativePath& path, uint64_t at, uint8_t* dst, uint64_t len, uint64_t* file_size = nullptr) const {
+        auto file = volume_host::open(path, kModeRead, false);
+        if (!file) return false;
         if (file_size) {
-            LARGE_INTEGER sz{};
-            if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
-                CloseHandle(h);
-                return false;
-            }
-            *file_size = static_cast<uint64_t>(sz.QuadPart);
+            int64_t size;
+            if (file->get_size(&size) || size < 0) return false;
+            *file_size = static_cast<uint64_t>(size);
         }
-        LARGE_INTEGER li;
-        li.QuadPart = static_cast<LONGLONG>(at);
-        bool ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0;
-        if (ok) {
-            DWORD got = 0;
-            ok = ReadFile(h, dst, static_cast<DWORD>(len), &got, nullptr) != 0 && got == len;
-        }
-        CloseHandle(h);
-        return ok;
+        uint64_t got = 0;
+        return file->read(static_cast<int64_t>(at), dst, len, &got) == 0 && got == len;
     }
 
     bool serve_ard(uint64_t off, uint8_t* dst, uint64_t len) const {
         if (ard_index == static_cast<size_t>(-1) || ard_recs.empty()) return false;
-        std::wstring hit_path;
+        NativePath hit_path;
         uint64_t hit_rel = 0;
         {
             std::lock_guard<std::mutex> lk(ard_mu);

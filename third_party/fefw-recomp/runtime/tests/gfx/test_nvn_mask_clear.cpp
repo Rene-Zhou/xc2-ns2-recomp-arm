@@ -7,15 +7,18 @@
 //
 // Tolerance: RGBA8 is compared with one 8-bit step (a float converted to UNORM8 may round either way); RGBA16F with 0.002 (0.2 is
 // 0.19995 in half precision); the 32-bit formats exactly. R32 formats have one channel: only mask bit 0 changes them.
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nvn_mask_clear.h"
 #include "nxrt/gfx.h"
+#include "nxrt/log.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_mask_clear)
 
@@ -117,6 +120,9 @@ double tolerance(int f) {
 struct Rig {
     std::unique_ptr<Device> dev;   // declared first: destroyed after mc
     MaskClear mc;
+    std::atomic<uint64_t> integer_driver_warnings{0};
+    ~Rig() { log_set_sink(nullptr, nullptr); }
+
 };
 
 // Headless device with validation on, and the masked clear initialised on it.
@@ -131,6 +137,24 @@ bool make_rig(Rig& r) {
         return false;
     }
     CHECK(r.dev->validation_enabled());   // the zero counts below mean something only with the layer on
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+    vkGetPhysicalDeviceProperties2(r.dev->physical(), &props);
+    // MoltenVK 1.4.2 MVKPipeline.mm reports this for every unblendable format, even when
+    // blendEnable is false. Its later implementation also checks blendEnable. Keep the
+    // original diagnostic visible and count only this driver/version/message combination.
+    if (driver.driverID == VK_DRIVER_ID_MOLTENVK && std::string_view(driver.driverInfo) == "1.4.2") {
+        log_set_sink([](LogLevel level, const char* line, void* user) {
+            constexpr std::string_view prefix = "vulkan: mvk-warn: VK_ERROR_FEATURE_NOT_PRESENT: Blending is enabled for attachment with format ";
+            const std::string_view message(line);
+            const auto pos = message.find(prefix);
+            if (level != LogLevel::Warn || pos == message.npos) return;
+            const auto detail = message.substr(pos + prefix.size());
+            if (detail == "VK_FORMAT_R32_UINT, which does not support it." ||
+                detail == "VK_FORMAT_R32_SINT, which does not support it.")
+                static_cast<Rig*>(user)->integer_driver_warnings.fetch_add(1);
+        }, &r);
+    }
     return r.mc.init(*r.dev);
 }
 
@@ -143,7 +167,9 @@ void teardown(Rig& r) {
     std::printf("    validation: %llu errors, %llu warnings\n", static_cast<unsigned long long>(v.errors), static_cast<unsigned long long>(v.warnings));
     if (!v.first_error.empty()) std::printf("      first error: %s\n", v.first_error.c_str());
     CHECK_EQ(v.errors, 0ull);
-    CHECK_EQ(v.warnings, 0ull);
+    const auto driver_warnings = r.integer_driver_warnings.load();
+    if (driver_warnings) std::printf("    MoltenVK 1.4.2 integer-format diagnostics: %llu\n", static_cast<unsigned long long>(driver_warnings));
+    CHECK_EQ(v.warnings, driver_warnings);
     CHECK_EQ(r.dev->memory_stats().allocations, 0ull);
     r.dev.reset();
 }

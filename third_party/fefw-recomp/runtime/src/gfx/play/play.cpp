@@ -13,7 +13,10 @@
 #include "nxrt/lowlat.h"
 #include "nxrt/play.h"
 
-#include <windows.h>
+#include "../../diag/host_thread_id.h"
+
+#include <chrono>
+#include <filesystem>
 
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_keycode.h>
@@ -56,6 +59,7 @@
 #include "extras/temporal.h"
 #include "menu_mouse.h"
 #include "play_engine.h"
+#include "play_events.h"
 #include "play_game.h"
 #include "play_selftest.h"
 #include "play_types.h"
@@ -70,7 +74,7 @@ namespace {
 // Keep-alive pump: the window's events are normally pumped at the frame boundary. While the game boots or loads it can go ten seconds and
 // more without one, and Windows then calls the window "Not Responding". busy_pump runs before every SVC (svc_set_busy_hook); on the
 // thread that owns the window it pumps the events when the last pump is 100 ms old. Elsewhere it costs a thread-id compare.
-std::atomic<DWORD> g_pump_tid{0};
+std::atomic<uint64_t> g_pump_tid{0};
 // Set by an external input source that drives the pointer itself (xc2_boot's LiveInput, which turns the counts into
 // right-stick camera movement). While on, play mode neither captures nor releases the mouse and its aim path leaves
 // the deltas alone - otherwise the two would toggle the capture against each other every frame.
@@ -78,7 +82,7 @@ std::atomic<bool> g_external_mouse{false};
 std::atomic<uint64_t> g_last_pump_ms{0};
 void keyboard_service();
 void busy_pump() {
-    if (GetCurrentThreadId() != g_pump_tid.load(std::memory_order_relaxed)) return;
+    if (host_thread_id() != g_pump_tid.load(std::memory_order_relaxed)) return;
     keyboard_service();
     const uint64_t t = SDL_GetTicks();
     if (t - g_last_pump_ms.load(std::memory_order_relaxed) < 100) return;
@@ -214,6 +218,7 @@ private:
 
 // ---- the state ------------------------------------------------------------------------------------------------------------------------
 struct G {
+    std::function<void(const Settings&)> external_input_update;  // owner thread only
     // settings
     std::mutex mu;                       // guards settings (written on the main thread, copied by the page on the presenting thread) and pending
     Settings settings;
@@ -414,7 +419,18 @@ Game3dSettings hydrate_game3d_from_config() {
     else fv = "3.1";
     r.fsr_version = fv;
     r.sharpness = std::clamp(config_get_double("dlss", "sharpness", 0.5), 0.0, 1.0);
-    r.out_height = render_output_height();
+    {
+        std::string ores = config_get_str("am", "resolution", "");
+        const auto first = ores.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) ores.clear();
+        else ores = ores.substr(first, ores.find_last_not_of(" \t\r\n") - first + 1);
+        r.out_res = ores;
+    }
+    {
+        std::string uw = config_get_str("xc2", "ultrawide", "auto");
+        for (char& c : uw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        r.ultrawide = (uw == "off" || uw == "0" || uw == "false") ? "off" : "auto";
+    }
     std::string cap = config_get_str("nvn", "mirror_capture", "auto");
     for (char& c : cap) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     r.capture = cap == "auto" ? "auto" : (cap == "1" || cap == "on" || cap == "true" || cap == "yes") ? "on" : "off";
@@ -445,12 +461,23 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         if (!config_write("nvn", "mirror_capture", g3d.capture, &err)) NXLOG_W(kTag, "cannot persist [nvn] mirror_capture to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "mirror_capture -> %s saved to nxrt.ini (takes effect on restart)", g3d.capture.c_str());
     }
-    if (g3d.out_height != old_g.out_height && g3d.out_height >= 720) {   // the output resolution: what the game is told its TV is
-        char res[32];
-        std::snprintf(res, sizeof res, "%dx%d", g3d.out_height * 16 / 9, g3d.out_height);
+    if (g3d.out_res != old_g.out_res) {
         std::string err;
-        if (!config_write("am", "resolution", res, &err)) NXLOG_W(kTag, "cannot persist [am] resolution to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)", res);
+        bool saved = config_write("am", "resolution", g3d.out_res, &err);
+        int w = 0, h = 0;
+        if (saved && (g3d.out_res.empty() ||
+                      (std::sscanf(g3d.out_res.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240))) {
+            saved = config_write("gfx", "window_width", std::to_string(w), &err) &&
+                    config_write("gfx", "window_height", std::to_string(h), &err);
+        }
+        if (!saved) NXLOG_W(kTag, "cannot persist output resolution to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)",
+                     g3d.out_res.empty() ? "auto" : g3d.out_res.c_str());
+    }
+    if (g3d.ultrawide != old_g.ultrawide) {
+        std::string err;
+        if (!config_write("xc2", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc2] ultrawide to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "ultrawide -> %s saved to nxrt.ini (takes effect on restart)", g3d.ultrawide.c_str());
     }
     // The mode is stored as intent: the runtime derives the scales and the lock from it and [am] resolution at start-up
     // (nxrt/render_quality.h), so changing the output resolution here or in the launcher cannot leave the scales of another output.
@@ -556,12 +583,12 @@ bool key_sink(const char* name, bool down) {
 bool screenshot_provider(const char* path, void*) {
     G& st = g();
     if (!st.renderer || !path) return false;
-    DeleteFileA(path);
+    std::remove(path);
     if (std::strstr(path, "nvntrace_")) nvn::backend_trace_next_frame();   // `@shot nvntrace_<name>`: also trace the frame that is captured
     // The caller is the game's thread at a frame boundary, and the capture happens at the render thread's next end of frame, which
     // needs the game's next frame: waiting here for the file held every shot for the 5 s timeout. Wait only for an earlier request to
     // be taken (one capture path at a time), then return; the file is written on a worker and the test runner waits for it at exit.
-    for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) Sleep(5);
+    for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     st.renderer->request_screenshot(path);
     return true;
 }
@@ -588,8 +615,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
     nxrt::log_flush();
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-    for (;;) Sleep(1000);
+    std::_Exit(code);
 }
 
 namespace {
@@ -748,7 +774,10 @@ void handle_event(const input::Event& e, uint64_t now) {
         if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) toggle_fps_counter();
         return;
     }
-    if (st.overlay && st.overlay->handle_event(e)) return;
+    if (st.overlay && st.overlay->handle_event(e)) {
+        if (st.overlay->blocks_game()) st.engine->release_all(now);
+        return;
+    }
     const bool menu_blocked = st.overlay && st.overlay->blocks_game();
     if ((e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) || e.type == EventType::MouseButtonDown || e.type == EventType::MouseWheel)
         st.last_dev = LastDevice::KeyboardMouse;
@@ -1194,6 +1223,7 @@ void keyboard_service() {
         if (!got) break;
         for (size_t i = 0; i < got; ++i) handle_event(buf[i], now);
     }
+    if (st.external_input_update) st.external_input_update(st.settings);
     if (st.window && !platform::relative_mouse()) {
         const bool overlay_blocks = swkbd || (st.overlay && st.overlay->blocks_game());
         platform::set_cursor_visible(!should_autohide_fullscreen_cursor(now, overlay_blocks));
@@ -1204,7 +1234,7 @@ void keyboard_service() {
     } else if (st.ext_pad_active.load(std::memory_order_relaxed)) {
         // External input source (e.g. xc2_boot's LiveInput): feed menu gamepad navigation (- + + chord, A/B/D-pad)
         // and forward game vibration to connected SDL pads safely on the main thread.
-        if (st.overlay) {
+        if (st.overlay && !st.external_input_update) {
             st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
             const uint64_t eb = st.ext_pad_buttons.load(std::memory_order_relaxed);
             const int elx = st.ext_pad_lx.load(std::memory_order_relaxed);
@@ -1447,21 +1477,25 @@ bool load() {
     st.loaded = true;
     st.path = config_get_str("play", "controls", "controls.ini");
     std::string err;
-    const bool existed = GetFileAttributesA(st.path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::error_code file_error;
+    const bool existed = std::filesystem::exists(st.path, file_error);
     st.load_ok = load_settings(st.path, &st.settings, &err);
     if (!existed) {
         std::string e2;
-        if (save_settings(st.path, st.settings, &e2)) NXLOG_I(kTag, "wrote the factory settings to %s", st.path.c_str());
+        st.load_ok = err.empty() && save_settings(st.path, st.settings, &e2);
+        if (st.load_ok) NXLOG_I(kTag, "wrote the factory settings to %s", st.path.c_str());
+        else NXLOG_W(kTag, "cannot initialise %s: %s", st.path.c_str(), err.empty() ? e2.c_str() : err.c_str());
     } else if (!st.load_ok) {
         NXLOG_W(kTag, "%s: %s (the factory settings are in use)", st.path.c_str(), err.c_str());
     } else {
         NXLOG_I(kTag, "settings loaded from %s (%zu bindings)", st.path.c_str(), st.settings.bindings.size());
     }
     // An older controls.ini got the newer factory bindings (play_config.cpp, kDefaultAdditions): keep the old file once as .bak, then
-    // write the upgraded one. CopyFileA with bFailIfExists = TRUE leaves an existing .bak alone.
+    // write the upgraded one. Keep the first backup.
     if (existed && st.load_ok && st.settings.migrated) {
         const std::string bak = st.path + ".bak";
-        if (CopyFileA(st.path.c_str(), bak.c_str(), TRUE)) NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
+        if (std::filesystem::copy_file(st.path, bak, std::filesystem::copy_options::skip_existing, file_error))
+            NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
         std::string e3;
         if (save_settings(st.path, st.settings, &e3))
             NXLOG_I(kTag, "controls.ini updated to defaults revision %d (added: %s)", st.settings.defaults_rev,
@@ -1534,7 +1568,7 @@ bool start(const StartOptions& opt) {
     apply_frame_cap(st.settings);                      // the display's refresh rate is known now (vsync cap)
     kernel::sched_set_process_priority(st.window);     // a person is playing: keep the frame out of the background load
     st.pump_thread = std::this_thread::get_id();
-    g_pump_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_pump_tid.store(host_thread_id(), std::memory_order_relaxed);
     st.engine = std::make_unique<Engine>(st.settings);
     st.engine->set_context(Ctx::Menu, now_ns());
     st.source_owner = std::make_unique<PlaySource>(st.engine.get());
@@ -1549,7 +1583,7 @@ bool start(const StartOptions& opt) {
         if (!st.selftest.parse(script, &err)) {
             NXLOG_E(kTag, "[play] selftest: %s", err.c_str());
             nxrt::log_flush();
-            TerminateProcess(GetCurrentProcess(), 2);
+            std::_Exit(2);
         }
         NXLOG_I(kTag, "selftest script: %s", script.c_str());
     }
@@ -1590,7 +1624,7 @@ bool start(const StartOptions& opt) {
     // the window keeps answering while the game boots or loads (no frame boundary for seconds), and the on-screen keyboard works while the
     // game waits for it (keyboard_service; also headless with swkbd_prompt = force, which has an overlay and no window)
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
-    kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
+    kernel::set_blocked_hook(static_cast<uint32_t>(host_thread_id()), &keyboard_service);
     if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
     if (st.window && st.settings.display.window_mode != "windowed") set_window_mode(st.settings.display.window_mode);
 
@@ -1645,6 +1679,18 @@ void stop() {
         st.dirty = false;
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
+    if (st.window || st.overlay) svc_set_busy_hook(nullptr);
+    g_pump_tid.store(0, std::memory_order_relaxed);
+    st.external_input_update = {};
+    st.ext_pad_active.store(false);
+    st.ext_menu_mask.store(0);
+    services::swkbdui::enable_prompt(false);
+    if (st.overlay) {
+        st.renderer->set_overlay_hook({});
+        st.overlay.reset();
+    }
+    st.device = nullptr;
+    st.renderer = nullptr;
     st.started = false;
 }
 
@@ -1741,7 +1787,25 @@ uint64_t note_external_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
     st.ext_pad_rx.store(rx, std::memory_order_relaxed);
     st.ext_pad_ry.store(ry, std::memory_order_relaxed);
     st.ext_pad_active.store(true, std::memory_order_release);
+    // The SDL-thread source can consume a chord in this sample, before it
+    // reaches the guest. Other sources leave overlay navigation to the pump.
+    if (std::this_thread::get_id() == st.pump_thread && st.external_input_update && st.overlay) {
+        st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
+        const auto mask = st.overlay->set_menu_pad(buttons, lx, ly);
+        st.ext_menu_mask.store(mask, std::memory_order_relaxed);
+        return mask;
+    }
     return st.ext_menu_mask.load(std::memory_order_relaxed);
+}
+
+void set_external_input_update(std::function<void(const Settings&)> update) {
+    G& st = g();
+    st.external_input_update = std::move(update);
+    if (st.external_input_update) st.external_input_update(st.settings);
+}
+
+void pump_external_input() {
+    if (host_thread_id() == g_pump_tid.load(std::memory_order_relaxed)) keyboard_service();
 }
 
 void frame_boundary_tick() {

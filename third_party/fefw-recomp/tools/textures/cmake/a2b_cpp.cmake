@@ -16,23 +16,34 @@ endfunction()
 
 function(a2b_add_cpp_library name)
     set(tex "${A2B_TEXTURES_DIR}")
-    set(astc "${tex}/third_party/astc-encoder/Source")
+    if(ARGC GREATER 1)
+        set(astc "${ARGV1}/Source")
+    else()
+        set(astc "${tex}/third_party/astc-encoder/Source")
+    endif()
     set(astc_sources "")
     foreach(f averages_and_directions block_sizes color_quantize color_unquantize compress_symbolic compute_variance decompress_symbolic
               diagnostic_trace entry find_best_partitioning ideal_endpoints_and_weights image integer_sequence mathlib mathlib_softfloat
               partition_tables percentile_tables pick_best_endpoint_format quantization symbolic_physical weight_align weight_quant_xfer_tables)
         list(APPEND astc_sources "${astc}/astcenc_${f}.cpp")
     endforeach()
-    # the AVX2 + FMA build of the encoder (bc7e_cpp::avx2); the baseline one (bc7e_cpp::scalar) is in the library itself
-    add_library(${name}_bc7e_avx2 OBJECT "${tex}/src/bc7e_cpp.cpp")
-    target_compile_definitions(${name}_bc7e_avx2 PRIVATE BC7E_CPP_VARIANT=avx2)
-    target_compile_options(${name}_bc7e_avx2 PRIVATE -mavx2 -mfma)
-    add_library(${name} STATIC "${tex}/src/a2b.cpp" "${tex}/src/bc7e_cpp.cpp" "${tex}/src/bc7e_cpp_dispatch.cpp" ${astc_sources}
-                $<TARGET_OBJECTS:${name}_bc7e_avx2>)
+    add_library(${name} STATIC "${tex}/src/a2b.cpp" "${tex}/src/bc7e_cpp.cpp" "${tex}/src/bc7e_cpp_dispatch.cpp" ${astc_sources})
     target_include_directories(${name} PUBLIC "${tex}/include" PRIVATE "${tex}/src" "${astc}")
-    target_compile_definitions(${name} PRIVATE A2B_BC7E_CPP A2B_ASTC_STATIC A2B_ASTC_STATIC_ISA="sse2" BC7E_CPP_HAVE_AVX2 _CRT_SECURE_NO_WARNINGS
-                               ASTCENC_DECOMPRESS_ONLY ASTCENC_NEON=0 ASTCENC_SVE=0 ASTCENC_SSE=20 ASTCENC_AVX=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0
-                               ASTCENC_X86_GATHERS=0)
+    target_compile_features(${name} PRIVATE cxx_std_17)
+    target_compile_definitions(${name} PRIVATE A2B_BC7E_CPP A2B_ASTC_STATIC ASTCENC_DECOMPRESS_ONLY
+                               ASTCENC_SVE=0 ASTCENC_AVX=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0 ASTCENC_X86_GATHERS=0)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        target_compile_definitions(${name} PRIVATE A2B_ASTC_STATIC_ISA="neon" ASTCENC_NEON=1 ASTCENC_SSE=0)
+    else()
+        target_compile_definitions(${name} PRIVATE A2B_ASTC_STATIC_ISA="sse2" ASTCENC_NEON=0 ASTCENC_SSE=20)
+        if(WIN32)
+            add_library(${name}_bc7e_avx2 OBJECT "${tex}/src/bc7e_cpp.cpp")
+            target_compile_definitions(${name}_bc7e_avx2 PRIVATE BC7E_CPP_VARIANT=avx2)
+            target_compile_options(${name}_bc7e_avx2 PRIVATE -mavx2 -mfma)
+            target_sources(${name} PRIVATE $<TARGET_OBJECTS:${name}_bc7e_avx2>)
+            target_compile_definitions(${name} PRIVATE BC7E_CPP_HAVE_AVX2 _CRT_SECURE_NO_WARNINGS)
+        endif()
+    endif()
     # third-party and generated code: built as it is, without the warnings of the code around it
     set_source_files_properties(${astc_sources} "${tex}/src/bc7e_cpp.cpp" PROPERTIES COMPILE_OPTIONS "-w")
 endfunction()

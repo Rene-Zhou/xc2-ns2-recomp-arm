@@ -113,12 +113,16 @@ struct DomainState {
     std::map<uint32_t, std::shared_ptr<Service>> objects;
     uint32_t next_object = 1;
 };
+struct SessionState;
 struct KSession : kernel::KObject {
+    KSession();
     std::shared_ptr<Service> svc;
     bool domain = false;
     std::shared_ptr<DomainState> dom;                 // shared by clones
     kernel::ObjType type() const override { return kernel::ObjType::Session; }
     ~KSession() override;                             // calls svc->on_close() when this was the last reference
+private:
+    std::shared_ptr<SessionState> state_;
 };
 
 // svcConnectToNamedPort: "sm:" gives the service manager; any other registered/stub name its service. Result code; handle in *out.

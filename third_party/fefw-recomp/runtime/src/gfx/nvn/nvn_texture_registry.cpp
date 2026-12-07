@@ -14,6 +14,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nvn_texdata.h"
+#include "nvn_texture_memory.h"
 #include "nxrt/log.h"
 #include "nvn_format.h"
 #include "nvn_gpu.h"
@@ -146,7 +147,8 @@ bool texture_gather_virtual(const Texture& t, std::vector<uint8_t>& out) {
     std::vector<VSeg> segs;
     if (!virtual_segments(t, segs)) return false;
     out.assign(static_cast<size_t>(t.storage_size), 0);
-    for (const VSeg& s : segs) std::memcpy(out.data() + s.at, s.ptr, static_cast<size_t>(s.len));
+    for (const VSeg& s : segs)
+        if (!copy_texture_bytes(out.data() + s.at, s.ptr, s.len)) return false;
     return true;
 }
 
@@ -159,7 +161,10 @@ bool texture_read_virtual(const Texture& t, uint64_t at, uint64_t len, uint8_t* 
     for (const VSeg& s : segs) {
         const uint64_t a = std::max(at, s.at), b = std::min(at + len, s.at + s.len);
         if (a >= b) continue;
-        std::memcpy(dst + (a - at), s.ptr + (a - s.at), static_cast<size_t>(b - a));
+        if (!copy_texture_bytes(dst + (a - at), s.ptr + (a - s.at), b - a)) {
+            std::memset(dst + (a - at), 0, b - a);
+            return false;
+        }
         cov.emplace_back(a, b);
     }
     std::sort(cov.begin(), cov.end());
@@ -197,7 +202,12 @@ bool texture_hash_virtual(const Texture& t, uint64_t& hash) {
     std::vector<VSeg> segs;
     if (!virtual_segments(t, segs)) return false;
     uint64_t h = 0x9E3779B97F4A7C15ull ^ t.storage_size;
-    for (const VSeg& s : segs) h = hash_bytes(s.ptr, static_cast<size_t>(s.len)) ^ (h * 0xC2B2AE3D27D4EB4Full + s.at);   // the position of the segment is part of the hash
+    std::vector<uint8_t> snapshot;
+    for (const VSeg& s : segs) {
+        const uint8_t* src = texture_source(s.ptr, s.len, snapshot);
+        if (!src) return false;
+        h = hash_bytes(src, s.len) ^ (h * 0xC2B2AE3D27D4EB4Full + s.at);
+    }
     hash = h;
     return true;
 }

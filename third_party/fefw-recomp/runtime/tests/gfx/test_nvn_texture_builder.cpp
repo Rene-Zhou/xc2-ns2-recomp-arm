@@ -512,3 +512,22 @@ NXTEST(view_copies_stay_independent) {
     CHECK_EQ(static_cast<int>(t), static_cast<int>(NVN_TEXTURE_TARGET_CUBEMAP));
     CHECK_EQ(static_cast<int>(decode(&a).target), static_cast<int>(NVN_TEXTURE_TARGET_RECTANGLE));
 }
+
+NXTEST(storage_queries_use_the_selected_format_and_stride) {
+    setup();
+    register_api_texture_layout();
+    NVNtextureBuilder b{};
+    abi::proc<PFNNVNTEXTUREBUILDERSETDEFAULTSPROC>("nvnTextureBuilderSetDefaults")(&b);
+    abi::proc<PFNNVNTEXTUREBUILDERSETTARGETPROC>("nvnTextureBuilderSetTarget")(&b, NVN_TEXTURE_TARGET_2D);
+    abi::proc<PFNNVNTEXTUREBUILDERSETFORMATPROC>("nvnTextureBuilderSetFormat")(&b, NVN_FORMAT_RGBA8);
+    abi::proc<PFNNVNTEXTUREBUILDERSETSIZE2DPROC>("nvnTextureBuilderSetSize2D")(&b, 64, 24);
+    abi::proc<PFNNVNTEXTUREBUILDERSETFLAGSPROC>("nvnTextureBuilderSetFlags")(&b, NVN_TEXTURE_FLAGS_LINEAR);
+    auto stride = abi::proc<PFNNVNTEXTUREBUILDERSETSTRIDEPROC>("nvnTextureBuilderSetStride");
+    auto size = abi::proc<PFNNVNTEXTUREBUILDERGETSTORAGESIZEPROC>("nvnTextureBuilderGetStorageSize");
+    auto align = abi::proc<PFNNVNTEXTUREBUILDERGETSTORAGEALIGNMENTPROC>("nvnTextureBuilderGetStorageAlignment");
+    stride(&b, 512);
+    CHECK_EQ(size(&b), 512u * 24u);
+    CHECK_EQ(align(&b), 4096u);
+    stride(&b, 128);
+    CHECK_EQ(size(&b), 0u);
+}

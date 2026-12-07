@@ -2,9 +2,19 @@
 // Gauges and the soak sampler (declared in nxrt/gauge.h).
 #include "nxrt/gauge.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#else
+#include <dirent.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -22,15 +32,6 @@
 namespace nxrt {
 namespace {
 
-struct Registry {
-    std::mutex m;
-    std::map<std::string, std::function<int64_t()>> g;
-};
-Registry& reg() {
-    static Registry* r = new Registry;     // never destroyed: counters in other statics may unregister at exit
-    return *r;
-}
-
 // ---- frame times of the window -------------------------------------------------------------------------------------------
 constexpr size_t kRing = 1 << 16;           // frames kept between two samples (enough for 6,500 fps at a 10 s window)
 std::atomic<uint64_t> g_ring_n{0};
@@ -38,13 +39,21 @@ std::atomic<uint64_t> g_film_end{0};   // QPC ticks of the last film end, 0 befo
 std::atomic<uint64_t> g_ring[kRing];        // QueryPerformanceCounter ticks of each presented frame
 
 uint64_t qpc() {
+#ifdef _WIN32
     LARGE_INTEGER v;
     QueryPerformanceCounter(&v);
     return (uint64_t)v.QuadPart;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }
 double qpc_freq() {
+#ifdef _WIN32
     static double f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return (double)v.QuadPart; }();
     return f;
+#else
+    return 1.0e9;
+#endif
 }
 
 // ---- hitch log -------------------------------------------------------------------------------------------------------------
@@ -296,6 +305,7 @@ Sampler& smp() {
     return *s;
 }
 
+#ifdef _WIN32
 uint32_t thread_count() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
@@ -307,6 +317,46 @@ uint32_t thread_count() {
     CloseHandle(snap);
     return n;
 }
+#else
+struct ProcessStats {
+    uint64_t resident = 0;
+    uint64_t peak_resident = 0;
+    uint32_t threads = 0;
+    double cpu_ms = 0;
+};
+
+ProcessStats process_stats() {
+    ProcessStats stats;
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        stats.cpu_ms = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000.0
+                     + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000.0;
+        stats.peak_resident = static_cast<uint64_t>(usage.ru_maxrss);
+    }
+#ifdef __APPLE__
+    proc_taskinfo info{};
+    if (proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info) {
+        stats.resident = info.pti_resident_size;
+        stats.threads = info.pti_threadnum;
+    }
+#else
+    stats.peak_resident *= 1024;   // getrusage on Linux reports KiB.
+    if (FILE* statm = std::fopen("/proc/self/statm", "r")) {
+        unsigned long resident_pages;
+        if (std::fscanf(statm, "%*u %lu", &resident_pages) == 1)
+            stats.resident = resident_pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        std::fclose(statm);
+    }
+    if (DIR* tasks = opendir("/proc/self/task")) {
+        while (const auto* entry = readdir(tasks))
+            if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9') ++stats.threads;
+        closedir(tasks);
+    }
+#endif
+    return stats;
+}
+#endif
+
 
 void run(double interval_s, double t0) {
     Sampler& s = smp();
@@ -335,6 +385,8 @@ void run(double interval_s, double t0) {
             p99 = dt[std::min(dt.size() - 1, (size_t)(dt.size() * 0.99))];
             mx = dt.back();
         }
+        char buf[640];
+#ifdef _WIN32
         PROCESS_MEMORY_COUNTERS_EX pm{};
         pm.cb = sizeof pm;
         GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
@@ -343,7 +395,6 @@ void run(double interval_s, double t0) {
         FILETIME c, e, k, u;
         GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
         const double cpu_ms = (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 10000.0;
-        char buf[640];
         snprintf(buf, sizeof buf,
                  "{\"t\":%.1f,\"frame\":%llu,\"win_frames\":%llu,\"ft_p50\":%.3f,\"ft_p99\":%.3f,\"ft_max\":%.2f,\"ws\":%llu,\"private\":%llu,\"peak_ws\":%llu,"
                  "\"pagefile\":%llu,\"handles\":%lu,\"threads\":%u,\"gdi\":%lu,\"user\":%lu,\"cpu_ms\":%.0f",
@@ -351,6 +402,15 @@ void run(double interval_s, double t0) {
                  (unsigned long long)pm.PrivateUsage, (unsigned long long)pm.PeakWorkingSetSize, (unsigned long long)pm.PagefileUsage, (unsigned long)handles,
                  thread_count(), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
                  cpu_ms);
+#else
+        const auto proc = process_stats();
+        snprintf(buf, sizeof buf,
+                 "{\"t\":%.1f,\"frame\":%llu,\"win_frames\":%llu,\"ft_p50\":%.3f,\"ft_p99\":%.3f,\"ft_max\":%.2f,"
+                 "\"ws\":%llu,\"peak_ws\":%llu,\"threads\":%u,\"cpu_ms\":%.0f",
+                 now - t0, static_cast<unsigned long long>(diag_frame_count()), static_cast<unsigned long long>(window_frames),
+                 p50, p99, mx, static_cast<unsigned long long>(proc.resident), static_cast<unsigned long long>(proc.peak_resident),
+                 proc.threads, proc.cpu_ms);
+#endif
         std::string line = buf;
         for (auto& kv : gauge_read_all()) {
             snprintf(buf, sizeof buf, ",\"%s\":%lld", kv.first.c_str(), (long long)kv.second);
@@ -365,32 +425,6 @@ void run(double interval_s, double t0) {
 }  // namespace
 
 void hitch_note_film_end() { g_film_end.store(hitch_ticks(), std::memory_order_relaxed); }
-
-void gauge_register(const char* name, std::function<int64_t()> fn) {
-    Registry& r = reg();
-    std::lock_guard<std::mutex> lk(r.m);
-    r.g[name] = std::move(fn);
-}
-
-void gauge_unregister(const char* name) {
-    Registry& r = reg();
-    std::lock_guard<std::mutex> lk(r.m);
-    r.g.erase(name);
-}
-
-std::vector<std::pair<std::string, int64_t>> gauge_read_all() {
-    Registry& r = reg();
-    std::lock_guard<std::mutex> lk(r.m);
-    std::vector<std::pair<std::string, int64_t>> out;
-    out.reserve(r.g.size());
-    for (auto& kv : r.g) out.emplace_back(kv.first, kv.second());
-    return out;
-}
-
-GaugeCounter::GaugeCounter(const char* name) : name_(name) {
-    gauge_register(name, [this] { return get(); });
-}
-GaugeCounter::~GaugeCounter() { gauge_unregister(name_.c_str()); }
 
 void soak_note_frame() {
     const uint64_t n = g_ring_n.load(std::memory_order_relaxed);

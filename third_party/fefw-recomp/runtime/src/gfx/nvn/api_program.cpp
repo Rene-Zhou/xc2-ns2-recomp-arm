@@ -18,7 +18,7 @@
 #include <string>
 
 #include "nvn_core.h"
-#include "nvn_gpu.h"
+
 #include "nvn_impl.h"
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
@@ -30,6 +30,7 @@ using namespace be;
 namespace {
 
 // Live programs (nxrt/gauge.h): from Initialize to Finalize, or to an Initialize over the program.
+PrewarmProgram g_prewarm = nullptr;
 nxrt::GaugeCounter g_programs("nvn.programs");
 
 static_assert(sizeof(GuestHeader) <= sizeof(NVNprogram), "program header fits the NVN object");
@@ -181,7 +182,7 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
         p->code_hash[stage] = parse_hash(si->hash);
     }
     p->linked = all_found;
-    if (all_found && gpu::active()) gpu::prewarm_program_shaders(p->stage);
+    if (all_found && g_prewarm) g_prewarm(p->stage);
     // A block missing from the shader cache leaves the program unlinked (its draws are skipped). The call still reports success: the game treats a
     // failed SetShaders as "shader not built" and rebuilds it (programs, buffer allocations out of its pool allocator) on every bind, which costs
     // milliseconds per attempt under the allocator's lock and grows without bound (S18). [nvn] accept_unlinked = 0 restores the old return value.
@@ -277,7 +278,8 @@ NVNboolean nvnProgramInitializeFromBuilder(NVNprogram* program, const ProgramBui
 
 }  // namespace
 
-void register_api_program() {
+void register_api_program(PrewarmProgram prewarm) {
+    g_prewarm = prewarm;
     NVN_REG(nvnProgramGetSubtileSize);
     NVN_REG(nvnProgramInitialize);
     NVN_REG(nvnProgramFinalize);

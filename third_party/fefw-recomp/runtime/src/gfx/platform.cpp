@@ -22,7 +22,7 @@ constexpr const char* kTag = "platform";
 constexpr Uint64 kFullscreenWaitMs = 2000;
 
 // All SDL state lives in this file. Everything runs on the thread that created the window.
-bool g_inited = false;
+SDL_InitFlags g_init_flags = 0;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
 
@@ -326,20 +326,21 @@ void translate(const SDL_Event& ev) {
 // ---- lifecycle ----------------------------------------------------------------------------------------------------
 
 bool init(const InitOptions& opt) {
-    if (g_inited) return true;
+    if (g_init_flags) return true;
     // Hints must be set before SDL_Init. Raw, unaccelerated relative mouse; gamepads keep reporting when the window is
     // in the background.
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 
-    SDL_InitFlags flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS;
+    SDL_InitFlags flags = SDL_INIT_EVENTS;
+    if (opt.video) flags |= SDL_INIT_VIDEO;
     if (opt.gamepads) flags |= SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD;
-    if (!SDL_Init(flags)) {
+    if (!SDL_InitSubSystem(flags)) {
         NXLOG_E(kTag, "SDL_Init failed: %s", SDL_GetError());
         return false;
     }
-    g_inited = true;
+    g_init_flags = flags;
     g_quit = false;
     const int v = SDL_GetVersion();
     NXLOG_I(kTag, "SDL %d.%d.%d initialised (gamepads %s)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
@@ -348,24 +349,24 @@ bool init(const InitOptions& opt) {
 }
 
 void shutdown() {
-    if (!g_inited) return;
+    if (!g_init_flags) return;
     destroy_window();
     for (const OpenPad& p : g_pads) {
         SDL_CloseGamepad(p.pad);
         input::gamepad_remove_info(p.id);
     }
     g_pads.clear();
-    SDL_Quit();
-    g_inited = false;
+    SDL_QuitSubSystem(g_init_flags);
+    g_init_flags = 0;
     NXLOG_I(kTag, "shutdown");
 }
 
-bool initialised() { return g_inited; }
+bool initialised() { return g_init_flags != 0; }
 
 // ---- window -----------------------------------------------------------------------------------------------------
 
 bool create_window(const WindowDesc& desc) {
-    if (!g_inited && !init()) return false;
+    if (!g_init_flags && !init()) return false;
     if (g_window) destroy_window();  // one window at a time
 
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -494,7 +495,7 @@ int display_count() { return static_cast<int>(display_ids().size()); }
 
 bool display_name(int number, char* out, int cap) {
     if (!out || cap <= 0) return false;
-    out[0] = ' ';
+    out[0] = '\0';
     const std::vector<SDL_DisplayID> ids = display_ids();
     if (number < 1 || number > static_cast<int>(ids.size())) return false;
     const SDL_DisplayID id = ids[static_cast<size_t>(number - 1)];
@@ -575,7 +576,7 @@ bool relative_mouse_is_raw() {
 // ---- events -------------------------------------------------------------------------------------------------------
 
 int pump_events(bool wait, int timeout_ms) {
-    if (!g_inited) return 0;
+    if (!g_init_flags) return 0;
     SDL_Event ev;
     int handled = 0;
     bool have = false;

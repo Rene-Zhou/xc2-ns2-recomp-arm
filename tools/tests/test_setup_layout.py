@@ -530,9 +530,7 @@ class AppLayoutTests(unittest.TestCase):
                          "the child must run the interpreter that exists after the move")
         self.assertEqual(pathlib.Path(cmd[1]), app / "engine" / "xc2_setup.py",
                          "and the engine script that exists after the move, not sys.argv[0]")
-        self.assertEqual(cmd[2:], ["--repo", str(app), "--install", str(root),
-                                   "--exefs", str(self.base / "exefs"),
-                                   "--skip", "doctor,ingest,lift,link,shaders,done"],
+        self.assertEqual(cmd[2:], ["--repo", str(app), *argv[2:]],
                          "every other argument is passed through untouched")
         self.assertTrue((app / "tools" / "python" / "python.exe").is_file())
 

@@ -19,9 +19,12 @@
 #include "nxrt/services.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
+#include <fstream>
 
 namespace nxrt::services {
 
@@ -94,11 +97,6 @@ uint32_t ServiceEvent::new_handle() const {
     e->state = st_;
     e->writable = false;
     return kernel::handle_add(std::move(e));
-}
-
-void ServiceEvent::signal() {
-    st_->signaled = true;
-    kernel::notify_waitable_changed();
 }
 
 void ServiceEvent::clear() { st_->signaled = false; }
@@ -186,7 +184,8 @@ int parse_region(const std::string& s, int def) {
 }
 
 // The Windows display language as the closest Switch language, or false when Windows uses a language the Switch has none for.
-bool windows_language(Language& out) {
+bool host_language(Language& out) {
+#ifdef _WIN32
     const LANGID id = GetUserDefaultUILanguage();
     const WORD sub = SUBLANGID(id);
     switch (PRIMARYLANGID(id)) {
@@ -210,6 +209,19 @@ bool windows_language(Language& out) {
         return true;
     default: return false;
     }
+#else
+    for (auto name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
+        const char* env = std::getenv(name);
+        if (!env || !*env) continue;
+        std::string tag(env);
+        tag = tag.substr(0, tag.find_first_of(".@"));
+        std::replace(tag.begin(), tag.end(), '_', '-');
+        if (parse_language(tag, out)) return true;
+        const auto dash = tag.find('-');
+        return dash != std::string::npos && parse_language(tag.substr(0, dash), out);
+    }
+    return false;
+#endif
 }
 
 // A language the title supports: the wanted one, else its nearest sibling the title has (British for American English and so on), else
@@ -241,11 +253,26 @@ bool supported_or_sibling(Language want, uint32_t mask, Language& out) {
 // here with the plain ini reader so the language is known before the play-mode settings are loaded.
 std::string controls_language() {
     const std::string rel = config_get_str("play", "controls", "controls.ini");
+#ifdef _WIN32
     char full[MAX_PATH];
     if (!GetFullPathNameA(rel.c_str(), MAX_PATH, full, nullptr)) return {};
     char buf[64] = {};
     GetPrivateProfileStringA("tweaks", "language", "", buf, sizeof buf, full);
     return trim(buf);
+#else
+    std::ifstream input(rel);
+    std::string line;
+    bool tweaks = false;
+    while (std::getline(input, line)) {
+        line = trim(line);
+        if (line.empty()) continue;
+        if (line.front() == '[') tweaks = lower(line) == "[tweaks]";
+        const auto eq = line.find('=');
+        if (tweaks && eq != std::string::npos && lower(trim(line.substr(0, eq))) == "language")
+            return trim(line.substr(eq + 1));
+    }
+    return {};
+#endif
 }
 
 uint32_t parse_language_mask(const std::string& s, uint32_t def) {
@@ -311,7 +338,7 @@ TitleProfile load_profile() {
         if (want.empty() || lower(want) == "auto") want = controls_language(), from = "controls.ini [tweaks] language";
         Language l = Language::AmericanEnglish, pick;
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
-        if (!named) from = windows_language(l) ? "Windows" : "default";
+        if (!named) from = host_language(l) ? "host" : "default";
         if (supported_or_sibling(l, p.supported_languages, pick)) p.language = pick;
         else p.language = Language::AmericanEnglish;
         if (!named && !want.empty() && lower(want) != "auto") NXLOG_W("services", "language '%s' is not a language name; using %s", want.c_str(), from.c_str());

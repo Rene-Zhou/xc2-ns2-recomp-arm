@@ -46,6 +46,9 @@ With `NXRT_NVN_SPV_HOT` set (see `run\hot.cmd`) the replacement takes effect in 
 
 ## run/
 
+For the Windows reference build of retail 3.0.1, use [play-301.cmd](run/play-301.cmd). Pass `-60` for 60 fps.
+The [Arm64 port plan](../docs/ARM64.md) has the native host check for Linux and macOS.
+
 | file | what |
 |---|---|
 | `play.ps1` | starts the game from `config/profiles/<name>.ini`: paths, switches and frame rate are data, not set lines. `-Headless`, `-Fps`, `-Dump`, `-Shots`, `-Seconds` for scripted runs |
@@ -57,7 +60,6 @@ With `NXRT_NVN_SPV_HOT` set (see `run\hot.cmd`) the replacement takes effect in 
 | `up.cmd` | switch the upscaler at run time (1 TAAU / 2 spatial / 3 bilinear / 4 FSR) |
 | `ab-mode.cmd`, `ab-am.cmd` | A/B the operation mode and the `[am]` resolution/scale |
 | `capture_win2.ps1` | PrintWindow capture of the game window, DPI aware, no focus needed |
-| `play-ns1.cmd` | the older 3.0.0 route (a Switch 1 program as the guest), kept for comparison |
 
 ## analysis/
 

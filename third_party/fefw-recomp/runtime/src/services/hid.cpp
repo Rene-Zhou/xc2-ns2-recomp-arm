@@ -44,7 +44,6 @@ constexpr uint32_t kNpadIdOther = 0x10;       // NpadIdType (Switchbrew): player
 constexpr uint32_t kNpadIdHandheld = 0x20;
 constexpr uint32_t kDefaultStyles = kTagFullKey | kTagHandheld | kTagJoyDual | kTagJoyLeft | kTagJoyRight;
 constexpr uint32_t kDefaultIdMask = 0x1FF;    // shared-memory entries 0..8: players 1..8 and handheld (Ryujinx MaxControllers 9)
-constexpr int32_t kStickButtonThreshold = 32767 / 2;    // Ryujinx Hid.cs: short.MaxValue / 2
 constexpr uint64_t kSampleNs = 5000000;       // 5 ms between samples (200 Hz), in ns (ScarletNX hid_motion.h dt_ns)
 constexpr uint32_t kResultInvalidNpadId = res(202, 123);       // Ryujinx ResultCode.InvalidNpadIdType
 constexpr uint32_t kResultInvalidDeviceIndex = res(202, 124);  // Ryujinx ResultCode.InvalidDeviceIndex
@@ -156,6 +155,7 @@ struct HidState {
     std::atomic<int> resources{0};          // live IAppletResource objects
     std::atomic<bool> background{true};     // the thread samples only when this is set
     std::atomic<bool> stop{false};
+    std::mutex sampler_mutex;
     std::thread sampler;
 };
 
@@ -228,21 +228,15 @@ void init_shm(uint8_t* host) {
 
 // Creates the shared memory on first use, and again when the kernel region it lived in is gone (tests re-initialise the runtime).
 // Caller holds st().mu.
-bool shm_ready(HidState& s) {
-    if (s.shm && s.shm->ok() && mem::is_mapped(s.shm->host(), kSize)) return true;
-    s.shm.emplace(kSize, "hid");
-    if (!s.shm->ok()) {
-        s.shm.reset();
-        return false;
+ServiceSharedMemory::View shm_view(HidState& s) {
+    if (s.shm) {
+        auto view = s.shm->view();
+        if (view.host && mem::is_mapped(view.host, kSize)) return view;
     }
-    init_shm(reinterpret_cast<uint8_t*>(s.shm->host()));
-    return true;
-}
-
-// Always through host(): it moves to the guest's view once the guest maps the object. Caller holds st().mu.
-uint8_t* host_of(HidState& s) {
-    if (!shm_ready(s)) return nullptr;
-    return reinterpret_cast<uint8_t*>(s.shm->host());
+    s.shm.emplace(kSize, "hid");
+    auto view = s.shm->view();
+    if (view.host) init_shm(reinterpret_cast<uint8_t*>(view.host));
+    return view;
 }
 
 void w32(uint8_t* p, uint64_t off, uint32_t v) { std::memcpy(p + off, &v, 4); }
@@ -304,20 +298,7 @@ uint32_t attributes_of_tag(uint32_t tag) {
     return a;
 }
 
-// Ryujinx Hid.cs UpdateStickButtons: a stick past half its range sets the direction bit (Dy > threshold is Up).
-uint64_t stick_buttons(const StickValue& l, const StickValue& r) {
-    using namespace nxrt::hid;
-    uint64_t b = 0;
-    if (l.x < -kStickButtonThreshold) b |= btn(kBtnStickLLeft);
-    if (l.x > kStickButtonThreshold) b |= btn(kBtnStickLRight);
-    if (l.y < -kStickButtonThreshold) b |= btn(kBtnStickLDown);
-    if (l.y > kStickButtonThreshold) b |= btn(kBtnStickLUp);
-    if (r.x < -kStickButtonThreshold) b |= btn(kBtnStickRLeft);
-    if (r.x > kStickButtonThreshold) b |= btn(kBtnStickRRight);
-    if (r.y < -kStickButtonThreshold) b |= btn(kBtnStickRDown);
-    if (r.y > kStickButtonThreshold) b |= btn(kBtnStickRUp);
-    return b;
-}
+
 
 // Ryujinx NpadDevices.SetupNpad: what a pad of this style looks like the moment it appears (or leaves). tag 0 clears the pad.
 void apply_style(uint8_t* e, uint32_t tag, const NpadInput& in) {
@@ -667,15 +648,16 @@ void sampler_main(HidState* s) {
     }
 }
 
-// Caller holds st().mu.
 void ensure_sampler(HidState& s) {
-    if (!s.sampler.joinable()) s.sampler = std::thread(sampler_main, &s);
+    std::lock_guard guard(s.sampler_mutex);
+    if (!s.stop && !s.sampler.joinable()) s.sampler = std::thread(sampler_main, &s);
 }
 
 // Joy assignment of one entry, written straight into the shared memory (the sampler keeps it until the next style change).
 void set_joy_assignment(HidState& s, int idx, uint32_t mode) {
     if (idx < 0) return;
-    uint8_t* host = host_of(s);
+    auto view = shm_view(s);
+    auto* host = reinterpret_cast<uint8_t*>(view.host);
     if (host) w32(host + kNpads + static_cast<uint64_t>(idx) * kNpadEntrySize, kJoyAssignmentMode, mode);
 }
 
@@ -739,7 +721,7 @@ public:
         add_cmd(0, "GetSharedMemoryHandle", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             HidState& s = st();
             std::lock_guard<std::mutex> lk(s.mu);
-            if (!shm_ready(s)) return kernel::kOutOfMemory;
+            if (!shm_view(s).host) return kernel::kOutOfMemory;
             const uint32_t h = s.shm->new_handle();
             if (!h) return kResultNoHandle;
             rsp.out_copy.push_back(h);
@@ -761,10 +743,7 @@ std::shared_ptr<ipc::Service> make_vibration_list() {
 void setup_hid(ipc::Service& svc) {
     // ---- resource and the device activations
     svc.add_cmd(0, "CreateAppletResource", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            ensure_sampler(st());
-        }
+        ensure_sampler(st());
         rsp.push_object(std::make_shared<AppletResource>());
         NXLOG_I("hid", "CreateAppletResource");
         return 0;
@@ -1221,71 +1200,33 @@ void setup_hid(ipc::Service& svc) {
     ignore_cmd(svc, 3143, "Cmd3143");
 }
 
-void hid_stop_sampler(HidState& s) {
+// Caller holds sampler_mutex, never mu: an in-flight sample may still need mu.
+void stop_sampler(HidState& s) {
     s.stop.store(true);
     if (s.sampler.joinable()) s.sampler.join();
-    s.stop.store(false);
 }
 
 }  // namespace
 
+void stop_hid_sampling() {
+    auto& s = st();
+    std::lock_guard guard(s.sampler_mutex);
+    stop_sampler(s);
+}
+
 void register_hid() {
+    {
+        auto& s = st();
+        std::lock_guard guard(s.sampler_mutex);
+        s.stop.store(false);
+    }
     add("hid", [] { return make_iface("nn::hid::IHidServer", setup_hid); });
 }
 
-// ---- nn::hid::detail::GetNpadStates answered on the host (NXRT_HID_NPAD_HLE=1) ---------------------------------------------
-// The SDK's own reader copies the state out of the applet shared memory through a per-style pointer table. Hookshot (the NS2
-// Ocarina of Time recomp, host/nn_hid.c) instead overrides these entry points and writes the state straight into the caller's
-// buffer for every style. Doing the same here makes the guest's input independent of that table (HANDOVER 86.18).
-static void npad_hle_states(Ctx* c) {
-    const int want = static_cast<int>(c->x[2]);
-    uint32_t id = 0;
-    if (c->x[3] && is_mapped(c->x[3], 4)) std::memcpy(&id, reinterpret_cast<const void*>(c->x[3]), 4);
-    const int idx = index_of_npad_id(id);
-    InputSnapshot snap;
-    if (auto src = nxrt::hid::input_source()) src->poll(snap);
-    NpadInput in{};
-    if (idx >= 0) in = snap.npad[slot_of_index(static_cast<uint32_t>(idx))];
-    static int64_t sampling = 0;
-    const int n = want > 0 ? want : 0;
-    for (int i = 0; i < n; ++i) {
-        const uint64_t e = c->x[1] + static_cast<uint64_t>(i) * sizeof(NpadCommonState);
-        if (!is_mapped(e, sizeof(NpadCommonState))) break;
-        NpadCommonState s{};
-        s.sampling = static_cast<uint64_t>(++sampling);
-        s.buttons = in.buttons | stick_buttons(in.left, in.right);
-        s.lx = std::clamp<int32_t>(in.left.x, -32767, 32767);
-        s.ly = std::clamp<int32_t>(in.left.y, -32767, 32767);
-        s.rx = std::clamp<int32_t>(in.right.x, -32767, 32767);
-        s.ry = std::clamp<int32_t>(in.right.y, -32767, 32767);
-        s.attributes = in.connected ? (kAttrConnected | kAttrWired) : 0u;
-        std::memcpy(reinterpret_cast<void*>(e), &s, sizeof s);
-    }
-    if (c->x[0] && is_mapped(c->x[0], 4)) *reinterpret_cast<int*>(c->x[0]) = n;
-    c->x[0] = 0;   // Result
-}
-
-void install_npad_hle() {
-    if (!std::getenv("NXRT_HID_NPAD_HLE")) return;
-    static const char* names[] = {
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadFullKeyStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_17NpadHandheldStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadJoyDualStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadJoyLeftStateEiRKj",
-        "_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_17NpadJoyRightStateEiRKj",
-    };
-    for (const char* n : names) {
-        nxrt::hle_register(n, npad_hle_states);
-        nxrt::module_override_symbol(n);
-    }
-    NXLOG_I("hid", "nn::hid::detail::GetNpadStates answered on the host (%zu styles, NXRT_HID_NPAD_HLE)",
-            sizeof names / sizeof names[0]);
-}
-
-
 void hid_reset() {
     HidState& s = st();
-    hid_stop_sampler(s);
+    std::lock_guard sampler_guard(s.sampler_mutex);
+    stop_sampler(s);
     std::lock_guard<std::mutex> lk(s.mu);
     s.supported_styles = kDefaultStyles;
     s.supported_index_mask = kDefaultIdMask;
@@ -1313,11 +1254,12 @@ void hid_reset() {
     g_jc2_active.store(false);
     s.background.store(true);
     for (auto& e : s.style_event) e = ServiceEvent();
-    if (s.shm && s.shm->ok() && mem::is_mapped(s.shm->host(), kSize)) {
-        init_shm(reinterpret_cast<uint8_t*>(s.shm->host()));
-    } else {
-        s.shm.reset();   // created again on first use
+    if (s.shm) {
+        auto view = s.shm->view();
+        if (view.host && mem::is_mapped(view.host, kSize)) init_shm(reinterpret_cast<uint8_t*>(view.host));
+        else s.shm.reset();
     }
+    s.stop.store(false);
 }
 
 void hid_sample_once() {
@@ -1325,7 +1267,8 @@ void hid_sample_once() {
     const InputSnapshot snap = read_input();
     const bool docked = profile().docked;
     std::lock_guard<std::mutex> lk(s.mu);
-    uint8_t* host = host_of(s);
+    auto view = shm_view(s);
+    auto* host = reinterpret_cast<uint8_t*>(view.host);
     if (!host) return;
     if (s.npad_active) {
         for (uint32_t i = 0; i < kNpadCount; ++i) sample_npad(s, host, i, snap, docked);

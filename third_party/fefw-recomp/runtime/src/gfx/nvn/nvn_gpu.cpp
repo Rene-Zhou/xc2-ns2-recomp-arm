@@ -4,10 +4,13 @@
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
 #include "nxrt/nvn_backend.h"
+#include "nvn_movie.h"
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -144,6 +147,7 @@ struct Gpu {
 };
 
 Gpu* g = nullptr;
+thread_local Frame* g_recording_frame = nullptr;
 void flush_batch();   // [nvn] submit_batch, below
 std::mutex g_install_mu;
 
@@ -221,7 +225,6 @@ void retire(int64_t budget_ns = 0) {
     }
 }
 
-thread_local bool t_render_thread = false;
 // [nvn] test_throw_every = N (tests only): every Nth recorded submission and every Nth present throws std::bad_alloc, to check that
 // a failed render job costs a frame and nothing else.
 void test_throw(std::atomic<uint64_t>& n) {
@@ -231,6 +234,8 @@ void test_throw(std::atomic<uint64_t>& n) {
 std::atomic<uint64_t> g_test_records{0}, g_test_presents{0};
 template <class Fn> struct OnExit { Fn fn; ~OnExit() { fn(); } };
 template <class Fn> OnExit<Fn> on_exit(Fn fn) { return OnExit<Fn>{std::move(fn)}; }
+#ifdef _WIN32
+thread_local bool t_render_thread = false;
 std::atomic<int> g_render_throw_reports{0};
 
 // A C++ exception thrown on the render thread is caught by render_loop, which aborts that job; the first few are logged with
@@ -246,13 +251,18 @@ LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#endif
+
 void render_loop() {
+#ifdef _WIN32
     t_render_thread = true;
     static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
     (void)veh;
+#endif
     g->tid = std::this_thread::get_id();
     log_set_thread_name("nvn-render");
     diag_register_thread("nvn-render", nullptr);   // so the freeze watchdog and the stall sampler can see its stack
+    auto unregister = on_exit([] { diag_unregister_thread(); });
     nxrt::hitch_set_render_thread();
     for (;;) {
         std::function<void()> job;
@@ -654,6 +664,7 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 }
 
 // ---- general helpers ---------------------------------------------------------------------------------------------------
+Frame* recording_frame() { return g_recording_frame; }
 bool on_render_thread() { return g && std::this_thread::get_id() == g->tid; }
 gfx::Device& device() { return *g->dev; }
 VkDevice vkdev() { return g->dev->device(); }
@@ -679,6 +690,23 @@ void defer_destroy(std::function<void()> fn) {
     std::lock_guard<std::mutex> lk(g->dmu);
     g->pending_destroy.push_back(std::move(fn));
     g_gauge_deferred.add(1);
+}
+
+void flush_deferred_destroys() {
+    if (!g || !on_render_thread()) return;
+    flush_batch();
+    if (!g->dev->device_lost()) g->dev->wait_idle();
+    // Idling waits for submitted work only. Keep resources referenced by the
+    // recording frame alive until its timeline serial completes.
+    const uint64_t done = g->dev->device_lost() ? UINT64_MAX : read_completed();
+    for (;;) {
+        drain_pending_destroy();
+        if (g->deferred.empty() || g->deferred.front().serial > done) break;
+        auto fn = std::move(g->deferred.front().fn);
+        g->deferred.pop_front();
+        g_gauge_deferred.sub(1);
+        fn();
+    }
 }
 
 void run_on_render_thread(const std::function<void()>& fn) {
@@ -917,14 +945,19 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.timed = true;
         s.cpu_t0 = ft::now_ns();
     }
+    Frame* previous = g_recording_frame;
+    g_recording_frame = &f;
+    auto clear_frame = on_exit([previous] { g_recording_frame = previous; });
     bool aborted = false;
     try {
         test_throw(g_test_records);
         record(f);
+        if (f.staged) staged_publish_aliases(f);
     } catch (const std::exception& e) {
         // An empty command buffer still signals the serial, so every wait for it (fences, the game's syncs, slot reuse) returns.
         NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
                 static_cast<unsigned long long>(serial), e.what());
+        f.staged.reset();
         replay_abort_submit();
         vkResetCommandPool(g->dev->device(), s.pool, 0);
         s.pro_next = 0;
@@ -935,11 +968,22 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.gp_labels.clear();
         aborted = true;
     }
+    if (f.staged) {
+        VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &host;
+        vkCmdPipelineBarrier2(s.cb, &dep);
+    }
     if (g->gpool && !aborted) gpass_stamp(f, "tail", 0);
     if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
     vkEndCommandBuffer(s.cb);
     s.pro_final = end_prologue(s);
-    if (!unsignalled) {
+    if (!unsignalled && !f.staged) {
         s.serial = serial;
         g->submitted = serial;
         g->last_submitted.store(serial);
@@ -949,7 +993,9 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
         return serial;
     }
-    flush_batch();      // debug path: submitted on its own, after everything recorded before it, signalling nothing
+    // A staged submission publishes guest memory before its public serial can signal.
+    // This also serializes reuse of persistently mapped shadows across split/batched work.
+    flush_batch();
     VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
     uint32_t ncb = 0;
     if (s.pro_final) cbi[ncb++].commandBuffer = s.pro_final;
@@ -963,15 +1009,47 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         const uint64_t tl = nxrt::hitch_ticks();
         std::unique_lock<std::mutex> lk(g->dev->queue_mutex());
         nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
-        r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
-        if (r == VK_SUCCESS) vkQueueWaitIdle(g->dev->queue());   // nothing else tells when it is done
-        else {
+        r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+        if (f.staged && r == VK_SUCCESS) {
+            r = vkQueueWaitIdle(g->dev->queue());
             lk.unlock();
-            g->dev->note_device_lost(r, "nvn sync submit(vkQueueSubmit2)");
+            if (r == VK_SUCCESS) staged_upload(f);
+            lk.lock();
+        }
+        if (r == VK_SUCCESS) r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
+        if (r == VK_SUCCESS) r = vkQueueWaitIdle(g->dev->queue());
+        lk.unlock();
+        if (f.staged && r == VK_SUCCESS) staged_readback(f);
+        if (r != VK_SUCCESS) {
+            NXLOG_E(kTag, "synchronous NVN submission failed (%d)", static_cast<int>(r));
+            g->dev->note_device_lost(r, "nvn synchronous submission");
+        }
+        if (f.staged && !unsignalled && !g->dev->device_lost()) {
+            // Even if the driver rejected this submit, retire its serial after all
+            // earlier work. A guest fence waiting on a dropped submit must wake.
+            if (r != VK_SUCCESS) {
+                std::lock_guard<std::mutex> queue_lock(g->dev->queue_mutex());
+                r = vkQueueWaitIdle(g->dev->queue());
+            }
+            if (r == VK_SUCCESS) {
+                VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                signal.semaphore = g->timeline;
+                signal.value = serial;
+                r = vkSignalSemaphore(g->dev->device(), &signal);
+            }
+            if (r != VK_SUCCESS) g->dev->note_device_lost(r, "nvn staged completion");
         }
     }
+    if (!unsignalled) {
+        s.serial = serial;
+        g->submitted = g->flushed = serial;
+        g->last_submitted.store(serial);
+        g->flushed_pub.store(serial);
+        after_flush(serial);
+        g->ctr.submits.fetch_add(1);
+    }
     g->recording = 0;
-    s.serial = 0;
+    if (unsignalled) s.serial = 0;
     return serial;
 }
 
@@ -981,7 +1059,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
 // recorded. The command buffer recorded so far goes to the queue on its own (no signal: the frame's serial is signalled by its last part),
 // and the recording continues in a fresh one that starts with a full memory barrier, so everything the earlier part wrote is visible to it.
 bool split_flush(Frame& f) {
-    if (!g || !f.slot || f.cb == VK_NULL_HANDLE || g->dev->device_lost()) return false;
+    if (!g || !f.slot || f.cb == VK_NULL_HANDLE || g->dev->device_lost() || f.staged) return false;
     Slot* s = static_cast<Slot*>(f.slot);
     flush_batch();                          // anything queued before this goes first (one queue: submission order is the order here)
     if (g->dev->device_lost()) return false;
@@ -1442,8 +1520,12 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     {   // [nvn] submit_batch: auto = frame under Wine (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
+#ifdef _WIN32
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
         const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+#else
+        constexpr bool wine = false;
+#endif
         const std::string how = b == "auto" ? (wine ? "auto, Wine" : "auto, not Wine") : b;
         if (b == "auto") b = wine ? "frame" : "1";
         gp->frame_batch = b == "frame";
@@ -1614,6 +1696,13 @@ namespace nxrt::nvn {
 bool install_backend(const BackendDesc& desc) {
     if (!desc.device) return false;
     if (!be::gpu::bring_up(*desc.device, desc.renderer, desc.limiter, desc.keep_aspect)) return false;
+#ifdef _WIN32
+    be::present_movie_tick.store(desc.movie_tick ? desc.movie_tick : media::movie_tick);
+    be::guest_movie_tick.store(desc.movie_tick_guest ? desc.movie_tick_guest : media::movie_tick_guest);
+#else
+    be::present_movie_tick.store(desc.movie_tick);
+    be::guest_movie_tick.store(desc.movie_tick_guest);
+#endif
     if (desc.register_entry_points) {
         install();
         register_all_impls();

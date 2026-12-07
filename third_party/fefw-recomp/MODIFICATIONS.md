@@ -1,5 +1,45 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Enabled Horizon audio services (`aud:u`, `audren:u`, `audout:u`, `audin:u`) on POSIX builds, made `audren` `ThreadBoost.h` POSIX-compatible with Apple QoS boosting, decoupled the SDL device sink factory from `nxrt_loader` via `set_device_sink_factory` / `install_device_sink`, and defaulted `npad_readers` to connected idle Player 1 / Handheld pads when no input source is installed.
+
+- 2026-12-02: Synced VAMM chunk imports and cross-chunk transfers, removed the normal movie EOS dump, added the stranded audio end-frame regression, and ported adaptive ultrawide and 16:10 rendering with F1 presets.
+
+- 2026-12-02: Ported the ImGui Vulkan overlay, performance HUD and SDL play-mode settings and input pump to macOS and Linux. POSIX graphics builds link the pinned ImGui backend.
+- 2026-12-02: RomFS native-to-UTF-8 conversion on POSIX accepts empty paths, matching Windows.
+- 2026-12-02: Log, fatal, network and miscellaneous service tests use guest memory for 39-bit HIPC buffer descriptors.
+- 2026-12-02: Darwin builds probe `__NXRT_GUEST` linker options (including `-no_huge` and default segment protection with startup `mprotect(..., PROT_NONE)`) at configure time and fall back to runtime `vm_allocate` when rejected by the host toolchain or kernel.
+- 2026-12-02: NVN memory pools use coherent mapped Vulkan buffers when host-pointer import is unavailable or refused. Replay reports unsupported logic operations, geometry shaders and transform feedback.
+- 2026-12-02: POSIX write-watch stores 128-bit MurmurHash3 digests in sparse 64-page chunks. Texture and pool scans read contiguous armed pages together and retry unreadable spans one page at a time.
+- 2026-12-02: The POSIX heap shares anonymous pages through Mach VM remaps on macOS and a memfd on Linux. The existing `[memory] heap_section` setting can select a private anonymous heap on either host.
+- 2026-12-02: Darwin executables reserve the fixed guest layout in a zero-fill Mach-O segment. Released mappings regain anonymous, inaccessible backing. GetInfo and mapping consumers use the actual size of the 39-bit alias window.
+
+- 2026-12-01: The native shader cache validates candidate pack frames before promotion and preserves records available only in the active pack. Corrupt packed SPIR-V falls back to loose data when available.
+- 2026-12-01: POSIX hosts register the HID sampler and Horizon time services. The sampler stops at player exit, and service writers hold the shared-memory view through guest mapping changes. Calendar conversion uses host timezone transitions on macOS and Linux.
+- 2026-12-01: POSIX players execute NVN command lists on Vulkan, including GPU memory pools, texture uploads, shaders, draw/compute replay, presentation, TAAU and spatial/HDR passes. Portable snapshot-based write tracking detects changes through guest aliases. Thread diagnostics, counters and the frame watchdog use native host APIs. The main thread services window events during blocking sleeps.
+- 2026-12-01: Native hosts decode Switch 2 AV1 video with dav1d and Vorbis audio with libvorbis. The player delivers decoder signals at guest SVC calls and marks written frame textures for GPU upload.
+- 2026-12-01: The POSIX runtime switches native stacks for guest SDK fibers, preserving suspended guest frames across a transfer between worker threads. The Switch 2 SDK display and graphics initialization hooks are shared between host platforms.
+- 2026-12-01: Native hosts register the display, GPU driver, applet, account, power and settings IPC services. Display shutdown joins its vsync worker.
+- 2026-12-01: Arm hosts now dispatch guest process exit, abort notifications, fatal breaks and debug strings. The POSIX diagnostic path reads guest memory under its mapping lock and flushes the log before terminating.
+- 2026-12-01: Both Arm hosts support Horizon thread priorities, virtual core masks and current-core queries. Wait queues consume guest priority and pthreads use the priority range available under their scheduling policy.
+- 2026-12-01: Native gamepad sessions borrow SDL when the player already owns its video subsystem. The Vulkan surface and swapchain remain valid through controller shutdown.
+- 2026-12-01: The texture library builds the pinned Arm ASTC decoder with NEON on AArch64 and links the portable C++ BC7 encoder. POSIX hosts no longer require the Windows DLL loader or x86 CPUID dispatch.
+- 2026-12-01: Recorded command lists keep their buffer pool alive through handle-table teardown on macOS and Linux.
+- 2026-12-01: The native guest can query texture storage, alignment and sparse layout through the shared Tegra tiler and NVN format table before a GPU texture exists.
+- 2026-12-01: The masked-clear test reports the MoltenVK 1.4.2 integer-format blending diagnostic separately. The driver emits it even with blending disabled. Pixel checks and all validation-layer messages remain part of the test.
+- 2026-12-01: Linux and macOS register the shared NVN command recorders, texture builders and samplers. Optional renderer hooks receive bind and debug events. Film buffer ranges are shared between the decoder and the recorder.
+- 2026-12-01: The renderer, NVN presentation pass, frame pacer and SDL display queries build on POSIX. NVN masked clears use typed fragment output and a full write mask for single-component integer targets when red is selected.
+- 2026-12-01: The POSIX guest NVN bootstrap now exposes the common program, command-buffer, builder, blend, depth and vertex entry points. Program prewarming and command profiling are supplied by the active replay backend.
+- 2026-12-01: The runtime reads and publishes compressed shader packs through positioned host file I/O. Promotion validates the index, and rebuilding a shorter preload order retains previous packed shader records.
+- 2026-12-01: The native Vulkan device and NVN masked-clear pass build on POSIX with the desktop runtime's Vulkan, volk and VMA pins. Portability implementations are enumerated and their required device extension enabled.
+- 2026-12-01: Ported Horizon wait queues, address arbitration, events and their SVC handlers to POSIX condition variables. Thread exit and SDL event pumping also wake or service blocked guest threads.
+- 2026-12-01: Linux and macOS share the process, memory and resource information SVCs. Thread tick queries use each guest thread's host CPU time and retain the last value after exit.
+- 2026-12-01: Open IPC sessions retain their lock and domain counter through handle-table teardown on macOS and Linux.
+- Linux and macOS run the shared HIPC/CMIF service manager and filesystem service. RomFS reads use the host volume backend for positioned reads; the shared image builder and file-read diagnostic ring also build on POSIX.
+- The native SDL controller path feeds the existing SDK Npad readers and shares button and stick mapping with play mode. Headless input and audio manage their SDL subsystem lifetimes separately.
+- The host-independent heap, protection, query, stack and shared/transfer memory SVC handlers now use the POSIX guest memory backend on Linux and macOS. Windows physical-pool allocation remains platform-specific.
+- The POSIX runtime shares the SVC dispatcher, thread, handle and tick handlers with Windows. It supplies a monotonic host clock and pthread scheduling for guest calls.
+- The Arm64 tools packager uses the shader harness publish manifest to install its declared .NET outputs.
+
 This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original GitHub repository now returns **404 / removed**; this vendored copy is preserved and maintained self-contained inside the Xenoblade Chronicles 2 NS2E recomp project). Upstream base and provenance: [UPSTREAM.md](UPSTREAM.md).
 
 | | |
@@ -19,8 +59,30 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 ## Changed files (date = last change)
 
+- 2026-12-01: The Arm64 shader-tool build can apply translator patches using the repository's exact-context Python patcher on either POSIX host.
+
+- 2026-12-01: Enabled the shared guest C++ unwinder, handlers and typeinfo matcher on POSIX. Readability queries now recognise runtime-provided host data using the process memory map.
+
+- 2026-12-01: POSIX audio uses the pinned SDL3 playback stream. Windows retains the XAudio2 device backend. Movie and game audio can open independent output streams on either platform.
+
+- 2026-12-01: Extracted host-dependent file operations from guest filesystem volumes. POSIX uses positioned I/O, directory locks and rename to publish save journals. Both platforms share the existing volume and recovery tests.
+
+- 2026-12-01: Guest handle ownership, register initialisation and TLS allocation are shared by Windows and POSIX. POSIX can adopt the main thread and start and wait for guest workers with a configured native stack.
+
+- 2026-12-01: Guest synchronisation uses standard C++ mutexes, condition variables and the monotonic clock. Moved the film activity flag to a shared source and enabled the upstream synchronisation suite on POSIX.
+
+- 2026-12-01: Shared the generated indirect call, import, hook and exclusive-store diagnostics with the POSIX loader.
+
+- 2026-12-02: The POSIX memory SVCs reserve physical memory in 64 KiB granules, track 4 KiB guest mappings and invalidate write-watch regions when backing changes. The loader and kernel combine permissions at host-page boundaries and retain exact guest permissions for queries.
+
+- 2026-12-02: Enabled the busy-mutex and spin hooks, Switch 2 codec and offline network hooks, and optional Npad readers in the POSIX loader. Shared the watchdog and executable path lookup with the fatal-report service. Enabled portable network, shared-font, logging, fatal and miscellaneous IPC services and adapted the upstream service and kernel tests to POSIX. Windows supplies the Bluetooth amiibo scanner, album PNG encoder and deterministic test-tool RNG.
+
+- 2026-12-01: The Darwin guest allocator walks the Mach VM map for a free alias window and reports failures by region.
+
 | `file` | date | change |
 |---|---|---|
+| Loader, dispatch, configuration, logging, frame trace, gauge registry and cheat memory access under `runtime/` | 2026-12-01 | Built the existing ELF/NSO loader and lifted function registry on POSIX, shared the host-independent gauge table, and applied segment protections at the host page size while retaining 4 KiB guest records. |
+| `runtime/platform/posix/`, `runtime/src/mem/memory.cpp`, `runtime/src/mem/vm_map.h` and `vm_map.cpp` | 2026-12-01 | Added POSIX fixed reservations, shared heap views and protection changes. Both host backends use the same Horizon memory map. |
 | `runtime/include/nxrt/play.h` + `runtime/src/gfx/play/play.cpp` + `runtime/docs/CONFIG.md` | 2026-12-01 | add `nxrt::play::frame_boundary_tick()` and `StartOptions::external_frame_boundary` so a game without `GamePlay::frame_update` (XC2 3.0.1 `ml::DevGraphNx::renderSyncSys` at `main+0xb8eaa0`, enabled via `[xc2] frame_boundary`) can drive frame-boundary pacing and low-latency markers without SDL event pumping or input draining, with `play::start()` reporting the active external boundary accurately. |
 | `runtime/src/gfx/play/play.cpp` + `runtime/src/gfx/extras/lowlat.cpp` | 2026-12-01 | the pacing log now separates what a game asks for from what it gets. `lowlat` used to print "limiter at the frame boundary" from `pace_in_main()` alone, while the boundary only exists inside the play-mode frame hook: a game that names no frame update (#129/#125, `frame hook 0`) was paced inside the present call with a log saying otherwise. `lowlat` now says which loop it was asked to pace, and `play.cpp` logs the effective one when it installs the hook. No behaviour change - `pace_boundary_consume()` was already false without a hook. |
 | `runtime/src/gfx/nvn/nvn_prewarm.cpp` | 2026-12-01 | read `[nvn] gpl` before the prewarm queues anything. `gpl_active()` was only reached from the first draw, which is after `prewarm_init()` has queued every recorded key: on a machine that dies during the first-frame pipeline batch the "pipeline libraries off" line never appeared, so the switch looked ignored (#154). Measured before/after on the same tree: the line moved from 28 us after the queue to 4.7 ms before it. |

@@ -186,9 +186,10 @@ NXTEST(nsd_environment_and_resolve) {
     char env_id[8] = {};
     CHECK_EQ(nsd.call(11, nxsvc::Args().buf_c(env_id, 8)).result, 0u);   // GetEnvironmentIdentifier: "lp1"
     CHECK(std::memcmp(env_id, "lp1", 3) == 0);
-    char name[0x100] = "example.invalid";
+    auto& name = nxsvc::guest_array<0x100, char>();
+    std::memcpy(name, "example.invalid", sizeof "example.invalid");
     char out[0x100] = {};
-    CHECK_EQ(nsd.call(20, nxsvc::Args().buf_x(name, 0x100).buf_c(out, 0x100)).result, 0u);   // Resolve: the name as it was
+    CHECK_EQ(nsd.call(20, nxsvc::Args().buf_x(name, sizeof name).buf_c(out, 0x100)).result, 0u);   // Resolve: the name as it was
     CHECK(std::memcmp(out, "example.invalid", 16) == 0);
 }
 
@@ -197,9 +198,9 @@ NXTEST(ngct_returns_text_unchanged) {
     nxsvc::Session ngct = nxsvc::connect("ngct:u");
     REQUIRE(ngct.valid());
     char text[] = "hello";
-    CHECK_EQ(ngct.call(0, nxsvc::Args().buf_a(text, 5)).get<uint8_t>(0), 0);   // Match: nothing found
+    CHECK_EQ(ngct.call(0, nxsvc::Args().send_bytes(text, 5)).get<uint8_t>(0), 0);   // Match: nothing found
     char out[8] = {};
-    CHECK_EQ(ngct.call(1, nxsvc::Args().buf_a(text, 5).buf_c(out, 5)).result, 0u);   // Filter: the text back
+    CHECK_EQ(ngct.call(1, nxsvc::Args().send_bytes(text, 5).buf_c(out, 5)).result, 0u);   // Filter: the text back
     CHECK(std::memcmp(out, "hello", 5) == 0);
 }
 
@@ -209,9 +210,9 @@ NXTEST(ngc_masks_nothing) {
     nxsvc::Session ngc = nxsvc::connect("ngc:u");
     REQUIRE(ngc.valid());
     char text[] = "Josh";
-    CHECK_EQ(ngc.call(1, nxsvc::Args().buf_a(text, 5)).get<uint32_t>(0), 0u);   // Check: nothing matched
-    char out[8] = {};
-    nxsvc::Reply r = ngc.call(2, nxsvc::Args().buf_a(text, 5).buf_b(out, sizeof out));
+    CHECK_EQ(ngc.call(1, nxsvc::Args().send_bytes(text, 5)).get<uint32_t>(0), 0u);   // Check: nothing matched
+    auto& out = nxsvc::guest_array<8, char>();
+    nxsvc::Reply r = ngc.call(2, nxsvc::Args().send_bytes(text, 5).buf_b(out, sizeof out));
     CHECK_EQ(r.result, 0u);                                                     // Mask: success,
     CHECK_EQ(r.get<uint32_t>(0), 0u);                                           // no word masked,
     CHECK(std::memcmp(out, "Josh", 5) == 0);                                    // the text back

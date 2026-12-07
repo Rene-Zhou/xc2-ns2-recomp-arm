@@ -5,9 +5,15 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include "../diag/executable_path.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
 #include <intrin.h>
+#else
+#include <sys/resource.h>
+#include <sys/utsname.h>
+#endif
 
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_keyboard.h>
@@ -186,13 +192,10 @@ void clear_imgui_input(ImGuiContext* ctx) {
 }  // namespace
 
 namespace {
-std::atomic<int> g_shader_backlog{0};
 inline ImU32 rgba_to_imu32(uint32_t rgba) {
     return IM_COL32((rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
 }
 }
-void set_shader_backlog(int pending) { g_shader_backlog.store(pending < 0 ? 0 : pending, std::memory_order_relaxed); }
-int shader_backlog() { return g_shader_backlog.load(std::memory_order_relaxed); }
 
 void HudCanvas::rect_filled(float x0, float y0, float x1, float y1, uint32_t rgba, float rounding) const {
     if (draw_list) static_cast<ImDrawList*>(draw_list)->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), rgba_to_imu32(rgba), rounding);
@@ -436,6 +439,7 @@ struct Overlay::Impl {
         int gpu_power_w = -1;
         int gpu_clock_mhz = -1;
         // Dynamic vendor telemetry handles (loaded lazily on first detailed HUD sample)
+#ifdef _WIN32
         bool vendor_init = false;
         HMODULE adl_dll = nullptr;
         void* adl_ctx = nullptr;
@@ -456,6 +460,7 @@ struct Overlay::Impl {
         NvmlTempFn nvml_temp = nullptr;
         NvmlPowerFn nvml_power = nullptr;
         NvmlClockFn nvml_clock = nullptr;
+#endif
         // Per-frame backend telemetry (delta between 250 ms samples)
         bool have_be_prev = false;
         uint64_t prev_presents = 0;
@@ -750,9 +755,16 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         bool font_loaded = false;
         std::error_code ec;
         static const char* const kCjkFonts[] = {
+#if defined(__APPLE__)
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+#elif defined(__linux__)
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+#else
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
             "C:\\Windows\\Fonts\\simhei.ttf",
+#endif
         };
         for (const char* path : kCjkFonts) {
             if (std::filesystem::exists(path, ec) && !ec) {
@@ -772,14 +784,8 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         // next to the exe (same convention as fonts/DejaVuSans.ttf for the shared-font service); a checkout run finds it
         // under assets/fonts.
         static const char* const kBundledFont = "SourceHanSansSC-Regular.otf";
-        const auto exe_dir_for_fonts = [] {
-            char b[MAX_PATH];
-            const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
-            if (!n || n >= MAX_PATH) return std::filesystem::path();
-            return std::filesystem::path(std::string(b, n)).parent_path();
-        };
         std::vector<std::filesystem::path> bundled;
-        if (const std::filesystem::path ex = exe_dir_for_fonts(); !ex.empty()) {
+        if (const std::filesystem::path ex = std::filesystem::path(nxrt::detail::executable_path()).parent_path(); !ex.empty()) {
             bundled.push_back(ex / "fonts" / kBundledFont);
             bundled.push_back(ex / "assets" / "fonts" / kBundledFont);
         }
@@ -860,7 +866,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     ii.Device = ctx.device->device();
     ii.QueueFamily = ctx.device->queue_family();
     ii.Queue = ctx.device->queue();
-    ii.DescriptorPoolSize = 16;
+    ii.DescriptorPoolSize = 256;
     ii.MinImageCount = 2;
     ii.ImageCount = std::max(2u, ctx.renderer->image_count());
     ii.UseDynamicRendering = true;
@@ -1436,6 +1442,7 @@ void Overlay::Impl::refresh_counter_text(double now_s) {
 
 namespace {
 
+#ifdef _WIN32
 uint64_t ft_to_u64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
 }
@@ -1472,10 +1479,17 @@ struct NvmlUtil {
     unsigned int gpu;
     unsigned int memory;
 };
+#else
+std::string query_cpu_brand_string() {
+    struct utsname host{};
+    return uname(&host) == 0 ? host.machine : "CPU";
+}
+#endif
 
 }  // namespace
 
 void Overlay::Impl::shutdown_perf_hud() {
+#ifdef _WIN32
     if (perf.adl_ctx && perf.adl_destroy) {
         perf.adl_destroy(perf.adl_ctx);
         perf.adl_ctx = nullptr;
@@ -1493,6 +1507,7 @@ void Overlay::Impl::shutdown_perf_hud() {
         perf.nvml_dll = nullptr;
     }
     perf.vendor_init = false;
+#endif
 }
 
 void Overlay::Impl::refresh_perf_hud(double now_s) {
@@ -1533,6 +1548,7 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
     if (now_s - perf.hw_last_s < 0.50) return;
     perf.hw_last_s = now_s;
 
+#ifdef _WIN32
     // 1. CPU utilization (total & this game process)
     FILETIME s_idle{}, s_kern{}, s_user{}, p_create{}, p_exit{}, p_kern{}, p_user{};
     if (GetSystemTimes(&s_idle, &s_kern, &s_user) &&
@@ -1571,6 +1587,18 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
         perf.ram_game_gb = static_cast<double>(pmc.WorkingSetSize) / kGiB;
     }
 
+#else
+    struct rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#ifdef __APPLE__
+        constexpr double units_per_gib = 1073741824.0;  // bytes
+#else
+        constexpr double units_per_gib = 1048576.0;     // KiB
+#endif
+        perf.ram_game_gb = static_cast<double>(usage.ru_maxrss) / units_per_gib;
+    }
+#endif
+
     // 3. VRAM via Vulkan VK_EXT_memory_budget (fallback: device vram_bytes)
     if (ctx.device && ctx.device->physical() != VK_NULL_HANDLE) {
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
@@ -1596,6 +1624,7 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
         }
     }
 
+#ifdef _WIN32
     // 4. GPU utilization / temp / power / clock via dynamic AMD ADL2 or NVIDIA NVML
     const uint32_t vid = ctx.device ? ctx.device->gpu().vendor_id : 0;
     if (!perf.vendor_init) {
@@ -1668,6 +1697,9 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
         unsigned int clk = 0;
         if (perf.nvml_clock && perf.nvml_clock(perf.nvml_dev, 0, &clk) == 0) perf.gpu_clock_mhz = static_cast<int>(clk);
     }
+#else
+    perf.gpu_util_pct = -1;
+#endif
     if (perf.gpu_util_pct < 0 && snap.valid && snap.avg_ms > 0.1 && perf.gpu_busy_ms > 0.0) {
         perf.gpu_util_pct = std::clamp(static_cast<int>(std::lround(100.0 * perf.gpu_busy_ms / snap.avg_ms)), 0, 100);
     }
@@ -1781,7 +1813,12 @@ void Overlay::Impl::draw_perf_hud(const FrameInfo& f, double now_s) {
     else std::snprintf(buf1, sizeof buf1, "-- GB");
     draw_c(col1, y, cWhite, buf1);
     if (perf.ram_game_gb > 0.0) {
-        std::snprintf(buf3, sizeof buf3, zh ? "游戏 %.1f GB" : "game %.1f GB", perf.ram_game_gb);
+#ifdef _WIN32
+        const char* label = zh ? "游戏 %.1f GB" : "game %.1f GB";
+#else
+        const char* label = zh ? "游戏峰值 %.1f GB" : "game peak %.1f GB";
+#endif
+        std::snprintf(buf3, sizeof buf3, label, perf.ram_game_gb);
         draw_r(y, cWhite, buf3);
     }
     y += line_h;

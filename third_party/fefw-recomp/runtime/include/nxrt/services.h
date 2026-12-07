@@ -28,6 +28,7 @@ namespace nxrt::services {
 void register_all();
 // Puts the process-wide state of every service back to its start-up value (tests, a restart of the guest).
 void reset_all();
+void stop_hid_sampling();  // stop and join the shared-memory sampler before tearing down the guest
 // Names of the services register_all() registers (sorted).
 std::vector<std::string> registered_names();
 
@@ -75,6 +76,18 @@ private:
 class ServiceSharedMemory {
 public:
     explicit ServiceSharedMemory(uint64_t size, const char* name = "");
+    struct View {
+        explicit View(std::shared_ptr<kernel::KSharedMemory> obj = {})
+            : owner(std::move(obj)),
+              guard(owner ? std::unique_lock(owner->view_mutex) : std::unique_lock<std::mutex>{}),
+              host(owner ? owner->host : 0) {}
+    private:
+        std::shared_ptr<kernel::KSharedMemory> owner;
+        std::unique_lock<std::mutex> guard;
+    public:
+        uint64_t host;
+    };
+    View view() const { return View(obj_); } // pins the address across all reads/writes through this view
     uint64_t host() const { return obj_ ? obj_->host : 0; }
     uint64_t size() const { return obj_ ? obj_->size : 0; }
     uint32_t new_handle() const;            // a new handle onto the same object (each handle is closed by the guest)

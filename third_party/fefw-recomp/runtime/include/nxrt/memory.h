@@ -6,6 +6,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#ifndef _WIN32
+#include <string>
+#endif
 #include <utility>
 #include <vector>
 
@@ -27,7 +30,8 @@ constexpr uint64_t kHeapMax = 0x300000000ull;       // 12 GiB for the heap view 
 // 0x6000000000 because 128 GiB from there would run into the main image at 0x7100000000.
 constexpr uint64_t kAliasBase = 0x2000000000ull;
 constexpr uint64_t kAliasSize = 0x2000000000ull;    // 128 GiB: [0x2000000000, 0x4000000000)
-uint64_t alias_base();   // kAliasBase when host-free, else a host-free 128 GiB aligned window in [0x0800000000, kMainBase)
+uint64_t alias_base();
+uint64_t alias_size();   // usable guest alias span, up to kAliasSize
 void release_alias_guard();   // drop init()'s placeholder guard so alias granules/views can map MEM_FREE host pages
 constexpr uint64_t kStackBase = 0x7C00000000ull;    // guest thread stacks handed out by the runtime
 constexpr uint64_t kStackSize = 0x100000000ull;
@@ -41,6 +45,9 @@ enum class Prot { None, R, RW, RX, RWX };
 struct Config {
     uint64_t heap_reserve = 0;        // bytes of section; 0 = [memory] heap_gb from the config (default 6 GiB)
     bool reserve_regions = true;      // reserve the stack and kernel regions (heap view is made by heap_create)
+#ifndef _WIN32
+    std::string heap_section = "auto"; // 0/off/false selects private anonymous memory
+#endif
 };
 
 bool init(const Config& cfg = {});    // idempotent; reserves stack + kernel regions, creates nothing else
@@ -49,6 +56,13 @@ bool initialised();
 
 // ---- plain fixed mappings (images, stacks) --------------------------------------------------------------------------
 // Reserve address space at exactly `addr`. Returns false when the range is not free.
+uint64_t protection_page_size();   // minimum unit for host protection changes
+#ifndef _WIN32
+// Graphics registers this callback while snapshot regions are live.
+using WriteWatchForgetHook = void (*)(uint64_t addr, uint64_t size, bool ban);
+void set_write_watch_forget_hook(WriteWatchForgetHook hook);
+void notify_write_watch_forget(uint64_t addr, uint64_t size);
+#endif
 bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag);
 bool release_fixed(uint64_t addr);                           // release a reservation made by reserve_fixed (whole region)
 bool commit(uint64_t addr, uint64_t size, Prot p = Prot::RW);   // MEM_COMMIT (inside a reserve_fixed range or a heap view)

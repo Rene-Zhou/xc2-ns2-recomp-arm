@@ -4,12 +4,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#endif
 
 namespace nxrt::media {
 
 // Converts 8-bit planar I420 into tightly packed NV12 at dst_w x dst_h (even),
-// using SSE2 to interleave U and V planes without zero-filling overwritten pixels.
+// interleaving U and V planes without zero-filling overwritten pixels.
 inline void i420_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h,
                          uint32_t src_w, uint32_t src_h,
                          const uint8_t* py, ptrdiff_t sy,
@@ -36,6 +40,12 @@ inline void i420_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h,
         const uint8_t* v = pv + static_cast<ptrdiff_t>(r) * sv;
         uint8_t* o = uv + static_cast<size_t>(r) * uv_stride;
         uint32_t x = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        for (; x + 16 <= cw; x += 16) {
+            const uint8x16x2_t uv_pair = {{vld1q_u8(u + x), vld1q_u8(v + x)}};
+            vst2q_u8(o + 2 * x, uv_pair);
+        }
+#elif defined(__SSE2__) || defined(_M_X64)
         for (; x + 16 <= cw; x += 16) {
             const __m128i vu = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u + x));
             const __m128i vv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v + x));
@@ -44,6 +54,7 @@ inline void i420_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h,
             _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 2 * x), lo);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 2 * x + 16), hi);
         }
+#endif
         for (; x < cw; ++x) {
             o[2 * x] = u[x];
             o[2 * x + 1] = v[x];

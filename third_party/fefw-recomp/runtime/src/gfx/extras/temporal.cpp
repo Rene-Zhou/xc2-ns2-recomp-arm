@@ -432,7 +432,10 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
         }
         return VK_NULL_HANDLE;
     }
-    TemporalBackend* be = mode == UpscaleMode::Fsr3 ? temporal_ffx(gfx_device) : temporal_dlss(gfx_device, mode == UpscaleMode::Dlaa);
+    TemporalBackend* be = nullptr;
+#ifdef _WIN32
+    be = mode == UpscaleMode::Fsr3 ? temporal_ffx(gfx_device) : temporal_dlss(gfx_device, mode == UpscaleMode::Dlaa);
+#endif
     if (!be) return VK_NULL_HANDLE;
     State::TargetSet* ts = nullptr;
     if (!targets_for(s, render, out, &ts) || !ts) return VK_NULL_HANDLE;

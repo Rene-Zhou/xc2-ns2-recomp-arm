@@ -43,6 +43,7 @@
 #include "nvn_texprep.h"
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
+#include "nvn_texture_memory.h"
 #include "tegra_tiling.h"
 #include "astc2bc7.h"
 
@@ -2768,8 +2769,11 @@ void trace_dump_prepared(Texture* t, const std::string& dir) {
     // prepared level with what the untiling rules make of it.
     if (t->mem && t->storage_size) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(t->storage_size, 1u << 20));
+        std::vector<uint8_t> snapshot;
+        const uint8_t* src = texture_source(t->mem, n, snapshot);
+        if (!src) return;
         if (FILE* f = std::fopen((base + ".raw").c_str(), "wb")) {
-            std::fwrite(t->mem, 1, n, f);
+            std::fwrite(src, 1, n, f);
             std::fclose(f);
         }
     }
@@ -2899,8 +2903,11 @@ bool download_texture(Texture* t) {
     std::vector<uint8_t> lin(static_cast<size_t>(size));
     std::memcpy(lin.data(), rb.mapped, static_cast<size_t>(size));
     device().destroy_buffer(rb);
-    tegra::tile(L.desc, L.layout, lin.data(), t->mem);
-    return true;
+    std::vector<uint8_t> snapshot;
+    uint8_t* dst = texture_source(t->mem, t->storage_size, snapshot);
+    if (!dst) return false;
+    tegra::tile(L.desc, L.layout, lin.data(), dst);
+    return copy_texture_bytes(t->mem, dst, t->storage_size);
 }
 
 

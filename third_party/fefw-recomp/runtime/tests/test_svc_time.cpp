@@ -8,6 +8,8 @@
 // file is still the placeholder they fail for that reason only.
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <ctime>
 #include <vector>
 
 #include "../src/services/timezone.h"
@@ -359,10 +361,11 @@ NXTEST(svc_time_tz_load_rule_utc_matches_make_utc_rule) {
     std::memcpy(name, "UTC", 3);
     std::vector<uint8_t> want(tz::kRuleSize);
     tz::make_utc_rule(want.data());
-    std::vector<uint8_t> got(tz::kRuleSize, 0xEE);
-    nxsvc::Reply r = zone.call(4, nxsvc::Args().bytes(name, 0x24).buf_b(got.data(), got.size()));   // LoadTimeZoneRule
+    auto& got = nxsvc::guest_array<tz::kRuleSize>();
+    std::memset(got, 0xEE, sizeof got);
+    nxsvc::Reply r = zone.call(4, nxsvc::Args().bytes(name, 0x24).buf_b(got, sizeof got));   // LoadTimeZoneRule
     CHECK_EQ(r.result, 0u);
-    CHECK(got == want);
+    CHECK(std::memcmp(got, want.data(), sizeof got) == 0);
 }
 
 NXTEST(svc_time_tz_load_rule_errors) {
@@ -373,9 +376,10 @@ NXTEST(svc_time_tz_load_rule_errors) {
     std::memcpy(utc, "UTC", 3);
     char mars[0x24] = {};
     std::memcpy(mars, "Mars/Olympus", 12);
-    std::vector<uint8_t> small(0x100), big(tz::kRuleSize);
-    CHECK_EQ(zone.call(4, nxsvc::Args().bytes(utc, 0x24).buf_b(small.data(), small.size())).result, kOutOfRange);
-    CHECK_EQ(zone.call(4, nxsvc::Args().bytes(mars, 0x24).buf_b(big.data(), big.size())).result, kTzNotFound);
+    auto& small = nxsvc::guest_array<0x100>();
+    auto& big = nxsvc::guest_array<tz::kRuleSize>();
+    CHECK_EQ(zone.call(4, nxsvc::Args().bytes(utc, 0x24).buf_b(small, sizeof small)).result, kOutOfRange);
+    CHECK_EQ(zone.call(4, nxsvc::Args().bytes(mars, 0x24).buf_b(big, sizeof big)).result, kTzNotFound);
 }
 
 NXTEST(svc_time_tz_set_location_name) {
@@ -395,6 +399,38 @@ NXTEST(svc_time_tz_set_location_name) {
     CHECK_EQ(admin_tz.call(0).str(0, 0x24), std::string("UTC"));
 }
 
+#ifndef _WIN32
+NXTEST(svc_time_tz_host_calendar_matches_localtime) {
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:u");
+    nxsvc::Session zone = st.sub(st.call(3));
+    const auto location = zone.call(0);
+    REQUIRE(location.ok());
+    const char* host_zone = std::getenv("TZ");
+    if (host_zone && std::strcmp(host_zone, "America/New_York") == 0)
+        CHECK_EQ(location.str(0, 0x24), std::string("America/New_York"));
+
+    // Either side of New York's spring gap and autumn fold in 2024.
+    for (const time_t stamp : {1710053999, 1710054000, 1730611800, 1730615400}) {
+        std::tm local{};
+        REQUIRE(localtime_r(&stamp, &local) != nullptr);
+        const auto reply = zone.call(101, nxsvc::Args().i64(stamp));
+        REQUIRE(reply.ok());
+        CHECK_EQ(reply.get<int16_t>(0), local.tm_year + 1900);
+        CHECK_EQ(reply.get<int8_t>(2), local.tm_mon + 1);
+        CHECK_EQ(reply.get<int8_t>(3), local.tm_mday);
+        CHECK_EQ(reply.get<int8_t>(4), local.tm_hour);
+        CHECK_EQ(reply.get<int8_t>(5), local.tm_min);
+        CHECK_EQ(reply.get<int8_t>(6), local.tm_sec);
+        CHECK_EQ(reply.get<uint32_t>(8), static_cast<uint32_t>(local.tm_wday));
+        CHECK_EQ(reply.get<uint32_t>(12), static_cast<uint32_t>(local.tm_yday));
+        CHECK_EQ(reply.str(16, 8), std::string(local.tm_zone).substr(0, 8));
+        CHECK_EQ(reply.get<int32_t>(24), local.tm_isdst > 0 ? 1 : 0);
+        CHECK_EQ(reply.get<int32_t>(28), local.tm_gmtoff);
+    }
+}
+#endif
+
 NXTEST(svc_time_tz_to_calendar_without_rule_is_error) {
     nxsvc::Env env;
     nxsvc::Session st = nxsvc::connect("time:u");
@@ -412,7 +448,7 @@ NXTEST(svc_time_tz_to_calendar_utc_needs_tz) {
     std::vector<uint8_t> rule(tz::kRuleSize);
     tz::make_utc_rule(rule.data());
     // ToCalendarTime(1700000000) under UTC: 2023-11-14 22:13:20, Tuesday (0 = Sunday), 0-based day of year 317, "UTC", no DST, offset 0.
-    nxsvc::Reply r = zone.call(100, nxsvc::Args().i64(1700000000).buf_a(rule.data(), rule.size()));
+    nxsvc::Reply r = zone.call(100, nxsvc::Args().i64(1700000000).send_bytes(rule.data(), rule.size()));
     REQUIRE(r.ok());
     REQUIRE(r.out.size() >= 0x20);
     CHECK_EQ(r.get<int16_t>(0), 2023);
@@ -437,7 +473,7 @@ NXTEST(svc_time_tz_to_posix_utc_needs_tz) {
     std::vector<int64_t> times(10, 0);
     // CalendarTime bytes: year i16 2023, month/day/hour/minute/second i8, reserved u8.
     nxsvc::Args a = nxsvc::Args().put<int16_t>(2023).put<int8_t>(11).put<int8_t>(14).put<int8_t>(22).put<int8_t>(13).put<int8_t>(20).u8(0);
-    a.buf_a(rule.data(), rule.size()).buf_c(times.data(), static_cast<uint32_t>(times.size() * 8));
+    a.send_bytes(rule.data(), rule.size()).buf_c(times.data(), static_cast<uint32_t>(times.size() * 8));
     nxsvc::Reply r = zone.call(201, a);
     REQUIRE(r.ok());
     CHECK_EQ(r.get<uint32_t>(0), 1u);

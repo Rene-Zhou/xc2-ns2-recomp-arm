@@ -1,22 +1,21 @@
 # Architecture
 
-How a retail Switch 2 build of *Xenoblade Chronicles 2* becomes a native Windows program.
+How a retail Nintendo Switch 2 Edition build of *Xenoblade Chronicles 2* (3.0.1) runs natively on **Apple Silicon (`macos-arm64`)** and **Linux Arm64 (`linux-arm64`)**.
 
 ```
-ExeFS (NSO modules)  ──nxrecomp lift──▶  C++  ──clang-cl──▶  main.lib  ─┐
-                                                                        ├──▶  xc2_boot.exe
-runtime (fefw-recomp: kernel, services, NVN/NVN2 → Vulkan)  ───────────┘
+ExeFS (NSO modules) ──nxrecomp lift──▶ C++ ──Clang / GCC──▶ 7 module libs ──┐
+                                                                             ├──▶ xc2_boot
+POSIX / Arm64 Runtime (fefw-recomp: kernel, services, NVN/NVN2 → Vulkan) ────┘
         │
-        └─ NVN calls ──▶ command replay ──▶ Vulkan ──▶ SPIR-V (offline shader harness)
+        ├──▶ Vulkan 1.3 / MoltenVK Replay ──▶ Coherent Shadow Staging Fallback (when host import unavailable)
+        └──▶ Offline Shader Cache (spirv_harness + append-only .spv / spirv.preload.pack)
 ```
 
-## The lift
+## 1. Static Recompilation (`nxrecomp`)
 
-The game's NSO modules are translated to C++ ahead of time by [nxrecomp](https://github.com/drakolordx7/nxrecomp)
-(ARM64 → C++). The retail 3.0.1 build lifts completely (numbers from the 3.0.1 exefs; the older development build measured
-differently — 49,908 functions in `main` — see `docs/reports/LIFT-REPORT.md`):
+The seven retail NSO modules are translated ahead of time to C++ by [nxrecomp](https://github.com/drakolordx7/nxrecomp) with Arm64 patches (`tools/lifter/patches/0003-native-arm64-build.patch`). The 3.0.1 ExeFS lifts with zero untranslated instructions (older development build numbers are documented in [LIFT-REPORT.md](reports/LIFT-REPORT.md)):
 
-| module | functions | instructions | untranslated |
+| Module | Functions | Instructions | Untranslated |
 |---|---:|---:|---:|
 | `main` | 48,965 | 3,031,179 | 0 |
 | `sdk` | 45,922 | 2,148,015 | 0 |
@@ -26,49 +25,40 @@ differently — 49,908 functions in `main` — see `docs/reports/LIFT-REPORT.md`
 | `subsdk3` | 1,533 | — | 0 |
 | `rtld` | 46 | 2,408 | 0 |
 
-The generated C++ compiles into ~537 translation units and links into a **144.5 MB** executable.
+Game-specific hook addresses (`xc2/sites/`), POSIX startup/HLE glue ([`xc2/src/xc2_boot_posix.cpp`](../xc2/src/xc2_boot_posix.cpp), `xc2/src/xc2_sdk_boot.h`), Opus/audio shims, and CMake build rules ([`xc2/recomp/`](../xc2/recomp/CMakeLists.txt)) link these static libraries into the native `xc2_boot` binary.
 
-## The runtime
+## 2. POSIX & Arm64 Runtime (`third_party/fefw-recomp/`)
 
-`third_party/fefw-recomp` (a self-contained vendored fork of the removed `Goldoire/fefw-recomp` Switch runtime, see its
-[MODIFICATIONS.md](../third_party/fefw-recomp/MODIFICATIONS.md) and [UPSTREAM.md](../third_party/fefw-recomp/UPSTREAM.md)) provides everything the console would:
+`third_party/fefw-recomp` (self-contained vendored fork; see [MODIFICATIONS.md](../third_party/fefw-recomp/MODIFICATIONS.md) and [UPSTREAM.md](../third_party/fefw-recomp/UPSTREAM.md)) provides the Switch OS and graphics layers through `runtime/platform/posix/`:
 
-- **kernel**: SVCs, memory (the 39-bit address space with the Switch 2 128 GiB alias region), threads, handles.
-- **services**: `fsp-srv` (romfs, saves), `am`/`vi` (display), `hid` (input), `aud`/`hwopus`, `aoc`, `time`.
-- **NVN / NVN2**: the game's graphics API is **replayed**, not re-implemented. The guest's command stream is
-  recorded and executed against Vulkan, with the game's own render passes, barriers and presents preserved.
+* **Memory & Virtual Address Space**:
+  * Guest addresses stay within the 39-bit Horizon range (`< 0x8000000000`) because HIPC A/B/W/X buffer descriptors encode 39-bit pointers.
+  * Anonymous shared heaps avoid backing files on disk (`mach_vm_remap(copy = FALSE)` on macOS, `memfd_create` on Linux; `[memory] heap_section = 0` selects private anonymous memory).
+  * 4 KiB guest page permissions are tracked independently of Apple Silicon's 16 KiB host page granule (`svcMapPhysicalMemory`/`UnmapPhysicalMemory` and NSO RELRO support).
+  * On Apple Silicon, Option 1 reserves `[0x7000000000, 0x8000000000)` via a Mach-O `__NXRT_GUEST` zero-fill segment (with configure-time `try_run` fallback to runtime `vm_allocate`) and reports the usable alias window via `nxrt::mem::alias_size()` ([ARM64.md](ARM64.md)).
+* **Execution & OS Services**: POSIX `pthreads`, native AArch64 register-preserving fiber switching (`fiber_context.S`), Horizon kernel sync/arbitration, IPC (`fsp-srv` RomFS + atomic saves, `am`/`vi`, `hid` shared memory, `time`/`timezone`, `pl`, `misc`/`aoc:u`, `network`, `logfault`).
+* **Media & Audio**: `dav1d` AV1 + `libvorbis`/`libogg` audio decoding for cutscenes ([MEDIA.md](MEDIA.md)) and software Opus + `nn::audio` over SDL3 stereo/6-channel streams.
+* **NVN / NVN2 → Vulkan 1.3 / MoltenVK Replay**:
+  * Sparse 64-page 128-bit MurmurHash3 `write_watch` chunks with batched `read_mapped()` scans monitor CPU writes to mapped GPU pools.
+  * When `VK_EXT_external_memory_host` is unavailable or refused (as on MoltenVK or some Linux drivers), pools transparently use coherent mapped Vulkan shadow buffers.
+  * ASTC textures pass through natively where supported or transcode via NEON `astcenc` + C++ `bc7e`.
+  * Retail Arm64 frame timings have not yet been benchmarked on hardware.
 
-## The shaders
+## 3. Shader Pipeline
 
-Two sources, one pipeline:
+Two shader families feed one offline cache:
 
-- **Maxwell** (`.wishp`, control block stride 0x848) — translated from SASS to SPIR-V by Ryujinx's translator.
-- **Ampere / NVN2** (control block stride 0xd8) — the same translator plus our own SASS front end.
+* **Maxwell** (`.wishp`, control block stride `0x848`) — translated from SASS to SPIR-V by Ryujinx's shader translator.
+* **Ampere / NVN2** (control block stride `0xd8`) — translated by the bundled `.NET 10` Ampere front end + Ryujinx backend (`spirv_harness`).
 
-Translation runs **offline**, at build time, into a shader cache (21,171 programs). The game never waits for a
-translation at run time; only the driver's pipeline compile happens on first use.
+Translation runs offline into an append-only cache (`shader_cache/spirv`: **12,132** from `bf2.ard` + `ndsr.pck`, plus **5** runtime-only shaders collected via `NXRT_NVN_DUMP_MISSING`, totaling **12,137**; see [BUILD.md](BUILD.md)). Drivers only compile Vulkan/Metal pipelines on first encounter at run time.
 
-## Where the frame time goes (measured)
+## 4. Repository Layout
 
-At 1440p, in the heaviest area (the open plain, ~4,400 draws/frame):
-
-| | ms/frame |
-|---|---:|
-| replay (CPU: resolve, descriptor sets, draw calls) | 9.0 |
-| GPU (all render passes) | 7.3 |
-| present / sync | the rest |
-
-(The same scene measured 6.7 ms of GPU at 4K, which is the point of the next paragraph: the output size is not
-what costs.)
-
-The output resolution is nearly free: 4K costs no more than 1440p, because the internal chain is fixed at
-720p → 1440p and the final step to the window is a single blit.
-
-## Repository layout
-
-| path | what |
+| Path | Contents |
 |---|---|
-| `xc2/` | the game-specific half: boot glue, lift configuration, scripts, the shader patch harness |
-| `third_party/fefw-recomp/` | the runtime fork (GPL-3.0), see its MODIFICATIONS.md |
-| `tools/` | analysis and run tools (`run/`, `analysis/`, `env/`, `probe/`, `shader/`) |
-| `docs/` | build, environment, architecture, compatibility, and the reports under `docs/reports/` |
+| `xc2/` | Game-specific hooks (`sites/`), POSIX boot & shims (`src/`), 7-module CMake (`recomp/`), CTest verification suite (`tests/`) |
+| `third_party/fefw-recomp/` | Vendored Switch OS & NVN → Vulkan runtime (GPL-3.0; `MODIFICATIONS.md`) |
+| `tools/` | Arm64 setup (`setup/`), shader packager & cache builders (`shader/`), `nxrecomp` patches (`lifter/`), analysis/mod tools (`analysis/`, `mods/`), repo CI checks (`ci/`) |
+| `config/` | Machine-readable runtime config schema (`keys.tsv`) and `nxrt.ini.in` |
+| `docs/` | Guides (`ARM64.md`, `QUICKSTART.md`, `BUILD.md`, `COMPATIBILITY.md`, `ENVIRONMENT.md`, `TROUBLESHOOTING.md`, etc.) and [reports](reports/NVN-SERVICE-REPORT.md) |
