@@ -473,7 +473,7 @@ Slot& acquire_slot() {
                     ft::event(it->second, t, t + d, s.gp_labels[i].second);
                     t += d;
                 }
-            } else {   // [prof] gpu_passes without the frame trace: one summary line every 60 submissions
+            } else {   // [prof] gpu_passes without the frame trace: a summary every 60 submissions
                 static std::map<std::string, double> sum;
                 static uint64_t frames = 0;
                 for (uint32_t i = 1; i < n && i < s.gp_labels.size(); i++) {
@@ -481,13 +481,21 @@ Slot& acquire_slot() {
                     sum[s.gp_labels[i].first] += d;
                 }
                 if (++frames >= 60) {
+                    std::vector<std::pair<std::string, double>> ranked(sum.begin(), sum.end());
+                    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
                     std::string line;
-                    for (const auto& kv : sum) {
+                    unsigned part = 1;
+                    for (const auto& kv : ranked) {
                         char b[96];
                         snprintf(b, sizeof b, "%s %.2f | ", kv.first.c_str(), kv.second / static_cast<double>(frames));
+                        if (line.size() + std::strlen(b) > 1200) {
+                            NXLOG_I("gpu", "gpu pass ms avg over %llu submissions (part %u): %s", static_cast<unsigned long long>(frames), part, line.c_str());
+                            ++part;
+                            line.clear();
+                        }
                         line += b;
                     }
-                    NXLOG_I("gpu", "gpu pass ms avg over %llu submissions: %s", static_cast<unsigned long long>(frames), line.c_str());
+                    NXLOG_I("gpu", "gpu pass ms avg over %llu submissions (part %u): %s", static_cast<unsigned long long>(frames), part, line.c_str());
                     sum.clear();
                     frames = 0;
                 }
