@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Reuse immutable GPU buffers for subdivided quad meshes with matching corner data and vertex layout. The bounded cache retains the same subdivision on temporary uploads and releases its buffers at device teardown.
+
 - 2026-12-07: Measure read-only visibility boxes using their original triangles and keep isolated converted draws inside the active rendering pass. Subdivided color and depth draws use the same query, early-depth and profiling paths as other indexed draws.
 
 - 2026-12-07: Set the dynamic vertex stride when binding subdivided quad grids. This restores coverage for guest occlusion boxes and the actors they control on MoltenVK.

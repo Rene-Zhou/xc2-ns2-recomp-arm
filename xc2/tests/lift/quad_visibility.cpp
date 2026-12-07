@@ -41,7 +41,7 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
     const uint8_t faces[] = {0,1,3,2, 4,6,7,5, 0,4,5,1, 2,3,7,6, 0,2,6,4, 1,5,7,3};
     const auto vb = app.make_buffer(sizeof vertices, vertices);
     const auto ib = app.make_buffer(sizeof faces, faces);
-    const auto reports = app.make_buffer(3 * 16);
+    const auto reports = app.make_buffer(5 * 16);
     REQUIRE(vb.ptr && ib.ptr && reports.ptr);
     std::memset(reports.ptr, 0xff, reports.size);
     auto depth = app.make_texture_2d(NVN_FORMAT_DEPTH32F, 16, 16);
@@ -71,16 +71,25 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
     api.nvnDepthStencilStateSetDefaults(&state);
     api.nvnDepthStencilStateSetDepthTestEnable(&state, 1);
     api.nvnDepthStencilStateSetDepthFunc(&state, NVN_DEPTH_FUNC_LEQUAL);
-    for (unsigned i = 0; i < 3; ++i) {
-        // A depth-writing mesh must still cover pixels after subdivision.
-        // The other two draws use the read-only depth state of visibility boxes.
-        api.nvnDepthStencilStateSetDepthWriteEnable(&state, i == 0);
+    auto query_box = [&](unsigned report, bool write_depth, float clear_depth) {
+        api.nvnDepthStencilStateSetDepthWriteEnable(&state, write_depth);
         api.nvnCommandBufferBindDepthStencilState(c, &state);
-        api.nvnCommandBufferClearDepthStencil(c, i == 2 ? 0.0f : 1.0f, 1, 0, 0);
+        api.nvnCommandBufferClearDepthStencil(c, clear_depth, 1, 0, 0);
         api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
         api.nvnCommandBufferDrawElements(c, NVN_DRAW_PRIMITIVE_QUADS, NVN_INDEX_TYPE_UNSIGNED_BYTE, sizeof faces, ib.address);
-        api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + i * 16);
-    }
+        api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + report * 16);
+    };
+    query_box(0, true, 1.0f);
+    query_box(1, false, 1.0f);
+    query_box(2, false, 0.0f);
+    query_box(3, true, 1.0f);  // reuse the immutable grid
+    app.end_and_submit(*cmd);
+    app.finish();
+    // The guest reuses its vertex buffer for a box completely outside the viewport.
+    auto* coords = reinterpret_cast<float*>(vb.ptr);
+    for (size_t i = 0; i < std::size(vertices); ++i) coords[3 * i] += 2.0f;
+    api.nvnCommandBufferBeginRecording(c);
+    query_box(4, true, 1.0f);
     app.end_and_submit(*cmd);
     app.finish();
     const auto* words = reinterpret_cast<const uint64_t*>(reports.ptr);
@@ -88,6 +97,8 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
     CHECK(words[2] > 0 && words[2] != UINT64_MAX);
     if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[2], 2u * 8u * 8u);
     CHECK_EQ(words[4], 0ull);
+    CHECK_EQ(words[6], words[0]);
+    CHECK_EQ(words[8], 0ull);
     CHECK_EQ(app.validation().errors, 0ull);
     unbind_guest(&guest);
     app.shutdown();

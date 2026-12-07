@@ -5662,10 +5662,18 @@ bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
 // dark silhouette ghosts next to railings/objects. For 1..3 quads, we also require varying corner Z so 2D screen-space quads
 // (constant z=0.5) are left untouched. corner holds the 4 * quads vertex numbers, base vertex already added. A zero index count selects the original geometry.
 struct QuadSplitGrid {
-    std::vector<uint8_t> verts;
-    std::vector<uint32_t> idx;
+    uint32_t quads = 0;
+    size_t stride = 0;
+    int offset = 0;
+    float corners[16][4][3];
+    gfx::Buffer buffer;
 };
-std::unordered_map<uint64_t, QuadSplitGrid> g_qs_grids;
+// The cached buffers are immutable until device teardown. New shapes beyond either
+// limit still use the submission's upload buffers with the same subdivision.
+QuadSplitGrid g_qs_grids[32] = {};
+size_t g_qs_count = 0;
+VkDeviceSize g_qs_bytes = 0;
+constexpr VkDeviceSize kQuadGridBudget = 8u << 20;
 
 uint32_t bind_quad_split_grid(uint32_t quads, const std::vector<uint32_t>& corner) {
     const int split = quad_split_n();
@@ -5675,81 +5683,112 @@ uint32_t bind_quad_split_grid(uint32_t quads, const std::vector<uint32_t>& corne
     if (at.format != 0x22 || at.stream < 0 || at.stream >= 16) return 0;   // 0x22 = R32G32B32_SFLOAT: a bare position
     const VertexStreamInfo& si = S.stream[at.stream];
     const GState::Bind& vb = S.vtx[at.stream];
-    if (si.divisor || si.stride < at.relative_offset + 12) return 0;
+    if (si.divisor || si.stride < 12 || at.relative_offset < 0 || at.relative_offset > si.stride - 12) return 0;
     const uint8_t* base = vb.addr ? static_cast<const uint8_t*>(host_ptr(vb.addr)) : nullptr;
-    if (!base) return 0;
+    const uint64_t position_end = static_cast<uint64_t>(at.relative_offset) + 12;
+    if (!base || vb.size < position_end) return 0;
     const size_t stride = static_cast<size_t>(si.stride);
+    const uint64_t last_vertex = (vb.size - position_end) / stride;
+    float positions[16][4][3];
+    for (uint32_t k = 0; k < quads; ++k) {
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t vertex = corner[4 * k + j];
+            if (vertex > last_vertex) return 0;
+            std::memcpy(positions[k][j], base + uint64_t(vertex) * stride + at.relative_offset, sizeof positions[k][j]);
+        }
+    }
     // For 1..3 quads, skip flat screen-space quads (constant Z across all 4 corners, e.g. z=0.5 NDC quads).
     if (quads < 4) {
         bool has_3d_z = false;
         for (uint32_t k = 0; k < quads && !has_3d_z; ++k) {
-            float c0[3], cj[3];
-            std::memcpy(c0, base + uint64_t(corner[4 * k]) * stride + at.relative_offset, 12);
             for (int j = 1; j < 4; ++j) {
-                std::memcpy(cj, base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
-                if (std::fabs(cj[2] - c0[2]) > 1e-4f) { has_3d_z = true; break; }
+                if (std::fabs(positions[k][j][2] - positions[k][0][2]) > 1e-4f) { has_3d_z = true; break; }
             }
         }
         if (!has_3d_z) return 0;
     }
     const uint32_t g = uint32_t(split) + 1, nv = quads * g * g, ni = quads * uint32_t(split) * uint32_t(split) * 6;
-    // The key covers everything the grid depends on: the grid size, the stream layout and the corner positions themselves.
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&h](const void* d, size_t n) {
-        const uint8_t* q = static_cast<const uint8_t*>(d);
-        for (size_t i = 0; i < n; ++i) { h ^= q[i]; h *= 1099511628211ull; }
-    };
-    mix(&quads, sizeof quads);
-    mix(&split, sizeof split);
-    mix(&stride, sizeof stride);
-    const int32_t roff = static_cast<int32_t>(at.relative_offset);
-    mix(&roff, sizeof roff);
-    for (uint32_t k = 0; k < quads; ++k)
-        for (int j = 0; j < 4; ++j) mix(base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
-    auto found = g_qs_grids.find(h);
-    if (found == g_qs_grids.end()) {
-        if (g_qs_grids.size() >= 32) g_qs_grids.clear();   // a handful of cloud-sea draws; never grow without bound
-        QuadSplitGrid gr;
-        gr.verts.assign(static_cast<size_t>(nv) * stride, 0);
+    const VkDeviceSize grid_size = static_cast<VkDeviceSize>(nv) * stride;
+    const VkDeviceSize index_size = static_cast<VkDeviceSize>(ni) * sizeof(uint32_t);
+    const VkDeviceSize index_offset = (grid_size + 3) & ~VkDeviceSize(3);
+    const VkDeviceSize total = index_offset + index_size;
+
+    // Compare the actual corner bits: the guest may rewrite the same vertex buffer.
+    // The split count is fixed by quad_split_n() for the life of the process.
+    const size_t corner_bytes = quads * sizeof positions[0];
+    VkBuffer vertex_buffer = VK_NULL_HANDLE, index_buffer = VK_NULL_HANDLE;
+    VkDeviceSize vertex_bind_offset = 0, index_bind_offset = index_offset;
+    for (size_t i = 0; i < g_qs_count; ++i) {
+        const auto& grid = g_qs_grids[i];
+        if (grid.quads == quads && grid.stride == stride && grid.offset == at.relative_offset &&
+            std::memcmp(grid.corners, positions, corner_bytes) == 0) {
+            vertex_buffer = index_buffer = grid.buffer.buffer;
+            break;
+        }
+    }
+    if (!vertex_buffer) {
+        gfx::Buffer resident;
+        if (g_qs_count < std::size(g_qs_grids) && total <= kQuadGridBudget - g_qs_bytes) {
+            device().create_buffer(total, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                   gfx::MemoryUse::Upload, &resident, "nvn quad grid");
+            if (resident && !resident.mapped) device().destroy_buffer(resident);
+        }
+        uint8_t* vertices;
+        uint32_t* indices;
+        if (resident) {
+            vertices = static_cast<uint8_t*>(resident.mapped);
+            indices = reinterpret_cast<uint32_t*>(vertices + index_offset);
+            vertex_buffer = index_buffer = resident.buffer;
+        } else {
+            const UploadAlloc vbuf = F->upload(grid_size, 16);
+            const UploadAlloc ibuf = F->upload(index_size, 4);
+            if (!vbuf || !ibuf) return 0;
+            vertices = vbuf.ptr;
+            indices = reinterpret_cast<uint32_t*>(ibuf.ptr);
+            vertex_buffer = vbuf.buffer;
+            index_buffer = ibuf.buffer;
+            vertex_bind_offset = vbuf.offset;
+            index_bind_offset = ibuf.offset;
+        }
+        std::memset(vertices, 0, grid_size);
         for (uint32_t k = 0; k < quads; ++k) {
-            float c[4][3];
-            for (int j = 0; j < 4; ++j)
-                std::memcpy(c[j], base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
+            const auto& c = positions[k];
             for (uint32_t y = 0; y < g; ++y) {
                 for (uint32_t x = 0; x < g; ++x) {
                     const double u = static_cast<double>(x) / split, w = static_cast<double>(y) / split;
                     float q[3];
                     for (int a = 0; a < 3; ++a)
                         q[a] = static_cast<float>((1 - u) * (1 - w) * c[0][a] + u * (1 - w) * c[1][a] + u * w * c[2][a] + (1 - u) * w * c[3][a]);
-                    std::memcpy(gr.verts.data() + (static_cast<size_t>(k) * g * g + static_cast<size_t>(y) * g + x) * stride + at.relative_offset, q, 12);
+                    std::memcpy(vertices + (static_cast<size_t>(k) * g * g + static_cast<size_t>(y) * g + x) * stride + at.relative_offset, q, 12);
                 }
             }
         }
-        gr.idx.resize(ni);
         uint32_t m = 0;
         for (uint32_t k = 0; k < quads; ++k)
             for (uint32_t y = 0; y < uint32_t(split); ++y)
                 for (uint32_t x = 0; x < uint32_t(split); ++x) {
                     const uint32_t a = k * g * g + y * g + x, b = a + 1, cc = a + g + 1, dd = a + g;
-                    gr.idx[m++] = a; gr.idx[m++] = b; gr.idx[m++] = cc; gr.idx[m++] = a; gr.idx[m++] = cc; gr.idx[m++] = dd;
+                    indices[m++] = a; indices[m++] = b; indices[m++] = cc; indices[m++] = a; indices[m++] = cc; indices[m++] = dd;
                 }
-        found = g_qs_grids.emplace(h, std::move(gr)).first;
-        NXLOG_I(kTag, "quad_split: grid built for %u quads (vs %s, n = %d): %u vertices, %u triangles",
-                quads, S.stage[kVertex]->hash.c_str(), split, nv, ni / 3);
+        if (resident) {
+            device().flush_buffer(resident);
+            auto& grid = g_qs_grids[g_qs_count++];
+            grid.quads = quads;
+            grid.stride = stride;
+            grid.offset = at.relative_offset;
+            std::memcpy(grid.corners, positions, corner_bytes);
+            grid.buffer = resident;
+            g_qs_bytes += resident.size;
+            NXLOG_I(kTag, "quad_split: grid built for %u quads (vs %s, n = %d): %u vertices, %u triangles",
+                    quads, S.stage[kVertex]->hash.c_str(), split, nv, ni / 3);
+        }
     }
-    const QuadSplitGrid& grid = found->second;
-    UploadAlloc vbuf = F->upload(uint64_t(grid.verts.size()), 16);
-    UploadAlloc ibuf = F->upload(uint64_t(grid.idx.size()) * 4, 4);
-    if (!vbuf || !ibuf) return 0;
-    std::memcpy(vbuf.ptr, grid.verts.data(), grid.verts.size());
-    std::memcpy(ibuf.ptr, grid.idx.data(), grid.idx.size() * 4);
     // The replay pipeline uses dynamic binding strides for generated grids too.
-    const VkDeviceSize grid_size = grid.verts.size();
     const VkDeviceSize grid_stride = stride;
-    vkCmdBindVertexBuffers2(F->cb, static_cast<uint32_t>(at.stream), 1, &vbuf.buffer,
-                            &vbuf.offset, &grid_size, &grid_stride);
+    vkCmdBindVertexBuffers2(F->cb, static_cast<uint32_t>(at.stream), 1, &vertex_buffer,
+                            &vertex_bind_offset, &grid_size, &grid_stride);
     if (at.stream < 16) { g_bound_vb[at.stream].valid = false; g_vb_dirty_mask |= static_cast<uint16_t>(1u << at.stream); }
-    bind_index_buffer_cached(ibuf.buffer, ibuf.offset, VK_INDEX_TYPE_UINT32);
+    bind_index_buffer_cached(index_buffer, index_bind_offset, VK_INDEX_TYPE_UINT32);
     g_dirty |= kVb;   // the next draw binds the game's own vertex buffers again
     static int told = 0;
     if (told < 8) { ++told; NXLOG_I(kTag, "quad_split: %u quads into %u triangles (n = %d)", quads, ni / 3, split); }
@@ -8658,6 +8697,9 @@ void replay_abort_submit() {
 }
 
 void replay_shutdown() {
+    for (size_t i = 0; i < g_qs_count; ++i) device().destroy_buffer(g_qs_grids[i].buffer);
+    g_qs_count = 0;
+    g_qs_bytes = 0;
     g_tpool_snap.clear();
     g_spool_snap.clear();
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);
