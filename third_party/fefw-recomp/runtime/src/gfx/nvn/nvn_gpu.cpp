@@ -929,15 +929,23 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s.cb, &bi);
+    // acquire_slot waited for the slot's serial and consumed its previous timestamps.
+    // A host reset here saves a GPU blit encoder on MoltenVK.
+    auto reset_timestamps = [&](VkQueryPool pool, uint32_t first, uint32_t count) {
+        if (g->dev->features().host_query_reset)
+            vkResetQueryPool(g->dev->device(), pool, first, count);
+        else
+            vkCmdResetQueryPool(s.cb, pool, first, count);
+    };
     const uint32_t qi = static_cast<uint32_t>(&s - g->slots) * 2;
     if (g->gpool) {
-        vkCmdResetQueryPool(s.cb, g->gpool, static_cast<uint32_t>(&s - g->slots) * kGpMax, kGpMax);
+        reset_timestamps(g->gpool, static_cast<uint32_t>(&s - g->slots) * kGpMax, kGpMax);
         s.gp_n = 0;
         s.gp_labels.clear();
         gpass_stamp(f, "(start)", 0);
     }
     if (g->qpool) {
-        vkCmdResetQueryPool(s.cb, g->qpool, qi, 2);
+        reset_timestamps(g->qpool, qi, 2);
         vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->qpool, qi);
         s.timed = true;
         s.cpu_t0 = ft::now_ns();

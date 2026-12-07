@@ -177,7 +177,6 @@ inline void flush_write_mem_barrier() {
 }
 void flush_pending_reports();
 void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size);
-void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
 // This submission's descriptor sets by content key: open addressing, emptied by moving the generation (an unordered_map's node per set
 // and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
 struct SetCache {
@@ -391,7 +390,11 @@ uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is 
 constexpr uint32_t kOccSlots = 2048;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
-uint32_t g_occ_next = 0;
+struct QueryRing {
+    uint32_t next = 0;
+    uint32_t reset_remaining = 0;
+};
+QueryRing g_occ_ring;
 int32_t g_occ_active = -1, g_occ_last = -1;
 
 bool occ_ready() {
@@ -441,7 +444,7 @@ bool g_xfb_slot_written[kXfbSlots] = {};
 // (up to the matching ReportCounter, in the same list) holds an indirect or feedback draw starts a query the GPU counts those draws with;
 // the CPU counts the other draws exactly (count_primitives) but cannot know the primitives of a draw whose arguments the GPU holds.
 // [0] pipeline statistics (input assembly primitives; a converted quad counts as its two triangles), [1] transform feedback stream 0 query.
-struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false; uint32_t next = 0; int32_t active = -1, last = -1; };
+struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false; QueryRing ring; int32_t active = -1, last = -1; };
 constexpr uint32_t kCounterSlots = 64;
 CounterWindow g_cw[2];
 int g_dbg_depth = 0;                  // debug labels open in this submission (PushDebugGroup / PopDebugGroup)
@@ -6506,14 +6509,24 @@ void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size) {
     if (pending_report_overlaps(addr, size)) flush_pending_reports();
 }
 
-void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot) {
-    if (g_pending_reports.empty()) return;
-    for (const PendingReport& r : g_pending_reports) {
-        if (r.qp == qp && r.query == static_cast<int>(slot)) {
-            flush_pending_reports();
-            return;
+// Reset consecutive query slots with one GPU command. Their old values can
+// still belong to pending guest reports when the ring wraps.
+uint32_t acquire_query(VkQueryPool pool, QueryRing& ring, uint32_t capacity) {
+    const uint32_t slot = ring.next;
+    if (ring.reset_remaining == 0) {
+        const uint32_t count = std::min(32u, capacity - slot);
+        for (const PendingReport& r : g_pending_reports) {
+            if (r.qp == pool && r.query >= static_cast<int>(slot) && r.query < static_cast<int>(slot + count)) {
+                flush_pending_reports();
+                break;
+            }
         }
+        vkCmdResetQueryPool(F->cb, pool, slot, count);
+        ring.reset_remaining = count;
     }
+    --ring.reset_remaining;
+    ring.next = (slot + 1) % capacity;
+    return slot;
 }
 
 void pending_reports_before_op(const RecordReader& r) {
@@ -7766,9 +7779,7 @@ void run_list(const CmdList& list, int depth) {
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
                     end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                    const uint32_t slot = g_occ_next++ % kOccSlots;
-                    flush_pending_reports_for_query(g_occ_pool, slot);
-                    vkCmdResetQueryPool(F->cb, g_occ_pool, slot, 1);
+                    const uint32_t slot = acquire_query(g_occ_pool, g_occ_ring, kOccSlots);
                     vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                     g_occ_active = static_cast<int32_t>(slot);
                     g_occ_last = -1;
@@ -7781,9 +7792,7 @@ void run_list(const CmdList& list, int depth) {
                         static bool noted = false;
                         if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (first): its window holds an indirect or feedback draw", p.type); }
                         end_pass(true);
-                        const uint32_t slot = cw.next++ % kCounterSlots;
-                        flush_pending_reports_for_query(cw.pool, slot);
-                        vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
+                        const uint32_t slot = acquire_query(cw.pool, cw.ring, kCounterSlots);
                         if (gen) vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
                         else vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
                         cw.active = static_cast<int32_t>(slot);
@@ -7988,6 +7997,9 @@ void note_frame_for_pacing() {
 }
 
 void replay_begin_submit(Frame& f) {
+    // A previous recording can be dropped. Only reuse resets recorded in this submission.
+    g_occ_ring.reset_remaining = 0;
+    for (CounterWindow& cw : g_cw) cw.ring.reset_remaining = 0;
     gpl_note_presents(counters().presents.load(std::memory_order_relaxed));   // [nvn] gpl_async defers draws only while frames are flowing
     note_frame_for_pacing();
     rs_report();
@@ -8355,6 +8367,7 @@ void replay_shutdown() {
     if (g_occ_pool) vkDestroyQueryPool(vkdev(), g_occ_pool, nullptr);
     g_occ_pool = VK_NULL_HANDLE;
     g_occ_tried = false;
+    g_occ_ring = {};
     g_occ_active = g_occ_last = -1;
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();

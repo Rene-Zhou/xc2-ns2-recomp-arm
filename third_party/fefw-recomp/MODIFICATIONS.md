@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Reset retired presentation and replay timestamps on the host when supported, and batch command-buffer resets of consecutive occlusion and statistics query slots while preserving pending guest reports.
+
 - 2026-12-07: POSIX pool mirrors reuse the submission's captured page state across binds, hash the actual upload bytes with XXH3-128, and read registered guest pages under the memory mapping lock. Dirty uploads use bounded scratch storage and remapped pages are refilled in command order. Apple GPUs batch submissions through present. Replay folds full clears into attachment loads, omits unused attachments for rasterizer-discard draws and avoids read-only depth stores. MoltenVK replay enables supported portability features, keeps compatible vertex/fragment stages on unsupported geometry pipelines, aligns read-only compute storage inputs and retypes unsigned fragment outputs by attachment.
 
 - 2026-12-07: Enabled a conservative automatic `pool_mirror` budget (an eighth of unified memory up to 4096 MiB) on 16+ GiB unified-memory GPUs while keeping software CPU renderers and under-16 GiB integrated GPUs at 0 MiB so `mirror_capture=auto` and `present_ahead=auto` activate cleanly on Apple Silicon.

@@ -791,7 +791,11 @@ bool Renderer::begin_frame(FrameInfo* out) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(slot.cmd, &bi);
     if (slot.queries) {
-        vkCmdResetQueryPool(slot.cmd, slot.queries, 0, 2);
+        // The slot fence completed and read_timestamps consumed the old pair above.
+        if (s.dev->features().host_query_reset)
+            vkResetQueryPool(s.vk(), slot.queries, 0, 2);
+        else
+            vkCmdResetQueryPool(slot.cmd, slot.queries, 0, 2);
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
     }
     Impl::Target& t = s.targets[idx];

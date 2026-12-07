@@ -163,3 +163,33 @@ NXTEST(offset_pool_buffer_copy_is_visible_to_the_cpu) {
     CHECK_EQ(app.validation().errors, 0ull);
     app.shutdown();
 }
+
+NXTEST(occlusion_reports_survive_query_ring_reuse) {
+    App app;
+    REQUIRE(app.init());
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    const App::Buf reports = app.make_buffer(32);
+    std::memset(reports.ptr, 0xff, reports.size);
+    auto* c = cb->obj.get();
+    app.api.nvnCommandBufferBeginRecording(c);
+    // Report slot 1, then wrap the 2048-slot ring. Resetting the block at slot
+    // 0 must publish that pending report before it resets slot 1, too.
+    for (unsigned i = 0; i < 2050; ++i) {
+        app.api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        if (i == 1 || i == 2049) {
+            const size_t offset = i == 1 ? 0 : 16;
+            app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + offset);
+        }
+    }
+    app.end_and_submit(*cb);
+    app.finish();
+    uint64_t words[4];
+    std::memcpy(words, reports.ptr, sizeof(words));
+    CHECK_EQ(words[0], 0ull);
+    CHECK_EQ(words[2], 0ull);
+    CHECK(words[1] != UINT64_MAX && words[1] != 0);
+    CHECK(words[3] != UINT64_MAX && words[3] != 0);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
+}
