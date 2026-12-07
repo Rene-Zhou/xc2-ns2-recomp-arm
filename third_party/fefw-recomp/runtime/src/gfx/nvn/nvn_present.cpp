@@ -240,7 +240,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // HDR scene / HDR swapchain / FSR 1 or NIS / picture controls go through the output pass (S14); everything else is the plain present pass of the SDR path
     const extras::PictureLive pic = extras::picture_live();
     extras::OutputPass* op = output_pass();
-    const HdrUiFrame hdr_ui = hdr_ui_frame(t, f, again, hs, decoded || encoded);
+    const HdrUiFrame hdr_ui = hdr_ui_frame(t, f, again, hs, decoded, encoded);
     auto draw_picture = [&](VkImageView from, VkImageView to) {   // also frame generation's HUD-less colour (nvn_framegen.h)
         if (op && (hs.scene_hdr || hs.output != extras::OutputKind::Sdr8 || extras::upscale_mode() == extras::UpscaleMode::Fsr1 ||
                    extras::upscale_mode() == extras::UpscaleMode::Nis || pic.active)) {
@@ -254,11 +254,9 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.out = hs.output;
             prm.paper_white_nits = hs.paper_white_nits;
             prm.peak_nits = hs.peak_nits;
-            const bool vivid = extras::settings().hdr.style == extras::HdrStyle::Vivid;
-            const bool stretch = decoded || (encoded && vivid);   // the 8-bit picture stretched (also from the float window)
-            prm.expand_ratio = (stretch && hs.scene_hdr && hs.output != extras::OutputKind::Sdr8) ? hs.peak_ratio : 1.0f;
+            prm.expand_ratio = hdr_ui.expand_ratio;
             prm.src_encoded = encoded;
-            prm.clip_encoded = encoded && vivid;
+            prm.clip_encoded = hdr_ui.clip_encoded;
             // Accurate: the game's highlights as they are, up to the display's peak
             prm.highlight_ratio = hs.paper_white_nits > 0.0f ? std::max(hs.peak_nits / hs.paper_white_nits, 1.0f) : 1.0f;
             prm.scene = from == src ? hdr_ui.scene : VK_NULL_HANDLE;

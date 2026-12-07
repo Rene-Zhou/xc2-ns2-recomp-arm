@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Request the pre-UI HDR scene snapshot using the output shader's effective highlight expansion and UI white level. Accurate HDR on an encoded floating-point window skips a full-image copy when neither adjustment uses the scene.
+
 - 2026-12-07: Use the source and destination image transitions to synchronize the pre-UI scene copy, avoiding an additional global GPU barrier.
 
 - 2026-12-07: Rank GPU pass timings by cost and split long reports into numbered lines so small and large rendering passes both survive the logger's length limit.

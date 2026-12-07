@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "nvn_present_pass.h"
+#include "nvn_hdr_ui.h"
+#include "nvn_hudless.h"
 #include "nxrt/gfx.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_present_pass)
@@ -21,6 +23,43 @@ NXTEST_GROUP(gfx_nvn_present_pass)
 using namespace nxrt;
 using namespace nxrt::gfx;
 using nxrt::nvn::be::PresentPass;
+
+NXTEST(hdr_scene_copy_matches_the_output_shader) {
+    using namespace nxrt::nvn::be;
+    const auto original = extras::settings();
+    auto settings = original;
+    extras::HdrState hs;
+    hs.scene_hdr = true;
+    hs.output = extras::OutputKind::Hdr10;
+    hs.paper_white_nits = 80.0f;
+    hs.peak_ratio = 12.5f;
+    gpu::Frame frame;
+    Window window;
+    window.textures.emplace_back(new Texture);
+    Texture* source = window.textures[0].get();
+    gpu::hudless_end_present(&window, false);
+    auto check = [&](bool decoded, bool encoded, float expansion, float ui_scale, bool wants_copy) {
+        extras::set_settings(settings);
+        const auto ui = gpu::hdr_ui_frame(nullptr, frame, false, hs, decoded, encoded);
+        CHECK_EQ(ui.expand_ratio, expansion);
+        CHECK_EQ(ui.ui_scale, ui_scale);
+        CHECK_EQ(gpu::hudless_candidate(source, true), wants_copy);
+    };
+    settings.hdr.style = extras::HdrStyle::Accurate;
+    settings.hdr.ui_white_nits = 0;
+    check(false, true, 1, 1, false);            // float highlights already preserved
+    check(true, false, 12.5f, 1, true);         // 8-bit window needs expansion
+    settings.hdr.ui_white_nits = 160;
+    check(false, true, 1, 2, true);             // separate UI brightness still needs the scene
+    settings.hdr.style = extras::HdrStyle::Vivid;
+    settings.hdr.ui_white_nits = 0;
+    check(false, true, 12.5f, 1, true);
+    hs.output = extras::OutputKind::Sdr8;
+    check(false, true, 1, 1, false);
+    Window empty;
+    gpu::hudless_end_present(&empty, false);
+    extras::set_settings(original);
+}
 
 namespace {
 
