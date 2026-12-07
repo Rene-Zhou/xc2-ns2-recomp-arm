@@ -256,8 +256,10 @@ struct Device::Impl {
     // image-format cache
     struct Key {
         VkFormat format; VkImageType type; VkImageTiling tiling; VkImageUsageFlags usage; VkImageCreateFlags flags;
+        VkFormat alternate_view_format;
         bool operator<(const Key& o) const {
-            return std::tie(format, type, tiling, usage, flags) < std::tie(o.format, o.type, o.tiling, o.usage, o.flags);
+            return std::tie(format, type, tiling, usage, flags, alternate_view_format) <
+                   std::tie(o.format, o.type, o.tiling, o.usage, o.flags, o.alternate_view_format);
         }
     };
     struct Val { VkResult result; VkImageFormatProperties props; };
@@ -1038,6 +1040,16 @@ FormatCheckStats Device::format_check_stats() const {
     return {impl_->fmt_checks.load(), impl_->fmt_hits.load(), impl_->fmt_rejected.load()};
 }
 
+namespace {
+struct ImageViewFormats {
+    VkFormat formats[2];
+    VkImageFormatListCreateInfo list;
+    explicit ImageViewFormats(const ImageDesc& d)
+        : formats{d.format, d.alternate_view_format}, list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, formats} {}
+    const void* next() const { return formats[1] != VK_FORMAT_UNDEFINED ? &list : nullptr; }
+};
+}
+
 bool Device::image_supported(const ImageDesc& d, std::string* why) {
     auto no = [&](const std::string& m) {
         if (why) *why = m;
@@ -1051,7 +1063,7 @@ bool Device::image_supported(const ImageDesc& d, std::string* why) {
     if (is_bc(d.format) && !features_.bc) return no(std::string(fmtbuf) + ": BC, textureCompressionBC is not available on " + props_.deviceName);
     if (is_etc2(d.format) && !features_.etc2) return no(std::string(fmtbuf) + ": ETC2, textureCompressionETC2 is not available on " + props_.deviceName);
 
-    const Impl::Key key{d.format, d.type, d.tiling, d.usage, d.flags};
+    const Impl::Key key{d.format, d.type, d.tiling, d.usage, d.flags, d.alternate_view_format};
     Impl::Val val;
     {
         std::lock_guard<std::mutex> lk(impl_->fmt_mu);
@@ -1060,7 +1072,8 @@ bool Device::image_supported(const ImageDesc& d, std::string* why) {
             val = it->second;
             impl_->fmt_hits++;
         } else {
-            VkPhysicalDeviceImageFormatInfo2 info = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+            const ImageViewFormats views(d);
+            VkPhysicalDeviceImageFormatInfo2 info = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, views.next()};
             info.format = d.format;
             info.type = d.type;
             info.tiling = d.tiling;
@@ -1128,7 +1141,8 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         if (why) *why = reason;
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    const ImageViewFormats views(d);
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, views.next()};
     ci.flags = d.flags;
     ci.imageType = d.type;
     ci.format = d.format;

@@ -116,6 +116,68 @@ bool storage_binding_roundtrip(MemoryPool& pool) {
     return ok;
 }
 
+// Render via an sRGB view, resize the aliased image, and read the same encoded
+// bytes via the original handle. Both views must remain legal after the resize.
+bool mutable_color_views(MemoryPool& pool, NVNformat format) {
+    auto& dev = gpu::device();
+    Texture target, alias;
+    for (Texture* t : {&target, &alias}) {
+        t->b.target = NVN_TEXTURE_TARGET_2D;
+        t->b.format = format;
+        t->b.width = t->b.height = 4;
+        t->b.depth = t->b.levels = 1;
+        const auto layout = compute_texture_layout(t->b);
+        if (!layout.valid) return false;
+        t->fmt = layout.fmt;
+        t->mem = pool.base + 131072;
+        t->storage_size = layout.storage_size;
+    }
+    const bool rgba = format == NVN_FORMAT_RGBA8 || format == NVN_FORMAT_RGBA8_SRGB;
+    const VkFormat unorm = rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    const VkFormat srgb = rgba ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_B8G8R8A8_SRGB;
+    gfx::Buffer readback;
+    if (dev.create_buffer(8 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &readback) != VK_SUCCESS) return false;
+    texture_registry_add(&target);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        if (!gpu::tex_image(&target) || gpu::tex_image(&alias) != gpu::tex_image(&target)) { ok = false; return; }
+        const bool storage = gpu::tex_has_storage(&target);
+        if (rgba && dev.properties().vendorID == 0x106b && !storage) { ok = false; return; }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = gpu::tex_attachment_view(&alias, 0, 0, 1, srgb);
+        if (!color.imageView) { ok = false; return; }
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color.clearValue.color = {{0.5f, 0.0f, 1.0f, 1.0f}};
+        VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        render.renderArea.extent = {4, 4};
+        render.layerCount = render.colorAttachmentCount = 1;
+        render.pColorAttachments = &color;
+        vkCmdBeginRendering(f.cb, &render);
+        vkCmdEndRendering(f.cb);
+        gpu::tex_mark_gpu_written(&target);
+        if (!gpu::tex_rescale(&alias, f, 2.0f, "test") || !gpu::tex_attachment_view(&target, 0, 0, 1, srgb) ||
+            !gpu::tex_attachment_view(&target, 0, 0, 1, unorm) || gpu::tex_image(&target) != gpu::tex_image(&alias)) { ok = false; return; }
+        if (storage && (!gpu::tex_require_storage(&alias, f) || gpu::tex_storage_format(&alias, srgb) != unorm)) { ok = false; return; }
+        gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {8, 8, 1};
+        vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(&alias), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
+        if (format == NVN_FORMAT_RGBA8)
+            ok &= gpu::tex_promote_float(&target, f, "test") && gpu::tex_attachment_format(&alias, srgb) == VK_FORMAT_R16G16B16A16_SFLOAT;
+    });
+    dev.invalidate_buffer(readback);
+    const uint8_t expected[4] = {uint8_t(rgba ? 188 : 255), 0, uint8_t(rgba ? 255 : 188), 255};
+    for (unsigned i = 0; ok && i < 8 * 8; ++i)
+        ok = std::memcmp(static_cast<uint8_t*>(readback.mapped) + 4 * i, expected, 4) == 0;
+    dev.destroy_buffer(readback);
+    texture_registry_remove(&target);
+    return ok;
+}
+
 bool sampled_rg_lifetime(MemoryPool& pool) {
     Texture source, alias, updated;
     for (Texture* t : {&source, &alias, &updated}) {
@@ -358,6 +420,8 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
     ok &= texture_roundtrip(pool, 4096, 8192);
     if (!refuse_import) {
         ok &= storage_binding_roundtrip(pool);
+        for (auto format : {NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8_SRGB, NVN_FORMAT_BGRA8, NVN_FORMAT_BGRA8_SRGB})
+            ok &= mutable_color_views(pool, format);
         ok &= sampled_rg_lifetime(pool);
     }
     gpu::finish();

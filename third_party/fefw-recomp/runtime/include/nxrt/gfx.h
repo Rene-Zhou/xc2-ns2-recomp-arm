@@ -85,6 +85,7 @@ struct ImageDesc {
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     bool create_view = true;              // a view of the whole image (2D / 2D array / 3D / cube by flags and layer count)
     const char* name = nullptr;           // debug name
+    VkFormat alternate_view_format = VK_FORMAT_UNDEFINED;  // when set, views use only format and this partner
 };
 
 struct Image {

@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Describe both permitted UNORM/sRGB views when querying and allocating mutable RGBA8/BGRA8 textures. MoltenVK can omit Metal pixel-format-view usage while retaining both views and shader writes.
+
 - 2026-12-07: Avoid preparing depth and motion images the built-in temporal reconstruction does not use. Preserve motion readback for captures and the missing-view fallback.
 
 - 2026-12-07: Measure isolated visibility draws inside their rendering pass so adjacent boxes can keep their attachments. Multi-draw windows keep their outer queries. Depth rejection follows the effective per-draw write state, including shader overrides.

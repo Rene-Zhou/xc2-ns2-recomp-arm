@@ -66,6 +66,7 @@ struct TexGpu {
     VkExtent3D base = {1, 1, 1};                        // level 0 extent (depth for 3D images)
     uint32_t levels = 1, layers = 1;
     VkImageUsageFlags usage = 0;
+    bool extended_usage = false;  // an sRGB image may use its UNORM view for storage
     bool storage_deferred = false;  // upgrade this image if a shader binds it for image load/store
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
@@ -357,6 +358,13 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     d.array_layers = s.layers;
     d.usage = usage;
     d.flags = flags;
+    // These mutable formats only admit the native and its sRGB/linear partner
+    // in format_view_ok(). With both listed, MoltenVK can keep the losslessly
+    // compressed Metal layout while supporting both views and storage writes.
+    if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+        (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+         fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB))
+        d.alternate_view_format = srgb_partner(fmt);
     d.samples = static_cast<VkSampleCountFlagBits>(s.samples);
     d.create_view = false;
     d.name = "nvn texture";
@@ -709,6 +717,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale, FirstUse use) {
         usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
     }
     g->usage = usage;
+    g->extended_usage = (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;
     // [nvn] log_textures = 1: every image the game creates, with the size and the flags it asked for. The resolution work
     // needs the classification (output-sized post/UI vs scene vs half-size effect) from data, not from a guess.
     if (nxrt::config_get_bool("nvn", "log_textures", false))
@@ -1693,7 +1702,8 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     }
     gfx::Image ni;
     std::string err;
-    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
+    const VkImageCreateFlags flags = base_flags(s, g->format) | (g->extended_usage ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0);
+    if (device().create_image(make_desc(s, g->format, g->usage, flags), &ni, &err) != VK_SUCCESS) {
         NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
         if (to == 1.0f) g->scale_blocked = true;
         return false;
@@ -1727,6 +1737,7 @@ bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     swap_image(t, g, f, s, ni, kFloat);
     g->format = kFloat;
     g->promoted = true;
+    g->extended_usage = false;
     g->mutable_fmt = srgb_partner(kFloat) != VK_FORMAT_UNDEFINED || bit_alias_class(kFloat);
     g->sampled_formats.clear();
     g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
