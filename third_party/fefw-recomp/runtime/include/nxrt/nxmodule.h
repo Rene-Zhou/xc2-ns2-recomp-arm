@@ -73,8 +73,5 @@ void import_cache_invalidate();                    // forget every resolved impo
 // Number of host_import calls made through the registry (all ids): end-of-run report. Calls that ended in a logging stub are
 // counted by dispatch.h (hle_list: stub entries with calls).
 uint64_t import_calls();
-namespace detail {
-void count_import();      // abi_glue.cpp: host_import bookkeeping
-}
 
 }  // namespace nxrt
