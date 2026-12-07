@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-07: Measure isolated visibility draws inside their rendering pass so adjacent boxes can keep their attachments. Multi-draw windows keep their outer queries. Depth rejection follows the effective per-draw write state, including shader overrides.
+
 - 2026-12-07: Bind a compact RG8 copy for looped fragment shaders that only sample the red and green channels of an eligible static RGBA8 texture. GPU writes, host reuploads and aliasing revoke the copy.
 
 - 2026-12-07: Batch dirty-page uploads to GPU pool mirrors, restrict traversal to intersecting chunks including overlap tails, and propagate cross-boundary buffer updates to every resident copy of the affected bytes.

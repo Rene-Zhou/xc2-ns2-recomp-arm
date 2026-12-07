@@ -4,6 +4,7 @@
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
+#include "nxrt/memory.h"
 NXTEST_GROUP(gfx_nvn_scene_clear)
 
 using namespace nvnapp;
@@ -232,32 +233,162 @@ NXTEST(offset_pool_buffer_copy_is_visible_to_the_cpu) {
     app.shutdown();
 }
 
+namespace {
+#include "present_shaders.inc"
+}
+
+NXTEST(single_and_multi_draw_occlusion_results) {
+    using namespace nxrt::nvn::be;
+    ShaderInfo vs, fs;
+    vs.stage = ShaderStage::Vertex;
+    vs.hash = "unit-fullscreen-vertex";
+    vs.set_spirv({std::begin(kPresentVert), std::end(kPresentVert)});
+    // Empty fragment main, with no discard or depth output.
+    fs.stage = ShaderStage::Fragment;
+    fs.hash = "unit-visibility-fragment";
+    fs.set_spirv({0x07230203, 0x00010000, 0, 5, 0, 0x20011, 1, 0x3000e, 0, 1,
+                  0x5000f, 4, 3, 0x6e69616d, 0, 0x30010, 3, 7, 0x20013, 1, 0x30021, 2, 1,
+                  0x50036, 1, 3, 0, 2, 0x200f8, 4, 0x100fd, 0x10038});
+    REQUIRE(reflect_spirv(vs.spirv.data(), vs.spirv.size(), vs.refl));
+    REQUIRE(reflect_spirv(fs.spirv.data(), fs.spirv.size(), fs.refl));
+    App app;
+    REQUIRE(app.init());
+    NVNprogram guest{};
+    auto* prog = new Program;
+    prog->stage[0] = &vs;
+    prog->stage[1] = &fs;
+    prog->linked = true;
+    bind_guest(&guest, prog);
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb);
+    auto reports = app.make_buffer(48);
+    std::memset(reports.ptr, 0xff, 48);
+    auto tex = app.make_texture_2d(NVN_FORMAT_RGBA8, 16, 16, 0, 1, false);
+    REQUIRE(tex);
+    const NVNtexture* target = tex->obj.get();
+    auto* c = cb->obj.get();
+    auto& api = app.api;
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
+    api.nvnCommandBufferSetViewport(c, 0, 0, 16, 16);
+    api.nvnCommandBufferSetScissor(c, 0, 0, 16, 16);
+    api.nvnCommandBufferBindProgram(c, &guest, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    NVNpolygonState polygon{};
+    api.nvnPolygonStateSetDefaults(&polygon);
+    api.nvnPolygonStateSetCullFace(&polygon, NVN_FACE_NONE);
+    api.nvnCommandBufferBindPolygonState(c, &polygon);
+    for (unsigned i = 0; i < 3; ++i) {
+        api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        if (i == 2) api.nvnCommandBufferSetScissor(c, 0, 0, 0, 0);
+        api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        if (i == 1) api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + 16 * i);
+    }
+    app.end_and_submit(*cb);
+    app.finish();
+    const auto* words = reinterpret_cast<const uint64_t*>(reports.ptr);
+    CHECK(words[0] > 0 && words[0] != UINT64_MAX);
+    CHECK(words[2] > 0 && words[2] != UINT64_MAX);
+    if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[2], 2 * words[0]);
+    CHECK_EQ(words[4], 0ull);
+    CHECK_EQ(app.validation().errors, 0ull);
+    unbind_guest(&guest);
+    app.shutdown();
+}
+
 NXTEST(occlusion_reports_survive_query_ring_reuse) {
+    using namespace nxrt;
+    using namespace nxrt::nvn::be;
+    struct Heap {
+        bool owned = false;
+        ~Heap() { if (owned) mem::shutdown(); }
+    } heap;
     App app;
     REQUIRE(app.init());
     auto cb = app.make_cmdbuf();
     REQUIRE(cb != nullptr);
-    const App::Buf reports = app.make_buffer(32);
+    constexpr size_t bytes = 64 * 1024;
+    App::Buf reports{};
+    NVNmemoryPool report_pool{};
+    const bool captured = gpu::mirror_capture_on() && app.dev->features().external_memory_host;
+    if (captured) {
+        // A second mapped view of a real guest heap makes the report destination
+        // eligible for the same mirror path used by the retail renderer.
+        REQUIRE(!mem::heap_exists());
+        REQUIRE(mem::heap_create(bytes));
+        heap.owned = true;
+        REQUIRE(mem::heap_commit(0, bytes));
+        NVNmemoryPoolBuilder builder{};
+        app.api.nvnMemoryPoolBuilderSetDevice(&builder, app.device.get());
+        app.api.nvnMemoryPoolBuilderSetDefaults(&builder);
+        app.api.nvnMemoryPoolBuilderSetStorage(&builder, reinterpret_cast<void*>(mem::kHeapBase), bytes);
+        app.api.nvnMemoryPoolBuilderSetFlags(&builder, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        REQUIRE(app.api.nvnMemoryPoolInitialize(&report_pool, &builder));
+        reports = {app.api.nvnMemoryPoolGetBufferAddress(&report_pool),
+                   static_cast<uint8_t*>(app.api.nvnMemoryPoolMap(&report_pool)), bytes};
+        bool using_mirror = false;
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            gpu::mirror_begin_submit(f, true);
+            using_mirror = gpu::mirror_capture_bind(reports.address, 16, false).snapped;
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+        });
+        CHECK(using_mirror);
+    } else {
+        reports = app.make_buffer(bytes);
+    }
+    // Contiguous slots, a strided run, reverse order, a report straddling a
+    // guest-page boundary, and a report at the same address after wrap.
+    constexpr size_t offsets[] = {32, 48, 64, 80, 112, 144, 176, 128, 4088, 4160};
+    constexpr size_t snapshot = 8192;
     std::memset(reports.ptr, 0xff, reports.size);
     auto* c = cb->obj.get();
     app.api.nvnCommandBufferBeginRecording(c);
-    // Report slot 1, then wrap the 2048-slot ring. Resetting the block at slot
-    // 0 must publish that pending report before it resets slot 1, too.
+    app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address);
     for (unsigned i = 0; i < 2050; ++i) {
         app.api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
-        if (i == 1 || i == 2049) {
-            const size_t offset = i == 1 ? 0 : 16;
-            app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + offset);
+        if (i < std::size(offsets)) {
+            app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + offsets[i]);
+            if (i == 3)
+                app.api.nvnCommandBufferCopyBufferToBuffer(c, reports.address + offsets[1], reports.address + snapshot, 16, 0);
+        }
+        if (i == 2049)
+            app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + offsets[1]);
+    }
+    constexpr size_t xfb = 512;
+    const bool xfb_queries = app.dev->features().transform_feedback && app.dev->features().transform_feedback_queries;
+    if (xfb_queries) {
+        for (unsigned i = 0; i < 3; ++i) {
+            app.api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+            // No completed feedback section for this control address: no vertices.
+            // Its primitive count is still obtained from the two-result Vulkan query.
+            app.api.nvnCommandBufferDrawTransformFeedback(c, NVN_DRAW_PRIMITIVE_TRIANGLES, reports.address + snapshot + 64);
+            app.api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, reports.address + xfb + i * 16);
         }
     }
     app.end_and_submit(*cb);
     app.finish();
-    uint64_t words[4];
-    std::memcpy(words, reports.ptr, sizeof(words));
-    CHECK_EQ(words[0], 0ull);
-    CHECK_EQ(words[2], 0ull);
-    CHECK(words[1] != UINT64_MAX && words[1] != 0);
-    CHECK(words[3] != UINT64_MAX && words[3] != 0);
+    uint64_t last = 0;
+    auto check = [&](size_t offset) {
+        uint64_t words[2];
+        std::memcpy(words, reports.ptr + offset, sizeof words);
+        CHECK_EQ(words[0], 0ull);
+        CHECK(words[1] != 0 && words[1] != UINT64_MAX && words[1] >= last);
+        last = words[1];
+    };
+    check(0);
+    for (size_t offset : offsets) check(offset == offsets[1] ? snapshot : offset);
+    check(offsets[1]);
+    if (xfb_queries) for (unsigned i = 0; i < 3; ++i) check(xfb + i * 16);
+    // The strided and cross-page copies must leave inter-record padding intact.
+    size_t changed = 0;
+    for (size_t i = 0; i < reports.size; ++i) {
+        if (i < 16 || (i >= snapshot && i < snapshot + 16) || (xfb_queries && i >= xfb && i < xfb + 48)) continue;
+        if (reports.ptr[i] != 0xff &&
+            std::none_of(std::begin(offsets), std::end(offsets), [i](size_t at) { return i >= at && i < at + 16; })) ++changed;
+    }
+    CHECK_EQ(changed, 0u);
+    if (captured) app.api.nvnMemoryPoolFinalize(&report_pool);
     CHECK_EQ(app.validation().errors, 0ull);
     app.shutdown();
 }

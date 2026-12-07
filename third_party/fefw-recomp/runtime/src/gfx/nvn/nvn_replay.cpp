@@ -403,6 +403,7 @@ struct QueryRing {
 };
 QueryRing g_occ_ring;
 int32_t g_occ_active = -1, g_occ_last = -1;
+int32_t g_occ_single_draw = -1;  // reserved slot, begun and ended around one draw in its render pass
 
 bool occ_ready() {
     if (g_occ_pool) return true;
@@ -641,10 +642,22 @@ void draw_occ_end(uint32_t q) {
     g_docc_list.push_back({g_trace_n, q});
 }
 struct DrawOccScope {
-    bool on;
     uint32_t q = 0;
-    DrawOccScope() : on(draw_occ_begin(&q)) {}
-    ~DrawOccScope() { if (on) draw_occ_end(q); }
+    bool trace;
+    const int32_t guest = g_occ_single_draw;
+    DrawOccScope() : trace(draw_occ_begin(&q)) {
+        if (guest >= 0) {
+            vkCmdBeginQuery(F->cb, g_occ_pool, guest, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        }
+    }
+    ~DrawOccScope() {
+        if (guest >= 0) {
+            vkCmdEndQuery(F->cb, g_occ_pool, guest);
+            g_occ_last = guest;
+            g_occ_single_draw = -1;
+        }
+        if (trace) draw_occ_end(q);
+    }
 };
 void draw_occ_report() {
     if (!g_docc_on || !g_docc_pool || g_docc_list.empty()) return;
@@ -5056,11 +5069,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     const VkPrimitiveTopology topo = vk_topology(mode);
     bool readonly_depth_test = false;
 #ifdef __APPLE__
-    readonly_depth_test = P.depth_ro && P.ncolor && P.samples == 1 && S.stage[kFragment] && S.stage[kFragment]->readonly_depth_mode &&
-                          S.ds.depth_test && !S.ds.stencil_test && !S.ms.alpha_to_coverage && !g_prog_writes && !g_xfb_active &&
-                          P.depth_fmt != VK_FORMAT_UNDEFINED && g_occ_active < 0 && !g_docc_on &&
-                          g_cw[0].active < 0 && g_cw[1].active < 0 && !fs_list_matches("depth_write_fs") &&
-                          !fs_list_matches("depth_off_fs") && readonly_depth_early_enabled();
+    if (P.ncolor && P.samples == 1 && S.stage[kFragment] && S.stage[kFragment]->readonly_depth_mode &&
+        S.ds.depth_test && !S.ds.stencil_test && !S.ms.alpha_to_coverage && !g_prog_writes && !g_xfb_active &&
+        g_occ_active < 0 && g_occ_single_draw < 0 && !g_docc_on && g_cw[0].active < 0 && g_cw[1].active < 0 && readonly_depth_early_enabled()) {
+        // A writable attachment can still be read-only for this draw. Use the
+        // depth state actually submitted, including any per-shader overrides.
+        const EffectiveDepth depth = effective_depth(P);
+        readonly_depth_test = depth.test && !depth.write && depth.func != NVN_DEPTH_FUNC_ALWAYS;
+    }
 #endif
     if (g_pipe_key_valid && readonly_depth_test != g_pipe_key.readonly_depth_test) g_dirty |= kPipe;
     const bool single_mip = g_draw_single_mip && !g_su_view && g_fb_use.empty();
@@ -7367,6 +7383,23 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
     return false;
 }
 
+// Most visibility boxes have exactly one native draw between reset and report.
+// Starting and ending the query around that draw lets neighboring boxes share
+// their depth tiles. Multi-draw windows and nested lists keep the outer query.
+bool single_draw_occlusion_window(RecordReader look) {
+    bool draw = false;
+    while (look.next()) {
+        const Op op = look.op();
+        if (op < Op::DrawArrays || op == Op::PushConstants || op == Op::PushDebugGroup || op == Op::PopDebugGroup) continue;
+        if (op == Op::ReportCounter) return draw && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED;
+        if (draw || (op != Op::DrawArrays && op != Op::DrawElements)) return false;
+        const auto mode = op == Op::DrawArrays ? look.payload<P_DrawArrays>().mode : look.payload<P_DrawElements>().mode;
+        if (prim_conversion(static_cast<int>(mode)) != PrimConversion::None) return false;
+        draw = true;
+    }
+    return false;
+}
+
 void run_list(const CmdList& list, int depth) {
     if (depth > kMaxDepth) { log_once("depth", "CallCommands nesting too deep"); return; }
     ++g_sub_lists;
@@ -7886,8 +7919,9 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
+                    g_occ_single_draw = -1;  // an omitted draw reports zero, never read its unused slot
                     if (g_occ_active >= 0) {
+                        end_pass(true);
                         vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                         g_occ_last = g_occ_active;
                         g_occ_active = -1;
@@ -7929,12 +7963,21 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
+                    earlyz_init();
+                    const bool single = !g_docc_on && !g_trace && !g_earlyz_on && !g_xfb_active && single_draw_occlusion_window(r);
+                    // Query resets and closing an outer query both require leaving rendering.
+                    if (!single || g_occ_active >= 0 || !g_occ_ring.reset_remaining) end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+                    g_occ_active = g_occ_last = g_occ_single_draw = -1;
                     const uint32_t slot = acquire_query(g_occ_pool, g_occ_ring, kOccSlots);
-                    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    g_occ_active = static_cast<int32_t>(slot);
-                    g_occ_last = -1;
+                    if (single) {
+                        g_occ_single_draw = static_cast<int32_t>(slot);
+                        static bool reported = false;
+                        if (!reported) { reported = true; NXLOG_I(kTag, "occlusion: measuring a single visibility draw inside its render pass"); }
+                    } else {
+                        vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+                        g_occ_active = static_cast<int32_t>(slot);
+                    }
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
@@ -8521,7 +8564,7 @@ void replay_shutdown() {
     g_occ_pool = VK_NULL_HANDLE;
     g_occ_tried = false;
     g_occ_ring = {};
-    g_occ_active = g_occ_last = -1;
+    g_occ_active = g_occ_last = g_occ_single_draw = -1;
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
     g_mask_ready = false;
