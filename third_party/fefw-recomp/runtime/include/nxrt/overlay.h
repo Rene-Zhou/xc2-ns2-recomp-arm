@@ -174,7 +174,7 @@ public:
     bool picker_open() const;
 
     // The Renderer overlay hook: builds and draws the menu on top of the frame (no-op while hidden, unless the counter is on).
-    void draw(const FrameInfo& f);
+    void draw(const FrameInfo& f, const Renderer::PrepareOverlay& prepare = {});
     void install_on_renderer();              // renderer->set_overlay_hook(draw)
 
     uint64_t frames_drawn() const;

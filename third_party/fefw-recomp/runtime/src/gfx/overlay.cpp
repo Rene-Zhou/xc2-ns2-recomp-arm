@@ -2012,7 +2012,7 @@ void Overlay::Impl::draw_note(const FrameInfo& f) {
     dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 255, 255, 220), text);
 }
 
-void Overlay::draw(const FrameInfo& f) {
+void Overlay::draw(const FrameInfo& f, const Renderer::PrepareOverlay& prepare) {
     Impl& s = *impl_;
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
     if (s.want_picker_close.exchange(false) && s.picker_open.load(std::memory_order_relaxed)) toggle_picker();
@@ -2206,6 +2206,12 @@ void Overlay::draw(const FrameInfo& f) {
         dl->AddPolyline(poly, 7, IM_COL32(0, 0, 0, 255), ImDrawFlags_Closed, 1.5f * k);
     }
     ImGui::Render();
+    const bool draw_ribbon = s.nav_ribbon_ok && s.ribbon_sink.active && s.ribbon_sink.verts.size() >= 4;
+    if (!draw_ribbon && ImGui::GetDrawData()->CmdListsCount == 0) {
+        ImGui::SetCurrentContext(prev);
+        return;
+    }
+    if (prepare) prepare(draw_ribbon);
 
     // one dynamic-rendering pass that draws the 3D nav ribbon (with scene depth occlusion) and ImGui draw data into view
     auto render_into = [&](VkImageView view, VkFormat target_fmt, VkAttachmentLoadOp load) {
@@ -2221,7 +2227,7 @@ void Overlay::draw(const FrameInfo& f) {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &att;
         vkCmdBeginRendering(f.cmd, &ri);
-        if (s.nav_ribbon_ok && s.ribbon_sink.active && s.ribbon_sink.verts.size() >= 4) {
+        if (draw_ribbon) {
             extras::NavRibbonDepth rd;
             rd.view = f.scene_depth_view;
             rd.layout = f.scene_depth_layout;
@@ -2249,7 +2255,7 @@ void Overlay::draw(const FrameInfo& f) {
 }
 
 void Overlay::install_on_renderer() {
-    impl_->ctx.renderer->set_overlay_hook([this](const FrameInfo& f) { draw(f); });
+    impl_->ctx.renderer->set_overlay_recorder([this](const FrameInfo& f, const Renderer::PrepareOverlay& prepare) { draw(f, prepare); });
 }
 
 void Overlay::set_hud_callback(std::function<void(const HudCanvas&)> fn) {

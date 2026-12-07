@@ -194,7 +194,7 @@ struct Renderer::Impl {
     bool in_frame = false;
     FrameInfo info;
 
-    std::function<void(const FrameInfo&)> overlay;
+    OverlayRecorder overlay;
 
     // pending capture
     // set by the thread that asks for a screenshot, read by end_frame and by capture_pending() (overlay, presenting thread)
@@ -808,15 +808,17 @@ bool Renderer::begin_frame(FrameInfo* out) {
     return true;
 }
 
-void Renderer::end_frame(SubmitPrefix* prefix) {
+void Renderer::end_frame(SubmitPrefix* prefix, void (*prepare_depth)(FrameInfo&)) {
     Impl& s = *impl_;
     if (!s.in_frame) return;
     s.in_frame = false;
     Impl::Slot& slot = s.slots[s.cur_slot];
     Impl::Target& t = s.targets[s.cur_image];
     if (s.overlay) {
-        barrier(slot.cmd, t.image, kColorAtt, kColorAtt);
-        s.overlay(s.info);
+        s.overlay(s.info, [&s, prepare_depth](bool sample_depth) {
+            if (sample_depth && prepare_depth) prepare_depth(s.info);
+            barrier(s.info.cmd, s.info.image, kColorAtt, kColorAtt);
+        });
     }
     s.info.scene_depth_view = VK_NULL_HANDLE;
     s.info.scene_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1059,7 +1061,14 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     }
 }
 
-void Renderer::set_overlay_hook(std::function<void(const FrameInfo&)> hook) { impl_->overlay = std::move(hook); }
+void Renderer::set_overlay_hook(std::function<void(const FrameInfo&)> hook) {
+    if (!hook) { impl_->overlay = {}; return; }
+    impl_->overlay = [draw = std::move(hook)](const FrameInfo& f, const PrepareOverlay& prepare) {
+        prepare(true);
+        draw(f);
+    };
+}
+void Renderer::set_overlay_recorder(OverlayRecorder hook) { impl_->overlay = std::move(hook); }
 void Renderer::set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode) {
     impl_->info.scene_depth_view = view;
     impl_->info.scene_depth_layout = layout;

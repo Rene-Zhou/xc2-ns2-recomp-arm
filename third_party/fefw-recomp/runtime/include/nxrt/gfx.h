@@ -316,11 +316,16 @@ public:
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.
-    void end_frame(SubmitPrefix* prefix = nullptr);
+    void end_frame(SubmitPrefix* prefix = nullptr, void (*prepare_depth)(FrameInfo&) = nullptr);
 
     // Called from end_frame, after the caller's drawing, with the image still in COLOR_ATTACHMENT_OPTIMAL: record draws that
     // go on top (the ImGui overlay) with a dynamic-rendering pass that loads the image.
     void set_overlay_hook(std::function<void(const FrameInfo&)> hook);
+    // An optional overlay calls prepare immediately before its first GPU draw.
+    // Passing true also requests the scene depth for that frame.
+    using PrepareOverlay = std::function<void(bool)>;
+    using OverlayRecorder = std::function<void(const FrameInfo&, const PrepareOverlay&)>;
+    void set_overlay_recorder(OverlayRecorder hook);
     // Optional per-frame read-only 3D scene depth view handed to the overlay hook (cleared after end_frame).
     void set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode);
 

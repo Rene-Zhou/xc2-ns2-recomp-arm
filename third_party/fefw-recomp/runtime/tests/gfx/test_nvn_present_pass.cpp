@@ -276,6 +276,34 @@ NXTEST(init_and_shutdown_release_everything) {
     teardown(r);
 }
 
+NXTEST(overlay_only_prepares_scene_depth_on_demand) {
+    Rig r;
+    REQUIRE(make_rig(r, kSrcW, kSrcH));
+    static unsigned depth_requests;
+    depth_requests = 0;
+    auto frame = [&] {
+        FrameInfo fi;
+        if (!r.rend->begin_frame(&fi)) return false;
+        r.rend->end_frame(nullptr, [](FrameInfo& info) { ++depth_requests; info.scene_depth_mode = 2; });
+        return true;
+    };
+    REQUIRE(frame());  // no overlay
+    bool ribbon = false;
+    r.rend->set_overlay_recorder([&](const FrameInfo& info, const Renderer::PrepareOverlay& prepare) {
+        prepare(ribbon);
+        CHECK_EQ(info.scene_depth_mode, ribbon ? 2 : 0);
+    });
+    REQUIRE(frame());  // flat overlay
+    CHECK_EQ(depth_requests, 0u);
+    ribbon = true;
+    REQUIRE(frame());
+    CHECK_EQ(depth_requests, 1u);
+    r.rend->set_overlay_hook([](const FrameInfo& info) { CHECK_EQ(info.scene_depth_mode, 2); });
+    REQUIRE(frame());
+    CHECK_EQ(depth_requests, 2u);
+    teardown(r);
+}
+
 NXTEST(stretch_full_source_linear_matches_cpu_bilinear) {
     // 256x192 is an integer (4x) stretch; 100x70 is not, so the weights are not trivial. A null crop and an empty crop both mean
     // the whole source: the first case passes null, the second an empty crop.

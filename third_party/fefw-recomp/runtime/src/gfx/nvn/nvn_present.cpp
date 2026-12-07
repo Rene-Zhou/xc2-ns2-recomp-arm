@@ -121,6 +121,28 @@ void frame_csv_line(int64_t n, uint64_t start_ns, uint64_t end_ns, uint64_t wait
                  static_cast<double>(end_ns - g_csv.t0) * 1e-6, static_cast<double>(wait_ns) * 1e-6, game_fps);
     if ((n & 255) == 0) std::fflush(g_csv.f);
 }
+void prepare_overlay_depth(gfx::FrameInfo& fi) {
+    int mode = 0;
+    Ref<Texture> depth = take_scene_depth(&mode);
+    if (!depth || !tex_gpu(depth.get())) return;
+    Frame f;
+    f.cb = fi.cmd;
+    f.serial = current_serial();
+    tex_ensure_current(depth.get(), f);
+    const VkImageLayout layout = tex_sampled_layout(depth.get());
+    tex_transition(depth.get(), f, layout);
+    ViewRequest view;
+    view.type = VK_IMAGE_VIEW_TYPE_2D;
+    view.base_level = 0;
+    view.level_count = 1;
+    view.base_layer = 0;
+    view.layer_count = 1;
+    view.depth_aspect = true;
+    fi.scene_depth_view = tex_sampled_view(depth.get(), view);
+    fi.scene_depth_layout = layout;
+    fi.scene_depth_flip_y = window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    fi.scene_depth_mode = mode;
+}
 }  // namespace
 
 void present_on_render_thread(Window* w, int index, bool again) {
@@ -263,27 +285,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
 #ifdef _WIN32
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
 #endif
-    {
-        int dmode = 0;
-        Ref<Texture> dtex = take_scene_depth(&dmode);
-        if (dtex && tex_gpu(dtex.get())) {
-            tex_ensure_current(dtex.get(), f);
-            const VkImageLayout dlay = tex_sampled_layout(dtex.get());
-            tex_transition(dtex.get(), f, dlay);
-            ViewRequest dq;
-            dq.type = VK_IMAGE_VIEW_TYPE_2D;
-            dq.base_level = 0;
-            dq.level_count = 1;
-            dq.base_layer = 0;
-            dq.layer_count = 1;
-            dq.depth_aspect = true;
-            VkImageView dv = tex_sampled_view(dtex.get(), dq);
-            const bool dflip = (window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);
-            rend->set_scene_depth(dv, dlay, dflip, dmode);
-        }
-    }
     // pre carries the wait for the frame's own submission when it was not merged (see take_batch_for_present)
-    { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }
+    { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre, prepare_overlay_depth); }
 #ifdef _WIN32
     extras::framegen_present_end();
 #endif
