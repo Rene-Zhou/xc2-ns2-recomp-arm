@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NVN scene oracle 1: clears through the NVN API (device, queue, pools, window texture, command buffer), presents and reads the
 // frame back. The first end-to-end test of the back end: the pixels must be exactly what the game asked for.
+#include <algorithm>
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
