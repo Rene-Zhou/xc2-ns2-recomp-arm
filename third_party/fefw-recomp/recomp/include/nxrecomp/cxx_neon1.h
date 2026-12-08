@@ -145,6 +145,20 @@ inline uint64_t n1_hn(uint64_t a, uint64_t b, bool sub, bool rnd) {
 // sat_2E( [acc +/-] 2 * a * b ), with a, b signed E-bit and acc signed 2E-bit.
 template <int E>
 inline uint64_t n1_dmul(uint64_t a, uint64_t b, uint64_t acc, int mode) {
+#ifdef NX_ARM64_SIMD
+    if constexpr (E == 16) {
+        int16_t x = int16_t(a), y = int16_t(b);
+        if (mode == 0) return uint32_t(vqdmullh_s16(x, y));
+        if (mode == 1) return uint32_t(vqdmlalh_s16(int32_t(acc), x, y));
+        return uint32_t(vqdmlslh_s16(int32_t(acc), x, y));
+    }
+    if constexpr (E == 32) {
+        int32_t x = int32_t(a), y = int32_t(b);
+        if (mode == 0) return uint64_t(vqdmulls_s32(x, y));
+        if (mode == 1) return uint64_t(vqdmlals_s32(int64_t(acc), x, y));
+        return uint64_t(vqdmlsls_s32(int64_t(acc), x, y));
+    }
+#endif
     const __int128 p0 = __int128(n1_sext<E>(a)) * __int128(n1_sext<E>(b)) * 2;
     if (mode == 0) return n1_sat_s<2 * E>(p0);
     // the doubled product saturates on its own FIRST (INT_MIN * INT_MIN * 2 = 2^(2E-1) becomes 2^(2E-1) - 1), then the

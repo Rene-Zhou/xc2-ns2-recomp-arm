@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Advanced SIMD helpers for lifted code. Included by ctx.h. Adapted from smo-recomp runtime/core/neon.h
- * (GPL-3.0-or-later). Written for correctness first: every helper works element by element. */
+ * (GPL-3.0-or-later). */
 #ifndef NXRECOMP_NEON_H
 #define NXRECOMP_NEON_H
 
@@ -44,6 +44,130 @@ static inline int64_t vsext(uint64_t x, int sz) {
 
 enum { F_ADD, F_SUB, F_MUL, F_DIV, F_MLA, F_MLS, F_MAX, F_MIN, F_MAXNM, F_MINNM, F_ABD,
        F_CMEQ, F_CMGE, F_CMGT, F_RECPS, F_RSQRTS, F_ADDP };
+
+enum { F1_ABS, F1_NEG, F1_SQRT, F1_RSQRTE, F1_RECPE, F1_SCVTF, F1_UCVTF, F1_CVTZS, F1_CVTZU,
+       F1_CMEQ0, F1_CMGT0, F1_CMGE0, F1_CMLT0, F1_CMLE0 };
+
+#ifdef NX_ARM64_SIMD
+/* Lifted calls have constant opcodes and arrangements. Keep Rn and Rm in guest
+ * order: reassociating even FMUL can select a different NaN payload. Narrow
+ * AdvSIMD and scalar destinations clear the rest of the register in hardware. */
+#define NX_ARM_S(i)  "%s" #i
+#define NX_ARM_D(i)  "%d" #i
+#define NX_ARM_2S(i) "%" #i ".2s"
+#define NX_ARM_4S(i) "%" #i ".4s"
+#define NX_ARM_2D(i) "%" #i ".2d"
+#define NX_ARM_SCALAR(emit, insn) do { \
+    if (dbl) emit(insn, NX_ARM_D); else emit(insn, NX_ARM_S); \
+} while (0)
+#define NX_ARM_PACKED(emit, insn) do { \
+    if (dbl) emit(insn, NX_ARM_2D); \
+    else if (n == 2) emit(insn, NX_ARM_2S); \
+    else emit(insn, NX_ARM_4S); \
+} while (0)
+#define NX_ARM_FP_OP(emit, insn) do { \
+    if (n == 1) NX_ARM_SCALAR(emit, insn); else NX_ARM_PACKED(emit, insn); \
+} while (0)
+#define NX_ARM_UNARY(insn, reg) \
+    __asm__(insn " " reg(0) ", " reg(1) : "=w"(r) : "w"(a))
+#define NX_ARM_COMPARE_ZERO(insn, reg) \
+    __asm__(insn " " reg(0) ", " reg(1) ", #0.0" : "=w"(r) : "w"(a))
+#define NX_ARM_BINARY(insn, reg) \
+    __asm__(insn " " reg(0) ", " reg(1) ", " reg(2) : "=w"(r) : "w"(a), "w"(b))
+#define NX_ARM_ACCUM(insn, reg) \
+    __asm__(insn " " reg(0) ", " reg(1) ", " reg(2) : "+w"(r) : "w"(a), "w"(b))
+#define NX_ARM_MADD(insn, reg) \
+    __asm__(insn " " reg(0) ", " reg(1) ", " reg(2) ", " reg(3) : "=w"(r) : "w"(a), "w"(b), "w"(r))
+
+static inline int nx_arm_fp_lanes(int dbl, int n) {
+    return n == 1 || n == 2 || (!dbl && n == 4);
+}
+
+static inline __attribute__((always_inline)) void nx_arm_f3(V128 *d, const V128 *pn, uint8x16_t b,
+                                                           int op, int dbl, int n) {
+    uint8x16_t a = vld1q_u8(pn->b), r;
+    switch (op) {
+    case F_ADD:    NX_ARM_FP_OP(NX_ARM_BINARY, "fadd"); break;
+    case F_SUB:    NX_ARM_FP_OP(NX_ARM_BINARY, "fsub"); break;
+    case F_MUL:    NX_ARM_FP_OP(NX_ARM_BINARY, "fmul"); break;
+    case F_DIV:    NX_ARM_FP_OP(NX_ARM_BINARY, "fdiv"); break;
+    case F_MAX:    NX_ARM_FP_OP(NX_ARM_BINARY, "fmax"); break;
+    case F_MIN:    NX_ARM_FP_OP(NX_ARM_BINARY, "fmin"); break;
+    case F_MAXNM:  NX_ARM_FP_OP(NX_ARM_BINARY, "fmaxnm"); break;
+    case F_MINNM:  NX_ARM_FP_OP(NX_ARM_BINARY, "fminnm"); break;
+    case F_ABD:    NX_ARM_FP_OP(NX_ARM_BINARY, "fabd"); break;
+    case F_CMEQ:   NX_ARM_FP_OP(NX_ARM_BINARY, "fcmeq"); break;
+    case F_CMGE:   NX_ARM_FP_OP(NX_ARM_BINARY, "fcmge"); break;
+    case F_CMGT:   NX_ARM_FP_OP(NX_ARM_BINARY, "fcmgt"); break;
+    case F_RECPS:  NX_ARM_FP_OP(NX_ARM_BINARY, "frecps"); break;
+    case F_RSQRTS: NX_ARM_FP_OP(NX_ARM_BINARY, "frsqrts"); break;
+    case F_MLA:
+        r = vld1q_u8(d->b);
+        if (n == 1) NX_ARM_SCALAR(NX_ARM_MADD, "fmadd"); else NX_ARM_PACKED(NX_ARM_ACCUM, "fmla");
+        break;
+    case F_MLS:
+        r = vld1q_u8(d->b);
+        if (n == 1) NX_ARM_SCALAR(NX_ARM_MADD, "fmsub"); else NX_ARM_PACKED(NX_ARM_ACCUM, "fmls");
+        break;
+    case F_ADDP:
+        if (n != 1) NX_ARM_PACKED(NX_ARM_BINARY, "faddp");
+        else if (dbl) __asm__("faddp %d0, %1.2d" : "=w"(r) : "w"(a));
+        else r = vdupq_n_u8(0); /* No pair in the one-single-lane form of the helper. */
+        break;
+    default: r = vdupq_n_u8(0); break;
+    }
+    vst1q_u8(d->b, r);
+}
+
+static inline __attribute__((always_inline)) void nx_arm_f1(V128 *d, const V128 *pn, int op, int dbl, int n) {
+    uint8x16_t a = vld1q_u8(pn->b), r;
+    switch (op) {
+    case F1_ABS:    NX_ARM_FP_OP(NX_ARM_UNARY, "fabs"); break;
+    case F1_NEG:    NX_ARM_FP_OP(NX_ARM_UNARY, "fneg"); break;
+    case F1_SQRT:   NX_ARM_FP_OP(NX_ARM_UNARY, "fsqrt"); break;
+    case F1_RSQRTE: NX_ARM_FP_OP(NX_ARM_UNARY, "frsqrte"); break;
+    case F1_RECPE:  NX_ARM_FP_OP(NX_ARM_UNARY, "frecpe"); break;
+    case F1_SCVTF:  NX_ARM_FP_OP(NX_ARM_UNARY, "scvtf"); break;
+    case F1_UCVTF:  NX_ARM_FP_OP(NX_ARM_UNARY, "ucvtf"); break;
+    case F1_CVTZS:  NX_ARM_FP_OP(NX_ARM_UNARY, "fcvtzs"); break;
+    case F1_CVTZU:  NX_ARM_FP_OP(NX_ARM_UNARY, "fcvtzu"); break;
+    case F1_CMEQ0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmeq"); break;
+    case F1_CMGT0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmgt"); break;
+    case F1_CMGE0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmge"); break;
+    case F1_CMLT0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmlt"); break;
+    case F1_CMLE0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmle"); break;
+    default: r = vdupq_n_u8(0); break;
+    }
+    vst1q_u8(d->b, r);
+}
+
+static inline __attribute__((always_inline)) void nx_arm_frint(V128 *d, const V128 *pn, int mode, int dbl, int n) {
+    uint8x16_t a = vld1q_u8(pn->b), r;
+    switch (mode) {
+    case 1:  NX_ARM_FP_OP(NX_ARM_UNARY, "frinta"); break;
+    case 2:  NX_ARM_FP_OP(NX_ARM_UNARY, "frintm"); break;
+    case 3:  NX_ARM_FP_OP(NX_ARM_UNARY, "frintp"); break;
+    case 4:  NX_ARM_FP_OP(NX_ARM_UNARY, "frintz"); break;
+    case NX_FRINTX: NX_ARM_FP_OP(NX_ARM_UNARY, "frintx"); break;
+    case NX_FRINTI: NX_ARM_FP_OP(NX_ARM_UNARY, "frinti"); break;
+    default: NX_ARM_FP_OP(NX_ARM_UNARY, "frintn"); break;
+    }
+    vst1q_u8(d->b, r);
+}
+#undef NX_ARM_MADD
+#undef NX_ARM_ACCUM
+#undef NX_ARM_BINARY
+#undef NX_ARM_COMPARE_ZERO
+#undef NX_ARM_UNARY
+#undef NX_ARM_FP_OP
+#undef NX_ARM_PACKED
+#undef NX_ARM_SCALAR
+#undef NX_ARM_2D
+#undef NX_ARM_4S
+#undef NX_ARM_2S
+#undef NX_ARM_D
+#undef NX_ARM_S
+#endif
 
 static inline float f3s(int op, float acc, float a, float b, uint32_t *mask, int *is_mask) {
     switch (op) {
@@ -189,20 +313,31 @@ NX_HOT int v_f3s_fast(V128 *d, __m128 a, __m128 b, const V128 *acc, int op, int 
 #endif
 
 NX_HOT void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
+#ifdef NX_ARM64_SIMD
+    if (nx_arm_fp_lanes(dbl, n)) {
+        nx_arm_f3(d, pn, vld1q_u8(pm->b), op, dbl, n);
+        return;
+    }
+#endif
 #ifdef NX_X86_SIMD
     if (!dbl && v_f3s_fast(d, nx_ldps(pn, n), nx_ldps(pm, n), d, op, n)) return;
 #endif
     v_f3v_ref(d, pn, pm, op, dbl, n);
 }
 NX_HOT void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
+#ifdef NX_ARM64_SIMD
+    if (nx_arm_fp_lanes(dbl, n)) {
+        uint8x16_t b = dbl ? vreinterpretq_u8_f64(vdupq_n_f64(pm->df[idx]))
+                           : vreinterpretq_u8_f32(vdupq_n_f32(pm->f[idx]));
+        nx_arm_f3(d, pn, b, op, dbl, n);
+        return;
+    }
+#endif
 #ifdef NX_X86_SIMD
     if (!dbl && v_f3s_fast(d, nx_ldps(pn, n), _mm_set1_ps(pm->f[idx]), d, op, n)) return;
 #endif
     v_f3e_ref(d, pn, pm, idx, op, dbl, n);
 }
-
-enum { F1_ABS, F1_NEG, F1_SQRT, F1_RSQRTE, F1_RECPE, F1_SCVTF, F1_UCVTF, F1_CVTZS, F1_CVTZU,
-       F1_CMEQ0, F1_CMGT0, F1_CMGE0, F1_CMLT0, F1_CMLE0 };
 
 NX_SLOW void v_f1v_ref(V128 *d, const V128 *pn, int op, int dbl, int n) {
     V128 a = *pn, r;
@@ -250,6 +385,12 @@ NX_SLOW void v_f1v_ref(V128 *d, const V128 *pn, int op, int dbl, int n) {
 }
 
 NX_HOT void v_f1v(V128 *d, const V128 *pn, int op, int dbl, int n) {
+#ifdef NX_ARM64_SIMD
+    if (nx_arm_fp_lanes(dbl, n)) {
+        nx_arm_f1(d, pn, op, dbl, n);
+        return;
+    }
+#endif
 #ifdef NX_X86_SIMD
     if (!dbl) {
         const __m128 a = nx_ldps(pn, n), zero = _mm_setzero_ps();
@@ -275,6 +416,12 @@ NX_HOT void v_f1v(V128 *d, const V128 *pn, int op, int dbl, int n) {
 
 /* FRINTA / FRINTM / FRINTP / FRINTZ / FRINTN / FRINTX / FRINTI on n elements; modes as in fp_frint32 (fpexact.h). */
 static inline void v_frint(V128 *d, const V128 *pn, int mode, int dbl, int n) {
+#ifdef NX_ARM64_SIMD
+    if (nx_arm_fp_lanes(dbl, n)) {
+        nx_arm_frint(d, pn, mode, dbl, n);
+        return;
+    }
+#endif
     V128 a = *pn, r;
     r.d[0] = 0; r.d[1] = 0;
     for (int i = 0; i < n; i++) {
@@ -287,11 +434,20 @@ static inline void v_frint(V128 *d, const V128 *pn, int mode, int dbl, int n) {
 /* FMAXV / FMINV / FMAXNMV / FMINNMV across the four single lanes. Arm's Reduce is a tree, (lane0 op lane1) op
  * (lane2 op lane3), with the operand order of fpexact.h. The result goes to element 0; the rest is cleared. */
 static inline void v_fred32(V128 *d, const V128 *pn, int is_min, int num) {
+#ifdef NX_ARM64_SIMD
+    float32x4_t a = vld1q_f32(pn->f);
+    float r;
+    if (num) r = is_min ? vminnmvq_f32(a) : vmaxnmvq_f32(a);
+    else     r = is_min ? vminvq_f32(a) : vmaxvq_f32(a);
+    vzero(d);
+    d->f[0] = r;
+#else
     uint32_t lo = fp_maxmin32_bits(pn->w[0], pn->w[1], is_min, num);
     uint32_t hi = fp_maxmin32_bits(pn->w[2], pn->w[3], is_min, num);
     uint32_t r = fp_maxmin32_bits(lo, hi, is_min, num);
     d->d[0] = 0; d->d[1] = 0;
     d->w[0] = r;
+#endif
 }
 
 enum { I_ADD, I_SUB, I_MUL, I_CMEQ, I_CMGT, I_CMHI, I_CMGE, I_CMHS, I_CMTST, I_SQADD, I_UQADD, I_SQSUB, I_UQSUB, I_MLA };
@@ -340,6 +496,20 @@ static inline void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz
 
 /* ADDV: the sum of the n elements (size sz) of n, modulo the size, alone in d (the rest zeroed). */
 static inline void v_addv(V128 *d, const V128 *pn, int sz, int n) {
+#ifdef NX_ARM64_SIMD
+    if ((n << sz) == 16 || (n << sz) == 8) {
+        uint64_t sum;
+        switch (sz) {
+        case 0: sum = n == 16 ? vaddvq_u8(vld1q_u8(pn->b)) : vaddv_u8(vld1_u8(pn->b)); break;
+        case 1: sum = n == 8 ? vaddvq_u16(vld1q_u16(pn->h)) : vaddv_u16(vld1_u16(pn->h)); break;
+        case 2: sum = n == 4 ? vaddvq_u32(vld1q_u32(pn->w)) : vaddv_u32(vld1_u32(pn->w)); break;
+        default: sum = n == 2 ? vaddvq_u64(vld1q_u64(pn->d)) : pn->d[0]; break;
+        }
+        d->d[0] = sum;
+        d->d[1] = 0;
+        return;
+    }
+#endif
     uint64_t s = 0;
     for (int i = 0; i < n; i++) s += vget(pn, sz, i);
     V128 r;
@@ -502,6 +672,36 @@ NX_HOT void v_ext(V128 *d, const V128 *pn, const V128 *pm, int imm, int q) {
 
 /* TBL / TBX with `len` consecutive table registers starting at index rn. */
 static inline void v_tbl(Ctx *c, int rd, int rn, int len, int rm, int q, int tbx) {
+#ifdef NX_ARM64_SIMD
+    if (len >= 1 && len <= 4) {
+        uint8x16_t idx = vld1q_u8(c->v[rm].b), old = vld1q_u8(c->v[rd].b), r;
+        uint8x16_t t0 = vld1q_u8(c->v[rn & 31].b);
+        switch (len) {
+        case 1:
+            r = tbx ? vqtbx1q_u8(old, t0, idx) : vqtbl1q_u8(t0, idx);
+            break;
+        case 2: {
+            uint8x16x2_t t = {{t0, vld1q_u8(c->v[(rn + 1) & 31].b)}};
+            r = tbx ? vqtbx2q_u8(old, t, idx) : vqtbl2q_u8(t, idx);
+            break;
+        }
+        case 3: {
+            uint8x16x3_t t = {{t0, vld1q_u8(c->v[(rn + 1) & 31].b), vld1q_u8(c->v[(rn + 2) & 31].b)}};
+            r = tbx ? vqtbx3q_u8(old, t, idx) : vqtbl3q_u8(t, idx);
+            break;
+        }
+        default: {
+            uint8x16x4_t t = {{t0, vld1q_u8(c->v[(rn + 1) & 31].b), vld1q_u8(c->v[(rn + 2) & 31].b),
+                               vld1q_u8(c->v[(rn + 3) & 31].b)}};
+            r = tbx ? vqtbx4q_u8(old, t, idx) : vqtbl4q_u8(t, idx);
+            break;
+        }
+        }
+        if (!q) r = vcombine_u8(vget_low_u8(r), vdup_n_u8(0));
+        vst1q_u8(c->v[rd].b, r);
+        return;
+    }
+#endif
     uint8_t table[64];
     for (int i = 0; i < len; i++) memcpy(table + 16 * i, c->v[(rn + i) & 31].b, 16);
     V128 idx = c->v[rm], r = c->v[rd];

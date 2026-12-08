@@ -1,0 +1,854 @@
+diff --git a/recomp/include/nxrecomp/ctx.h b/recomp/include/nxrecomp/ctx.h
+index 38d38bd..0c6cac9 100644
+--- a/recomp/include/nxrecomp/ctx.h
++++ b/recomp/include/nxrecomp/ctx.h
+@@ -28,6 +28,19 @@
+ #include <string.h>
+ #include <math.h>
+
++#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(NX_NO_SIMD)
++#define NX_ARM64_SIMD 1
++#endif
++#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(NX_NO_ARM64_FP)
++#define NX_ARM64_FP 1
++#endif
++#if defined(NX_ARM64_SIMD) || defined(NX_ARM64_FP)
++#include <arm_neon.h>
++#endif
++#if defined(NX_ARM64_SIMD) && defined(__ARM_FEATURE_CRC32)
++#include <arm_acle.h>
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -264,8 +277,20 @@ static inline uint32_t clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v)
+ static inline uint64_t clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64; }
+ static inline uint32_t cls32(uint32_t v) { return clz32(((v >> 1) ^ v) & 0x7fffffffu) - 1; }
+ static inline uint64_t cls64(uint64_t v) { return clz64(((v >> 1) ^ v) & 0x7fffffffffffffffull) - 1; }
++#ifdef NX_ARM64_SIMD
++static inline uint32_t rbit32(uint32_t v) {
++    __asm__("rbit %w0, %w1" : "=r"(v) : "r"(v));
++    return v;
++}
++static inline uint64_t rbit64(uint64_t v) {
++    __asm__("rbit %0, %1" : "=r"(v) : "r"(v));
++    return v;
++}
++#else
+ static inline uint32_t rbit32(uint32_t v) { uint32_t r = 0; for (int i = 0; i < 32; i++) r |= ((v >> i) & 1u) << (31 - i); return r; }
+ static inline uint64_t rbit64(uint64_t v) { uint64_t r = 0; for (int i = 0; i < 64; i++) r |= ((v >> i) & 1ull) << (63 - i); return r; }
++#endif
++
+ static inline uint64_t umulh(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
+ static inline uint64_t smulh(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); }
+ static inline uint32_t sdiv32(uint32_t a, uint32_t b) {
+@@ -280,10 +305,33 @@ static inline uint64_t sdiv64(uint64_t a, uint64_t b) {
+ }
+
+ /* float -> integer with AArch64 saturation semantics */
++#ifdef NX_ARM64_FP
++static inline uint32_t f2s32(double v) {
++    uint32_t r;
++    __asm__("fcvtzs %w0, %d1" : "=r"(r) : "w"(v));
++    return r;
++}
++static inline uint32_t f2u32(double v) {
++    uint32_t r;
++    __asm__("fcvtzu %w0, %d1" : "=r"(r) : "w"(v));
++    return r;
++}
++static inline uint64_t f2s64(double v) {
++    uint64_t r;
++    __asm__("fcvtzs %x0, %d1" : "=r"(r) : "w"(v));
++    return r;
++}
++static inline uint64_t f2u64(double v) {
++    uint64_t r;
++    __asm__("fcvtzu %x0, %d1" : "=r"(r) : "w"(v));
++    return r;
++}
++#else
+ static inline uint32_t f2s32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return 0x7fffffffu; if (v <= -2147483648.0) return 0x80000000u; return (uint32_t)(int32_t)v; }
+ static inline uint32_t f2u32(double v) { if (v != v || v <= 0) return 0; if (v >= 4294967295.0) return 0xffffffffu; return (uint32_t)v; }
+ static inline uint64_t f2s64(double v) { if (v != v) return 0; if (v >= 9223372036854775807.0) return 0x7fffffffffffffffull; if (v <= -9223372036854775808.0) return 0x8000000000000000ull; return (uint64_t)(int64_t)v; }
+ static inline uint64_t f2u64(double v) { if (v != v || v <= 0) return 0; if (v >= 18446744073709551615.0) return ~0ull; return (uint64_t)v; }
++#endif
+
+ #ifdef __cplusplus
+ }
+diff --git a/recomp/include/nxrecomp/cxx.h b/recomp/include/nxrecomp/cxx.h
+index 9bd01ca..bfa2ec9 100644
+--- a/recomp/include/nxrecomp/cxx.h
++++ b/recomp/include/nxrecomp/cxx.h
+@@ -153,6 +153,21 @@ inline uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }
+ // CRC32 / CRC32C (reflected polynomials), `size` bytes of `data` into `acc`.
+ template <int size>
+ inline uint32_t crc32(uint32_t acc, uint64_t data, uint32_t poly) {
++#if defined(NX_ARM64_SIMD) && defined(__ARM_FEATURE_CRC32)
++    // CRC is optional on Armv8.0. Keep the generic polynomial and size cases.
++    if (poly == 0xedb88320u) {
++        if constexpr (size == 1) return __crc32b(acc, uint8_t(data));
++        if constexpr (size == 2) return __crc32h(acc, uint16_t(data));
++        if constexpr (size == 4) return __crc32w(acc, uint32_t(data));
++        if constexpr (size == 8) return __crc32d(acc, data);
++    }
++    if (poly == 0x82f63b78u) {
++        if constexpr (size == 1) return __crc32cb(acc, uint8_t(data));
++        if constexpr (size == 2) return __crc32ch(acc, uint16_t(data));
++        if constexpr (size == 4) return __crc32cw(acc, uint32_t(data));
++        if constexpr (size == 8) return __crc32cd(acc, data);
++    }
++#endif
+     for (int k = 0; k < size * 8; k++) {
+         uint32_t bit = (acc ^ uint32_t(data >> k)) & 1;
+         acc = (acc >> 1) ^ (bit ? poly : 0);
+@@ -193,6 +208,10 @@ inline int64_t smulh(int64_t a, int64_t b) {
+ #endif
+ }
+
++#ifdef NX_ARM64_SIMD
++inline uint64_t rbit64(uint64_t v) { return ::rbit64(v); }
++inline uint32_t rbit32(uint32_t v) { return ::rbit32(v); }
++#else
+ inline uint64_t rbit64(uint64_t v) {
+     v = ((v >> 1) & 0x5555555555555555ull) | ((v & 0x5555555555555555ull) << 1);
+     v = ((v >> 2) & 0x3333333333333333ull) | ((v & 0x3333333333333333ull) << 2);
+@@ -200,6 +219,8 @@ inline uint64_t rbit64(uint64_t v) {
+     return nx::bswap(v);
+ }
+ inline uint32_t rbit32(uint32_t v) { return uint32_t(rbit64(v) >> 32); }
++#endif
++
+ inline uint64_t rev16_64(uint64_t v) { return ((v >> 8) & 0x00FF00FF00FF00FFull) | ((v & 0x00FF00FF00FF00FFull) << 8); }
+ inline uint32_t rev16_32(uint32_t v) { return ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8); }
+ inline uint64_t rev32_64(uint64_t v) {
+@@ -254,6 +275,14 @@ inline uint16_t f32_to_f16_ported(float f) {
+ // Float -> integer with AArch64 saturation (NaN -> 0). Rounding already applied by the caller.
+ template <typename I, typename F>
+ inline I fcvt_sat(F v) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float> || std::is_same_v<F, double>) {
++        if constexpr (std::is_same_v<I, int32_t>) return (int32_t)f2s32(v);
++        if constexpr (std::is_same_v<I, uint32_t>) return f2u32(v);
++        if constexpr (std::is_same_v<I, int64_t>) return (int64_t)f2s64(v);
++        if constexpr (std::is_same_v<I, uint64_t>) return f2u64(v);
++    }
++#endif
+     if (std::isnan(v)) return 0;
+     if (v <= F(std::numeric_limits<I>::min())) return std::numeric_limits<I>::min();
+     if (v >= F(std::numeric_limits<I>::max())) return std::numeric_limits<I>::max();
+@@ -284,6 +313,10 @@ inline F quiet(F v) {
+ // FMAXNM/FMINNM: a quiet NaN is a missing value, a signaling NaN propagates (quieted); +0 > -0.
+ template <typename F>
+ inline F fmaxnm(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 0, 1);
++    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 0, 1);
++#endif
+     if (is_snan(a)) return quiet(a);
+     if (is_snan(b)) return quiet(b);
+     if (std::isnan(a)) return std::isnan(b) ? a : b;
+@@ -293,6 +326,10 @@ inline F fmaxnm(F a, F b) {
+ }
+ template <typename F>
+ inline F fminnm(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 1, 1);
++    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 1, 1);
++#endif
+     if (is_snan(a)) return quiet(a);
+     if (is_snan(b)) return quiet(b);
+     if (std::isnan(a)) return std::isnan(b) ? a : b;
+@@ -302,12 +339,20 @@ inline F fminnm(F a, F b) {
+ }
+ template <typename F>
+ inline F fmax_(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 0, 0);
++    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 0, 0);
++#endif
+     if (std::isnan(a) || std::isnan(b)) return a + b;
+     if (a == 0 && b == 0) return std::signbit(a) ? b : a;
+     return a > b ? a : b;
+ }
+ template <typename F>
+ inline F fmin_(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 1, 0);
++    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 1, 0);
++#endif
+     if (std::isnan(a) || std::isnan(b)) return a + b;
+     if (a == 0 && b == 0) return std::signbit(a) ? a : b;
+     return a < b ? a : b;
+@@ -316,6 +361,9 @@ inline F fmin_(F a, F b) {
+ // FRSQRTS/FRECPS: (0 * inf) gives the exact step result instead of NaN.
+ template <typename F>
+ inline F frsqrts(F a, F b) {
++    // Share the exact step: moving the negation between FMA operands changes a NaN's sign.
++    if constexpr (std::is_same_v<F, float>) return fp_rsqrts32(a, b);
++    if constexpr (std::is_same_v<F, double>) return fp_rsqrts64(a, b);
+     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(1.5);
+     // Fused on hardware, (3 - a * b) / 2 rounded once. Halving a normal operand is exact, so fold the / 2 into it
+     // and the fma rounds once without overflowing in between.
+@@ -327,6 +375,10 @@ inline F frsqrts(F a, F b) {
+
+ template <typename F>
+ inline F frecps(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_recps32(a, b);
++    if constexpr (std::is_same_v<F, double>) return fp_recps64(a, b);
++#endif
+     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(2);
+     return std::fma(-a, b, F(2));  // fused on hardware
+ }
+diff --git a/recomp/include/nxrecomp/cxx_fp.h b/recomp/include/nxrecomp/cxx_fp.h
+index 7bb4fdf..7fcc32b 100644
+--- a/recomp/include/nxrecomp/cxx_fp.h
++++ b/recomp/include/nxrecomp/cxx_fp.h
+@@ -89,6 +89,10 @@ inline F fpm_nan2(F a, F b) {
+ // FMULX: as FMUL, except that infinity times zero gives +/-2.0 (sign = XOR of the operand signs).
+ template <typename F>
+ inline F fpm_mulx(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return vmulxs_f32(a, b);
++    if constexpr (std::is_same_v<F, double>) return vmulxd_f64(a, b);
++#endif
+     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
+     if ((fpm_is_inf(a) && fpm_is_zero(b)) || (fpm_is_zero(a) && fpm_is_inf(b))) {
+         bool neg = fpm_negative(a) != fpm_negative(b);
+@@ -101,6 +105,10 @@ inline F fpm_mulx(F a, F b) {
+ // FPMax / FPMin: NaNs propagate; +0 is the larger zero and -0 the smaller.
+ template <typename F>
+ inline F fpm_max(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 0, 0);
++    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 0, 0);
++#endif
+     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
+     if (fpm_is_zero(a) && fpm_is_zero(b)) return fpm_negative(a) ? b : a;
+     return a > b ? a : b;
+@@ -108,6 +116,10 @@ inline F fpm_max(F a, F b) {
+
+ template <typename F>
+ inline F fpm_min(F a, F b) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 1, 0);
++    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 1, 0);
++#endif
+     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
+     if (fpm_is_zero(a) && fpm_is_zero(b)) return fpm_negative(a) ? a : b;
+     return a < b ? a : b;
+@@ -117,6 +129,10 @@ inline F fpm_min(F a, F b) {
+ // gives a signed zero, a normal input has its exponent field inverted; the fraction is always zero, the sign is kept.
+ template <typename F>
+ inline F fpm_recpx(F x) {
++#ifdef NX_ARM64_FP
++    if constexpr (std::is_same_v<F, float>) return vrecpxs_f32(x);
++    if constexpr (std::is_same_v<F, double>) return vrecpxd_f64(x);
++#endif
+     using U = fpm_u<F>;
+     constexpr int kE = fpm_fmt<F>::kExp, kF = fpm_fmt<F>::kFrac;
+     if (fpm_is_nan(x)) return fpm_quiet(x);
+@@ -135,6 +151,9 @@ inline F fpm_recpx(F x) {
+ // value (one step towards zero in magnitude) with its lowest bit set. NaN keeps its sign and top 23 payload bits and is
+ // quietened; an overflow gives the largest finite float with the sign.
+ inline float fpm_fcvtxn(double x) {
++#ifdef NX_ARM64_FP
++    return vcvtxd_f32_f64(x);
++#else
+     uint32_t sign = uint32_t(fpm_raw(x) >> 32) & 0x80000000u;
+     if (fpm_is_nan(x)) {
+         uint32_t frac = uint32_t((fpm_raw(x) & fpm_frac_mask<double>()) >> 29);
+@@ -147,6 +166,7 @@ inline float fpm_fcvtxn(double x) {
+     uint32_t mag = fpm_raw(t) & 0x7fffffffu;
+     if (std::fabs(static_cast<double>(t)) > std::fabs(x)) mag -= 1;
+     return fpm_from<float>(sign | (mag | 1u));
++#endif
+ }
+
+ }  // namespace nx
+diff --git a/recomp/include/nxrecomp/cxx_neon1.h b/recomp/include/nxrecomp/cxx_neon1.h
+index ab65747..b4b4485 100644
+--- a/recomp/include/nxrecomp/cxx_neon1.h
++++ b/recomp/include/nxrecomp/cxx_neon1.h
+@@ -145,6 +145,20 @@ inline uint64_t n1_hn(uint64_t a, uint64_t b, bool sub, bool rnd) {
+ // sat_2E( [acc +/-] 2 * a * b ), with a, b signed E-bit and acc signed 2E-bit.
+ template <int E>
+ inline uint64_t n1_dmul(uint64_t a, uint64_t b, uint64_t acc, int mode) {
++#ifdef NX_ARM64_SIMD
++    if constexpr (E == 16) {
++        int16_t x = int16_t(a), y = int16_t(b);
++        if (mode == 0) return uint32_t(vqdmullh_s16(x, y));
++        if (mode == 1) return uint32_t(vqdmlalh_s16(int32_t(acc), x, y));
++        return uint32_t(vqdmlslh_s16(int32_t(acc), x, y));
++    }
++    if constexpr (E == 32) {
++        int32_t x = int32_t(a), y = int32_t(b);
++        if (mode == 0) return uint64_t(vqdmulls_s32(x, y));
++        if (mode == 1) return uint64_t(vqdmlals_s32(int64_t(acc), x, y));
++        return uint64_t(vqdmlsls_s32(int64_t(acc), x, y));
++    }
++#endif
+     const __int128 p0 = __int128(n1_sext<E>(a)) * __int128(n1_sext<E>(b)) * 2;
+     if (mode == 0) return n1_sat_s<2 * E>(p0);
+     // the doubled product saturates on its own FIRST (INT_MIN * INT_MIN * 2 = 2^(2E-1) becomes 2^(2E-1) - 1), then the
+diff --git a/recomp/include/nxrecomp/cxx_neon2.h b/recomp/include/nxrecomp/cxx_neon2.h
+index 680f2ba..6ae7dbc 100644
+--- a/recomp/include/nxrecomp/cxx_neon2.h
++++ b/recomp/include/nxrecomp/cxx_neon2.h
+@@ -6,8 +6,13 @@ namespace nx {
+ // URECPE / URSQRTE on one 32-bit element (Arm ARM UnsignedRecipEstimate / UnsignedRecipSqrtEstimate): the table
+ // lookups are the ones of fpexact.h, applied to bits 31..23 of the operand; an operand below 2^31 (URECPE) or below
+ // 2^30 (URSQRTE) gives 0xFFFFFFFF.
++#ifdef NX_ARM64_SIMD
++inline uint32_t urecpe_(uint32_t x) { return vget_lane_u32(vrecpe_u32(vdup_n_u32(x)), 0); }
++inline uint32_t ursqrte_(uint32_t x) { return vget_lane_u32(vrsqrte_u32(vdup_n_u32(x)), 0); }
++#else
+ inline uint32_t urecpe_(uint32_t x) { return (x & 0x80000000u) ? ::recip_estimate(x >> 23) << 23 : 0xFFFFFFFFu; }
+ inline uint32_t ursqrte_(uint32_t x) { return (x >> 30) ? ::recip_sqrt_estimate(x >> 23) << 23 : 0xFFFFFFFFu; }
++#endif
+
+ // Carry-less (polynomial) product of two bytes, 15 bits significant (PMULL 8-bit, PMUL keeps the low 8 bits).
+ inline uint16_t pmull8_(uint64_t a, uint64_t b) {
+@@ -19,9 +24,13 @@ inline uint16_t pmull8_(uint64_t a, uint64_t b) {
+
+ // RBIT on bytes: the bits of each byte in reverse order (vector RBIT).
+ inline uint8_t rbit8_(uint8_t v) {
++#ifdef NX_ARM64_SIMD
++    return uint8_t(::rbit32(v) >> 24);
++#else
+     uint8_t r = 0;
+     for (int k = 0; k < 8; k++) r |= uint8_t(((v >> k) & 1) << (7 - k));
+     return r;
++#endif
+ }
+
+ }  // namespace nx
+diff --git a/recomp/include/nxrecomp/fpexact.h b/recomp/include/nxrecomp/fpexact.h
+index 4e0550f..870d36f 100644
+--- a/recomp/include/nxrecomp/fpexact.h
++++ b/recomp/include/nxrecomp/fpexact.h
+@@ -5,6 +5,11 @@
+ #ifndef NXRECOMP_FPEXACT_H
+ #define NXRECOMP_FPEXACT_H
+
++static inline uint32_t fp_bits32(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
++static inline float fp_from_bits32(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
++static inline uint64_t fp_bits64(double x) { uint64_t b; memcpy(&b, &x, 8); return b; }
++static inline double fp_from_bits64(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }
++
+ /* x86 produces a negative quiet NaN for invalid operations, AArch64 a positive one. */
+ static inline float fnan32(float r) {
+     uint32_t b;
+@@ -32,6 +37,19 @@ static inline uint32_t recip_sqrt_estimate(uint32_t a) {       /* a in 128..511
+     return (b + 1) / 2;
+ }
+
++#ifdef NX_ARM64_FP
++static inline float recpe_f(float x) { return vrecpes_f32(x); }
++static inline double recpe_d(double x) { return vrecped_f64(x); }
++static inline float rsqrte_f(float x) { return vrsqrtes_f32(x); }
++static inline double rsqrte_d(double x) { return vrsqrted_f64(x); }
++
++static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
++    return dbl ? fp_bits64(recpe_d(fp_from_bits64(bits))) : fp_bits32(recpe_f(fp_from_bits32((uint32_t)bits)));
++}
++static inline uint64_t fp_rsqrte_bits(uint64_t bits, int dbl) {
++    return dbl ? fp_bits64(rsqrte_d(fp_from_bits64(bits))) : fp_bits32(rsqrte_f(fp_from_bits32((uint32_t)bits)));
++}
++#else
+ /* Generic implementations on (sign, biased exponent, fraction left-aligned to 52 bits). */
+ static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
+     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
+@@ -84,10 +102,31 @@ static inline float recpe_f(float x) { uint32_t b; memcpy(&b, &x, 4); b = (uint3
+ static inline double recpe_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_recpe_bits(b, 1); memcpy(&x, &b, 8); return x; }
+ static inline float rsqrte_f(float x) { uint32_t b; memcpy(&b, &x, 4); b = (uint32_t)fp_rsqrte_bits(b, 0); memcpy(&x, &b, 4); return x; }
+ static inline double rsqrte_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_rsqrte_bits(b, 1); memcpy(&x, &b, 8); return x; }
++#endif
+
+ /* FCVT between half precision (IEEE binary16, FPCR.AHP = 0) and single / double: FPConvert of the Arm manual with
+  * round-to-nearest-even and FPCR.DN = 0. A NaN keeps its sign and the top bits of its payload and becomes quiet
+- * (FPConvertNaN). Done on the bit patterns, so there is one rounding and no dependence on the host's conversions. */
++ * (FPConvertNaN). The conversion rounds once, including when the source is double. */
++#ifdef NX_ARM64_FP
++/* FCVT to/from H is part of base Armv8-A. Use the low half of a SIMD register
++ * directly, including for double: a conversion through float would round twice. */
++static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
++    uint32_t h;
++    if (dbl) __asm__("fcvt %h0, %d1" : "=w"(h) : "w"(bits));
++    else     __asm__("fcvt %h0, %s1" : "=w"(h) : "w"((uint32_t)bits));
++    return (uint16_t)h;
++}
++static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
++    if (dbl) {
++        uint64_t bits;
++        __asm__("fcvt %d0, %h1" : "=w"(bits) : "w"((uint32_t)h));
++        return bits;
++    }
++    uint32_t bits;
++    __asm__("fcvt %s0, %h1" : "=w"(bits) : "w"((uint32_t)h));
++    return bits;
++}
++#else
+ static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
+     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
+     uint16_t sign = (uint16_t)(((bits >> (ebits + fbits)) & 1) << 15);
+@@ -128,6 +167,8 @@ static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
+     } else e = exp - 15;
+     return sign | ((uint64_t)(e + bias) << fbits) | (frac << (fbits - 10));
+ }
++#endif
++
+ static inline uint16_t f32_to_half(float x) { uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0); }
+ static inline uint16_t f64_to_half(double x) { uint64_t b; memcpy(&b, &x, 8); return fp_to_half_bits(b, 1); }
+ static inline float half_to_f32(uint16_t h) { uint32_t b = (uint32_t)fp_from_half_bits(h, 0); float x; memcpy(&x, &b, 4); return x; }
+@@ -137,6 +178,36 @@ static inline double half_to_f64(uint16_t h) { uint64_t b = fp_from_half_bits(h,
+  * A signalling NaN operand wins (first operand first) and is returned quiet; then a quiet NaN (first operand first),
+  * except that the NM forms return the other operand when exactly one operand is a quiet NaN and none is signalling.
+  * +0 is greater than -0. The C library's fmax / fmin do neither. */
++#ifdef NX_ARM64_FP
++static inline float fp_maxmin32(float a, float b, int is_min, int num) {
++    float r;
++    if (num) {
++        if (is_min) __asm__("fminnm %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
++        else        __asm__("fmaxnm %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
++    } else {
++        if (is_min) __asm__("fmin %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
++        else        __asm__("fmax %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
++    }
++    return r;
++}
++static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
++    return fp_bits32(fp_maxmin32(fp_from_bits32(a), fp_from_bits32(b), is_min, num));
++}
++static inline double fp_maxmin64(double a, double b, int is_min, int num) {
++    double r;
++    if (num) {
++        if (is_min) __asm__("fminnm %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
++        else        __asm__("fmaxnm %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
++    } else {
++        if (is_min) __asm__("fmin %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
++        else        __asm__("fmax %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
++    }
++    return r;
++}
++static inline uint64_t fp_maxmin64_bits(uint64_t a, uint64_t b, int is_min, int num) {
++    return fp_bits64(fp_maxmin64(fp_from_bits64(a), fp_from_bits64(b), is_min, num));
++}
++#else
+ static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
+     int na = (a & 0x7fffffffu) > 0x7f800000u, nb = (b & 0x7fffffffu) > 0x7f800000u;
+     if (na | nb) {
+@@ -175,6 +246,7 @@ static inline double fp_maxmin64(double x, double y, int is_min, int num) {
+     memcpy(&x, &a, 8);
+     return x;
+ }
++#endif
+
+ /* ---- Exact NaN rules of the arithmetic (FPCR.DN = 0). The host result is used whenever it is not a NaN: x86 SSE /
+  * the C library already give the IEEE value for every non-NaN case. When the host result is a NaN, the result is
+@@ -185,11 +257,6 @@ static inline double fp_maxmin64(double x, double y, int is_min, int num) {
+ #define FP_QBIT32 0x00400000u
+ #define FP_QBIT64 0x0008000000000000ull
+
+-static inline uint32_t fp_bits32(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+-static inline float fp_from_bits32(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
+-static inline uint64_t fp_bits64(double x) { uint64_t b; memcpy(&b, &x, 8); return b; }
+-static inline double fp_from_bits64(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }
+-
+ static inline int fp_nan32b(uint32_t b) { return (b & 0x7fffffffu) > 0x7f800000u; }
+ static inline int fp_snan32b(uint32_t b) { return fp_nan32b(b) && !(b & FP_QBIT32); }
+ static inline int fp_inf32b(uint32_t b) { return (b & 0x7fffffffu) == 0x7f800000u; }
+@@ -217,6 +284,94 @@ static inline double fp_nan_result64(int n, double x0, double x1, double x2) {
+     return fp_from_bits64(res);
+ }
+
++/* The lifter encodes FRINTN/X/I as mode 0 for its default, nearest-even guest
++ * FPCR. Explicit X/I modes round in the current direction (X signals inexact). */
++enum { NX_FRINTX = 5, NX_FRINTI = 6 };
++
++#ifdef NX_ARM64_FP
++/* Specify the hardware operands even for commutative operations: swapping them
++ * changes the winning NaN payload. FMADD takes its addend last in assembly. */
++#define NX_FP_BINARY(name, type, reg, insn) \
++    static inline type name(type a, type b) { \
++        type r; \
++        __asm__(insn " %" reg "0, %" reg "1, %" reg "2" : "=w"(r) : "w"(a), "w"(b)); \
++        return r; \
++    }
++#define NX_FP_UNARY(name, type, reg, insn) \
++    static inline type name(type a) { \
++        type r; \
++        __asm__(insn " %" reg "0, %" reg "1" : "=w"(r) : "w"(a)); \
++        return r; \
++    }
++NX_FP_BINARY(fp_add32, float, "s", "fadd")
++NX_FP_BINARY(fp_sub32, float, "s", "fsub")
++NX_FP_BINARY(fp_mul32, float, "s", "fmul")
++NX_FP_BINARY(fp_div32, float, "s", "fdiv")
++NX_FP_UNARY(fp_sqrt32, float, "s", "fsqrt")
++NX_FP_UNARY(fp_neg32, float, "s", "fneg")
++NX_FP_UNARY(fp_abs32, float, "s", "fabs")
++NX_FP_BINARY(fp_add64, double, "d", "fadd")
++NX_FP_BINARY(fp_sub64, double, "d", "fsub")
++NX_FP_BINARY(fp_mul64, double, "d", "fmul")
++NX_FP_BINARY(fp_div64, double, "d", "fdiv")
++NX_FP_UNARY(fp_sqrt64, double, "d", "fsqrt")
++NX_FP_UNARY(fp_neg64, double, "d", "fneg")
++NX_FP_UNARY(fp_abs64, double, "d", "fabs")
++#undef NX_FP_BINARY
++#undef NX_FP_UNARY
++
++static inline float fp_fma32(float n, float m, float a) {
++    float r;
++    __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(r) : "w"(n), "w"(m), "w"(a));
++    return r;
++}
++static inline float fp_recps32(float a, float b) { return vrecpss_f32(a, b); }
++static inline float fp_rsqrts32(float a, float b) { return vrsqrtss_f32(a, b); }
++static inline double fp_fma64(double n, double m, double a) {
++    double r;
++    __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(r) : "w"(n), "w"(m), "w"(a));
++    return r;
++}
++static inline double fp_recps64(double a, double b) { return vrecpsd_f64(a, b); }
++static inline double fp_rsqrts64(double a, double b) { return vrsqrtsd_f64(a, b); }
++static inline float fp_d2s(double a) {
++    float r;
++    __asm__("fcvt %s0, %d1" : "=w"(r) : "w"(a));
++    return r;
++}
++static inline double fp_s2d(float a) {
++    double r;
++    __asm__("fcvt %d0, %s1" : "=w"(r) : "w"(a));
++    return r;
++}
++
++static inline float fp_frint32(float a, int mode) {
++    float r;
++    switch (mode) {
++    case 1: __asm__("frinta %s0, %s1" : "=w"(r) : "w"(a)); break;
++    case 2: __asm__("frintm %s0, %s1" : "=w"(r) : "w"(a)); break;
++    case 3: __asm__("frintp %s0, %s1" : "=w"(r) : "w"(a)); break;
++    case 4: __asm__("frintz %s0, %s1" : "=w"(r) : "w"(a)); break;
++    case NX_FRINTX: __asm__("frintx %s0, %s1" : "=w"(r) : "w"(a)); break;
++    case NX_FRINTI: __asm__("frinti %s0, %s1" : "=w"(r) : "w"(a)); break;
++    default: __asm__("frintn %s0, %s1" : "=w"(r) : "w"(a)); break;
++    }
++    return r;
++}
++static inline double fp_frint64(double a, int mode) {
++    double r;
++    switch (mode) {
++    case 1: __asm__("frinta %d0, %d1" : "=w"(r) : "w"(a)); break;
++    case 2: __asm__("frintm %d0, %d1" : "=w"(r) : "w"(a)); break;
++    case 3: __asm__("frintp %d0, %d1" : "=w"(r) : "w"(a)); break;
++    case 4: __asm__("frintz %d0, %d1" : "=w"(r) : "w"(a)); break;
++    case NX_FRINTX: __asm__("frintx %d0, %d1" : "=w"(r) : "w"(a)); break;
++    case NX_FRINTI: __asm__("frinti %d0, %d1" : "=w"(r) : "w"(a)); break;
++    default: __asm__("frintn %d0, %d1" : "=w"(r) : "w"(a)); break;
++    }
++    return r;
++}
++#else
+ static inline float fp_add32(float a, float b) { float r = a + b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
+ static inline float fp_sub32(float a, float b) { float r = a - b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
+ static inline float fp_mul32(float a, float b) { float r = a * b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
+@@ -315,6 +470,7 @@ static inline float fp_frint32(float x, int mode) {
+     case 2: return floorf(x);
+     case 3: return ceilf(x);
+     case 4: return truncf(x);
++    case NX_FRINTI: return nearbyintf(x);
+     default: return rintf(x);
+     }
+ }
+@@ -326,8 +482,10 @@ static inline double fp_frint64(double x, int mode) {
+     case 2: return floor(x);
+     case 3: return ceil(x);
+     case 4: return trunc(x);
++    case NX_FRINTI: return nearbyint(x);
+     default: return rint(x);
+     }
+ }
++#endif
+
+ #endif
+diff --git a/recomp/include/nxrecomp/neon.h b/recomp/include/nxrecomp/neon.h
+index 814f337..f059efe 100644
+--- a/recomp/include/nxrecomp/neon.h
++++ b/recomp/include/nxrecomp/neon.h
+@@ -1,6 +1,6 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later
+  * Advanced SIMD helpers for lifted code. Included by ctx.h. Adapted from smo-recomp runtime/core/neon.h
+- * (GPL-3.0-or-later). Written for correctness first: every helper works element by element. */
++ * (GPL-3.0-or-later). */
+ #ifndef NXRECOMP_NEON_H
+ #define NXRECOMP_NEON_H
+
+@@ -34,6 +34,130 @@ static inline int64_t vsext(uint64_t x, int sz) {
+ enum { F_ADD, F_SUB, F_MUL, F_DIV, F_MLA, F_MLS, F_MAX, F_MIN, F_MAXNM, F_MINNM, F_ABD,
+        F_CMEQ, F_CMGE, F_CMGT, F_RECPS, F_RSQRTS, F_ADDP };
+
++enum { F1_ABS, F1_NEG, F1_SQRT, F1_RSQRTE, F1_RECPE, F1_SCVTF, F1_UCVTF, F1_CVTZS, F1_CVTZU,
++       F1_CMEQ0, F1_CMGT0, F1_CMGE0, F1_CMLT0, F1_CMLE0 };
++
++#ifdef NX_ARM64_SIMD
++/* Lifted calls have constant opcodes and arrangements. Keep Rn and Rm in guest
++ * order: reassociating even FMUL can select a different NaN payload. Narrow
++ * AdvSIMD and scalar destinations clear the rest of the register in hardware. */
++#define NX_ARM_S(i)  "%s" #i
++#define NX_ARM_D(i)  "%d" #i
++#define NX_ARM_2S(i) "%" #i ".2s"
++#define NX_ARM_4S(i) "%" #i ".4s"
++#define NX_ARM_2D(i) "%" #i ".2d"
++#define NX_ARM_SCALAR(emit, insn) do { \
++    if (dbl) emit(insn, NX_ARM_D); else emit(insn, NX_ARM_S); \
++} while (0)
++#define NX_ARM_PACKED(emit, insn) do { \
++    if (dbl) emit(insn, NX_ARM_2D); \
++    else if (n == 2) emit(insn, NX_ARM_2S); \
++    else emit(insn, NX_ARM_4S); \
++} while (0)
++#define NX_ARM_FP_OP(emit, insn) do { \
++    if (n == 1) NX_ARM_SCALAR(emit, insn); else NX_ARM_PACKED(emit, insn); \
++} while (0)
++#define NX_ARM_UNARY(insn, reg) \
++    __asm__(insn " " reg(0) ", " reg(1) : "=w"(r) : "w"(a))
++#define NX_ARM_COMPARE_ZERO(insn, reg) \
++    __asm__(insn " " reg(0) ", " reg(1) ", #0.0" : "=w"(r) : "w"(a))
++#define NX_ARM_BINARY(insn, reg) \
++    __asm__(insn " " reg(0) ", " reg(1) ", " reg(2) : "=w"(r) : "w"(a), "w"(b))
++#define NX_ARM_ACCUM(insn, reg) \
++    __asm__(insn " " reg(0) ", " reg(1) ", " reg(2) : "+w"(r) : "w"(a), "w"(b))
++#define NX_ARM_MADD(insn, reg) \
++    __asm__(insn " " reg(0) ", " reg(1) ", " reg(2) ", " reg(3) : "=w"(r) : "w"(a), "w"(b), "w"(r))
++
++static inline int nx_arm_fp_lanes(int dbl, int n) {
++    return n == 1 || n == 2 || (!dbl && n == 4);
++}
++
++static inline __attribute__((always_inline)) void nx_arm_f3(V128 *d, const V128 *pn, uint8x16_t b,
++                                                           int op, int dbl, int n) {
++    uint8x16_t a = vld1q_u8(pn->b), r;
++    switch (op) {
++    case F_ADD:    NX_ARM_FP_OP(NX_ARM_BINARY, "fadd"); break;
++    case F_SUB:    NX_ARM_FP_OP(NX_ARM_BINARY, "fsub"); break;
++    case F_MUL:    NX_ARM_FP_OP(NX_ARM_BINARY, "fmul"); break;
++    case F_DIV:    NX_ARM_FP_OP(NX_ARM_BINARY, "fdiv"); break;
++    case F_MAX:    NX_ARM_FP_OP(NX_ARM_BINARY, "fmax"); break;
++    case F_MIN:    NX_ARM_FP_OP(NX_ARM_BINARY, "fmin"); break;
++    case F_MAXNM:  NX_ARM_FP_OP(NX_ARM_BINARY, "fmaxnm"); break;
++    case F_MINNM:  NX_ARM_FP_OP(NX_ARM_BINARY, "fminnm"); break;
++    case F_ABD:    NX_ARM_FP_OP(NX_ARM_BINARY, "fabd"); break;
++    case F_CMEQ:   NX_ARM_FP_OP(NX_ARM_BINARY, "fcmeq"); break;
++    case F_CMGE:   NX_ARM_FP_OP(NX_ARM_BINARY, "fcmge"); break;
++    case F_CMGT:   NX_ARM_FP_OP(NX_ARM_BINARY, "fcmgt"); break;
++    case F_RECPS:  NX_ARM_FP_OP(NX_ARM_BINARY, "frecps"); break;
++    case F_RSQRTS: NX_ARM_FP_OP(NX_ARM_BINARY, "frsqrts"); break;
++    case F_MLA:
++        r = vld1q_u8(d->b);
++        if (n == 1) NX_ARM_SCALAR(NX_ARM_MADD, "fmadd"); else NX_ARM_PACKED(NX_ARM_ACCUM, "fmla");
++        break;
++    case F_MLS:
++        r = vld1q_u8(d->b);
++        if (n == 1) NX_ARM_SCALAR(NX_ARM_MADD, "fmsub"); else NX_ARM_PACKED(NX_ARM_ACCUM, "fmls");
++        break;
++    case F_ADDP:
++        if (n != 1) NX_ARM_PACKED(NX_ARM_BINARY, "faddp");
++        else if (dbl) __asm__("faddp %d0, %1.2d" : "=w"(r) : "w"(a));
++        else r = vdupq_n_u8(0); /* No pair in the one-single-lane form of the helper. */
++        break;
++    default: r = vdupq_n_u8(0); break;
++    }
++    vst1q_u8(d->b, r);
++}
++
++static inline __attribute__((always_inline)) void nx_arm_f1(V128 *d, const V128 *pn, int op, int dbl, int n) {
++    uint8x16_t a = vld1q_u8(pn->b), r;
++    switch (op) {
++    case F1_ABS:    NX_ARM_FP_OP(NX_ARM_UNARY, "fabs"); break;
++    case F1_NEG:    NX_ARM_FP_OP(NX_ARM_UNARY, "fneg"); break;
++    case F1_SQRT:   NX_ARM_FP_OP(NX_ARM_UNARY, "fsqrt"); break;
++    case F1_RSQRTE: NX_ARM_FP_OP(NX_ARM_UNARY, "frsqrte"); break;
++    case F1_RECPE:  NX_ARM_FP_OP(NX_ARM_UNARY, "frecpe"); break;
++    case F1_SCVTF:  NX_ARM_FP_OP(NX_ARM_UNARY, "scvtf"); break;
++    case F1_UCVTF:  NX_ARM_FP_OP(NX_ARM_UNARY, "ucvtf"); break;
++    case F1_CVTZS:  NX_ARM_FP_OP(NX_ARM_UNARY, "fcvtzs"); break;
++    case F1_CVTZU:  NX_ARM_FP_OP(NX_ARM_UNARY, "fcvtzu"); break;
++    case F1_CMEQ0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmeq"); break;
++    case F1_CMGT0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmgt"); break;
++    case F1_CMGE0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmge"); break;
++    case F1_CMLT0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmlt"); break;
++    case F1_CMLE0:  NX_ARM_FP_OP(NX_ARM_COMPARE_ZERO, "fcmle"); break;
++    default: r = vdupq_n_u8(0); break;
++    }
++    vst1q_u8(d->b, r);
++}
++
++static inline __attribute__((always_inline)) void nx_arm_frint(V128 *d, const V128 *pn, int mode, int dbl, int n) {
++    uint8x16_t a = vld1q_u8(pn->b), r;
++    switch (mode) {
++    case 1:  NX_ARM_FP_OP(NX_ARM_UNARY, "frinta"); break;
++    case 2:  NX_ARM_FP_OP(NX_ARM_UNARY, "frintm"); break;
++    case 3:  NX_ARM_FP_OP(NX_ARM_UNARY, "frintp"); break;
++    case 4:  NX_ARM_FP_OP(NX_ARM_UNARY, "frintz"); break;
++    case NX_FRINTX: NX_ARM_FP_OP(NX_ARM_UNARY, "frintx"); break;
++    case NX_FRINTI: NX_ARM_FP_OP(NX_ARM_UNARY, "frinti"); break;
++    default: NX_ARM_FP_OP(NX_ARM_UNARY, "frintn"); break;
++    }
++    vst1q_u8(d->b, r);
++}
++#undef NX_ARM_MADD
++#undef NX_ARM_ACCUM
++#undef NX_ARM_BINARY
++#undef NX_ARM_COMPARE_ZERO
++#undef NX_ARM_UNARY
++#undef NX_ARM_FP_OP
++#undef NX_ARM_PACKED
++#undef NX_ARM_SCALAR
++#undef NX_ARM_2D
++#undef NX_ARM_4S
++#undef NX_ARM_2S
++#undef NX_ARM_D
++#undef NX_ARM_S
++#endif
++
+ static inline float f3s(int op, float acc, float a, float b, uint32_t *mask, int *is_mask) {
+     switch (op) {
+     case F_ADD: return fp_add32(a, b);
+@@ -79,6 +203,12 @@ static inline double f3d(int op, double acc, double a, double b, uint64_t *mask,
+
+ /* Floating-point "three same": n elements, upper part of the destination cleared. */
+ static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
++#ifdef NX_ARM64_SIMD
++    if (nx_arm_fp_lanes(dbl, n)) {
++        nx_arm_f3(d, pn, vld1q_u8(pm->b), op, dbl, n);
++        return;
++    }
++#endif
+     V128 a = *pn, b = *pm, acc = *d, r;
+     r.d[0] = 0; r.d[1] = 0;
+     if (op == F_ADDP) {
+@@ -106,15 +236,26 @@ static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int db
+ }
+ /* Same, with the second operand taken from one element of vm. */
+ static inline void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
++#ifdef NX_ARM64_SIMD
++    if (nx_arm_fp_lanes(dbl, n)) {
++        uint8x16_t b = dbl ? vreinterpretq_u8_f64(vdupq_n_f64(pm->df[idx]))
++                           : vreinterpretq_u8_f32(vdupq_n_f32(pm->f[idx]));
++        nx_arm_f3(d, pn, b, op, dbl, n);
++        return;
++    }
++#endif
+     V128 b;
+     for (int i = 0; i < 4; i++) { if (dbl) b.df[i & 1] = pm->df[idx]; else b.f[i] = pm->f[idx]; }
+     v_f3v(d, pn, &b, op, dbl, n);
+ }
+
+-enum { F1_ABS, F1_NEG, F1_SQRT, F1_RSQRTE, F1_RECPE, F1_SCVTF, F1_UCVTF, F1_CVTZS, F1_CVTZU,
+-       F1_CMEQ0, F1_CMGT0, F1_CMGE0, F1_CMLT0, F1_CMLE0 };
+-
+ static inline void v_f1v(V128 *d, const V128 *pn, int op, int dbl, int n) {
++#ifdef NX_ARM64_SIMD
++    if (nx_arm_fp_lanes(dbl, n)) {
++        nx_arm_f1(d, pn, op, dbl, n);
++        return;
++    }
++#endif
+     V128 a = *pn, r;
+     r.d[0] = 0; r.d[1] = 0;
+     for (int i = 0; i < n; i++) {
+@@ -161,6 +302,12 @@ static inline void v_f1v(V128 *d, const V128 *pn, int op, int dbl, int n) {
+
+ /* FRINTA / FRINTM / FRINTP / FRINTZ / FRINTN / FRINTX / FRINTI on n elements; modes as in fp_frint32 (fpexact.h). */
+ static inline void v_frint(V128 *d, const V128 *pn, int mode, int dbl, int n) {
++#ifdef NX_ARM64_SIMD
++    if (nx_arm_fp_lanes(dbl, n)) {
++        nx_arm_frint(d, pn, mode, dbl, n);
++        return;
++    }
++#endif
+     V128 a = *pn, r;
+     r.d[0] = 0; r.d[1] = 0;
+     for (int i = 0; i < n; i++) {
+@@ -173,11 +320,20 @@ static inline void v_frint(V128 *d, const V128 *pn, int mode, int dbl, int n) {
+ /* FMAXV / FMINV / FMAXNMV / FMINNMV across the four single lanes. Arm's Reduce is a tree, (lane0 op lane1) op
+  * (lane2 op lane3), with the operand order of fpexact.h. The result goes to element 0; the rest is cleared. */
+ static inline void v_fred32(V128 *d, const V128 *pn, int is_min, int num) {
++#ifdef NX_ARM64_SIMD
++    float32x4_t a = vld1q_f32(pn->f);
++    float r;
++    if (num) r = is_min ? vminnmvq_f32(a) : vmaxnmvq_f32(a);
++    else     r = is_min ? vminvq_f32(a) : vmaxvq_f32(a);
++    vzero(d);
++    d->f[0] = r;
++#else
+     uint32_t lo = fp_maxmin32_bits(pn->w[0], pn->w[1], is_min, num);
+     uint32_t hi = fp_maxmin32_bits(pn->w[2], pn->w[3], is_min, num);
+     uint32_t r = fp_maxmin32_bits(lo, hi, is_min, num);
+     d->d[0] = 0; d->d[1] = 0;
+     d->w[0] = r;
++#endif
+ }
+
+ enum { I_ADD, I_SUB, I_MUL, I_CMEQ, I_CMGT, I_CMHI, I_CMGE, I_CMHS, I_CMTST, I_SQADD, I_UQADD, I_SQSUB, I_UQSUB, I_MLA };
+@@ -226,6 +382,20 @@ static inline void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz
+
+ /* ADDV: the sum of the n elements (size sz) of n, modulo the size, alone in d (the rest zeroed). */
+ static inline void v_addv(V128 *d, const V128 *pn, int sz, int n) {
++#ifdef NX_ARM64_SIMD
++    if ((n << sz) == 16 || (n << sz) == 8) {
++        uint64_t sum;
++        switch (sz) {
++        case 0: sum = n == 16 ? vaddvq_u8(vld1q_u8(pn->b)) : vaddv_u8(vld1_u8(pn->b)); break;
++        case 1: sum = n == 8 ? vaddvq_u16(vld1q_u16(pn->h)) : vaddv_u16(vld1_u16(pn->h)); break;
++        case 2: sum = n == 4 ? vaddvq_u32(vld1q_u32(pn->w)) : vaddv_u32(vld1_u32(pn->w)); break;
++        default: sum = n == 2 ? vaddvq_u64(vld1q_u64(pn->d)) : pn->d[0]; break;
++        }
++        d->d[0] = sum;
++        d->d[1] = 0;
++        return;
++    }
++#endif
+     uint64_t s = 0;
+     for (int i = 0; i < n; i++) s += vget(pn, sz, i);
+     V128 r;
+@@ -356,6 +526,36 @@ static inline void v_ext(V128 *d, const V128 *pn, const V128 *pm, int imm, int q
+
+ /* TBL / TBX with `len` consecutive table registers starting at index rn. */
+ static inline void v_tbl(Ctx *c, int rd, int rn, int len, int rm, int q, int tbx) {
++#ifdef NX_ARM64_SIMD
++    if (len >= 1 && len <= 4) {
++        uint8x16_t idx = vld1q_u8(c->v[rm].b), old = vld1q_u8(c->v[rd].b), r;
++        uint8x16_t t0 = vld1q_u8(c->v[rn & 31].b);
++        switch (len) {
++        case 1:
++            r = tbx ? vqtbx1q_u8(old, t0, idx) : vqtbl1q_u8(t0, idx);
++            break;
++        case 2: {
++            uint8x16x2_t t = {{t0, vld1q_u8(c->v[(rn + 1) & 31].b)}};
++            r = tbx ? vqtbx2q_u8(old, t, idx) : vqtbl2q_u8(t, idx);
++            break;
++        }
++        case 3: {
++            uint8x16x3_t t = {{t0, vld1q_u8(c->v[(rn + 1) & 31].b), vld1q_u8(c->v[(rn + 2) & 31].b)}};
++            r = tbx ? vqtbx3q_u8(old, t, idx) : vqtbl3q_u8(t, idx);
++            break;
++        }
++        default: {
++            uint8x16x4_t t = {{t0, vld1q_u8(c->v[(rn + 1) & 31].b), vld1q_u8(c->v[(rn + 2) & 31].b),
++                               vld1q_u8(c->v[(rn + 3) & 31].b)}};
++            r = tbx ? vqtbx4q_u8(old, t, idx) : vqtbl4q_u8(t, idx);
++            break;
++        }
++        }
++        if (!q) r = vcombine_u8(vget_low_u8(r), vdup_n_u8(0));
++        vst1q_u8(c->v[rd].b, r);
++        return;
++    }
++#endif
+     uint8_t table[64];
+     for (int i = 0; i < len; i++) memcpy(table + 16 * i, c->v[(rn + i) & 31].b, 16);
+     V128 idx = c->v[rm], r = c->v[rd];

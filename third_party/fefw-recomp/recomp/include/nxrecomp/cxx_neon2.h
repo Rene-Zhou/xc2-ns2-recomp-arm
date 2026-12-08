@@ -6,8 +6,13 @@ namespace nx {
 // URECPE / URSQRTE on one 32-bit element (Arm ARM UnsignedRecipEstimate / UnsignedRecipSqrtEstimate): the table
 // lookups are the ones of fpexact.h, applied to bits 31..23 of the operand; an operand below 2^31 (URECPE) or below
 // 2^30 (URSQRTE) gives 0xFFFFFFFF.
+#ifdef NX_ARM64_SIMD
+inline uint32_t urecpe_(uint32_t x) { return vget_lane_u32(vrecpe_u32(vdup_n_u32(x)), 0); }
+inline uint32_t ursqrte_(uint32_t x) { return vget_lane_u32(vrsqrte_u32(vdup_n_u32(x)), 0); }
+#else
 inline uint32_t urecpe_(uint32_t x) { return (x & 0x80000000u) ? ::recip_estimate(x >> 23) << 23 : 0xFFFFFFFFu; }
 inline uint32_t ursqrte_(uint32_t x) { return (x >> 30) ? ::recip_sqrt_estimate(x >> 23) << 23 : 0xFFFFFFFFu; }
+#endif
 
 // Carry-less (polynomial) product of two bytes, 15 bits significant (PMULL 8-bit, PMUL keeps the low 8 bits).
 inline uint16_t pmull8_(uint64_t a, uint64_t b) {
@@ -19,9 +24,13 @@ inline uint16_t pmull8_(uint64_t a, uint64_t b) {
 
 // RBIT on bytes: the bits of each byte in reverse order (vector RBIT).
 inline uint8_t rbit8_(uint8_t v) {
+#ifdef NX_ARM64_SIMD
+    return uint8_t(::rbit32(v) >> 24);
+#else
     uint8_t r = 0;
     for (int k = 0; k < 8; k++) r |= uint8_t(((v >> k) & 1) << (7 - k));
     return r;
+#endif
 }
 
 }  // namespace nx

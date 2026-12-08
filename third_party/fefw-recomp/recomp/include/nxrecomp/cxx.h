@@ -155,6 +155,21 @@ inline uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }
 // CRC32 / CRC32C (reflected polynomials), `size` bytes of `data` into `acc`.
 template <int size>
 inline uint32_t crc32(uint32_t acc, uint64_t data, uint32_t poly) {
+#if defined(NX_ARM64_SIMD) && defined(__ARM_FEATURE_CRC32)
+    // CRC is optional on Armv8.0. Keep the generic polynomial and size cases.
+    if (poly == 0xedb88320u) {
+        if constexpr (size == 1) return __crc32b(acc, uint8_t(data));
+        if constexpr (size == 2) return __crc32h(acc, uint16_t(data));
+        if constexpr (size == 4) return __crc32w(acc, uint32_t(data));
+        if constexpr (size == 8) return __crc32d(acc, data);
+    }
+    if (poly == 0x82f63b78u) {
+        if constexpr (size == 1) return __crc32cb(acc, uint8_t(data));
+        if constexpr (size == 2) return __crc32ch(acc, uint16_t(data));
+        if constexpr (size == 4) return __crc32cw(acc, uint32_t(data));
+        if constexpr (size == 8) return __crc32cd(acc, data);
+    }
+#endif
     for (int k = 0; k < size * 8; k++) {
         uint32_t bit = (acc ^ uint32_t(data >> k)) & 1;
         acc = (acc >> 1) ^ (bit ? poly : 0);
@@ -195,6 +210,10 @@ inline int64_t smulh(int64_t a, int64_t b) {
 #endif
 }
 
+#ifdef NX_ARM64_SIMD
+inline uint64_t rbit64(uint64_t v) { return ::rbit64(v); }
+inline uint32_t rbit32(uint32_t v) { return ::rbit32(v); }
+#else
 inline uint64_t rbit64(uint64_t v) {
     v = ((v >> 1) & 0x5555555555555555ull) | ((v & 0x5555555555555555ull) << 1);
     v = ((v >> 2) & 0x3333333333333333ull) | ((v & 0x3333333333333333ull) << 2);
@@ -202,6 +221,8 @@ inline uint64_t rbit64(uint64_t v) {
     return nx::bswap(v);
 }
 inline uint32_t rbit32(uint32_t v) { return uint32_t(rbit64(v) >> 32); }
+#endif
+
 inline uint64_t rev16_64(uint64_t v) { return ((v >> 8) & 0x00FF00FF00FF00FFull) | ((v & 0x00FF00FF00FF00FFull) << 8); }
 inline uint32_t rev16_32(uint32_t v) { return ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8); }
 inline uint64_t rev32_64(uint64_t v) {
@@ -256,6 +277,14 @@ inline uint16_t f32_to_f16_ported(float f) {
 // Float -> integer with AArch64 saturation (NaN -> 0). Rounding already applied by the caller.
 template <typename I, typename F>
 inline I fcvt_sat(F v) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float> || std::is_same_v<F, double>) {
+        if constexpr (std::is_same_v<I, int32_t>) return (int32_t)f2s32(v);
+        if constexpr (std::is_same_v<I, uint32_t>) return f2u32(v);
+        if constexpr (std::is_same_v<I, int64_t>) return (int64_t)f2s64(v);
+        if constexpr (std::is_same_v<I, uint64_t>) return f2u64(v);
+    }
+#endif
     if (std::isnan(v)) return 0;
     if (v <= F(std::numeric_limits<I>::min())) return std::numeric_limits<I>::min();
     if (v >= F(std::numeric_limits<I>::max())) return std::numeric_limits<I>::max();
@@ -286,6 +315,10 @@ inline F quiet(F v) {
 // FMAXNM/FMINNM: a quiet NaN is a missing value, a signaling NaN propagates (quieted); +0 > -0.
 template <typename F>
 inline F fmaxnm(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 0, 1);
+    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 0, 1);
+#endif
     if (is_snan(a)) return quiet(a);
     if (is_snan(b)) return quiet(b);
     if (std::isnan(a)) return std::isnan(b) ? a : b;
@@ -295,6 +328,10 @@ inline F fmaxnm(F a, F b) {
 }
 template <typename F>
 inline F fminnm(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 1, 1);
+    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 1, 1);
+#endif
     if (is_snan(a)) return quiet(a);
     if (is_snan(b)) return quiet(b);
     if (std::isnan(a)) return std::isnan(b) ? a : b;
@@ -304,12 +341,20 @@ inline F fminnm(F a, F b) {
 }
 template <typename F>
 inline F fmax_(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 0, 0);
+    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 0, 0);
+#endif
     if (std::isnan(a) || std::isnan(b)) return a + b;
     if (a == 0 && b == 0) return std::signbit(a) ? b : a;
     return a > b ? a : b;
 }
 template <typename F>
 inline F fmin_(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 1, 0);
+    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 1, 0);
+#endif
     if (std::isnan(a) || std::isnan(b)) return a + b;
     if (a == 0 && b == 0) return std::signbit(a) ? a : b;
     return a < b ? a : b;
@@ -318,6 +363,9 @@ inline F fmin_(F a, F b) {
 // FRSQRTS/FRECPS: (0 * inf) gives the exact step result instead of NaN.
 template <typename F>
 inline F frsqrts(F a, F b) {
+    // Share the exact step: moving the negation between FMA operands changes a NaN's sign.
+    if constexpr (std::is_same_v<F, float>) return fp_rsqrts32(a, b);
+    if constexpr (std::is_same_v<F, double>) return fp_rsqrts64(a, b);
     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(1.5);
     // Fused on hardware, (3 - a * b) / 2 rounded once. Halving a normal operand is exact, so fold the / 2 into it
     // and the fma rounds once without overflowing in between.
@@ -329,6 +377,10 @@ inline F frsqrts(F a, F b) {
 
 template <typename F>
 inline F frecps(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_recps32(a, b);
+    if constexpr (std::is_same_v<F, double>) return fp_recps64(a, b);
+#endif
     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(2);
     return std::fma(-a, b, F(2));  // fused on hardware
 }

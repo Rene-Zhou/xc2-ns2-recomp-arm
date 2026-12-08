@@ -89,6 +89,10 @@ inline F fpm_nan2(F a, F b) {
 // FMULX: as FMUL, except that infinity times zero gives +/-2.0 (sign = XOR of the operand signs).
 template <typename F>
 inline F fpm_mulx(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return vmulxs_f32(a, b);
+    if constexpr (std::is_same_v<F, double>) return vmulxd_f64(a, b);
+#endif
     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
     if ((fpm_is_inf(a) && fpm_is_zero(b)) || (fpm_is_zero(a) && fpm_is_inf(b))) {
         bool neg = fpm_negative(a) != fpm_negative(b);
@@ -101,6 +105,10 @@ inline F fpm_mulx(F a, F b) {
 // FPMax / FPMin: NaNs propagate; +0 is the larger zero and -0 the smaller.
 template <typename F>
 inline F fpm_max(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 0, 0);
+    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 0, 0);
+#endif
     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
     if (fpm_is_zero(a) && fpm_is_zero(b)) return fpm_negative(a) ? b : a;
     return a > b ? a : b;
@@ -108,6 +116,10 @@ inline F fpm_max(F a, F b) {
 
 template <typename F>
 inline F fpm_min(F a, F b) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return fp_maxmin32(a, b, 1, 0);
+    if constexpr (std::is_same_v<F, double>) return fp_maxmin64(a, b, 1, 0);
+#endif
     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
     if (fpm_is_zero(a) && fpm_is_zero(b)) return fpm_negative(a) ? a : b;
     return a < b ? a : b;
@@ -117,6 +129,10 @@ inline F fpm_min(F a, F b) {
 // gives a signed zero, a normal input has its exponent field inverted; the fraction is always zero, the sign is kept.
 template <typename F>
 inline F fpm_recpx(F x) {
+#ifdef NX_ARM64_FP
+    if constexpr (std::is_same_v<F, float>) return vrecpxs_f32(x);
+    if constexpr (std::is_same_v<F, double>) return vrecpxd_f64(x);
+#endif
     using U = fpm_u<F>;
     constexpr int kE = fpm_fmt<F>::kExp, kF = fpm_fmt<F>::kFrac;
     if (fpm_is_nan(x)) return fpm_quiet(x);
@@ -135,6 +151,9 @@ inline F fpm_recpx(F x) {
 // value (one step towards zero in magnitude) with its lowest bit set. NaN keeps its sign and top 23 payload bits and is
 // quietened; an overflow gives the largest finite float with the sign.
 inline float fpm_fcvtxn(double x) {
+#ifdef NX_ARM64_FP
+    return vcvtxd_f32_f64(x);
+#else
     uint32_t sign = uint32_t(fpm_raw(x) >> 32) & 0x80000000u;
     if (fpm_is_nan(x)) {
         uint32_t frac = uint32_t((fpm_raw(x) & fpm_frac_mask<double>()) >> 29);
@@ -147,6 +166,7 @@ inline float fpm_fcvtxn(double x) {
     uint32_t mag = fpm_raw(t) & 0x7fffffffu;
     if (std::fabs(static_cast<double>(t)) > std::fabs(x)) mag -= 1;
     return fpm_from<float>(sign | (mag | 1u));
+#endif
 }
 
 }  // namespace nx

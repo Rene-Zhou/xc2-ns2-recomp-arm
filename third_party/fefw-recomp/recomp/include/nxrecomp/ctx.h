@@ -28,6 +28,19 @@
 #include <string.h>
 #include <math.h>
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(NX_NO_SIMD)
+#define NX_ARM64_SIMD 1
+#endif
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(NX_NO_ARM64_FP)
+#define NX_ARM64_FP 1
+#endif
+#if defined(NX_ARM64_SIMD) || defined(NX_ARM64_FP)
+#include <arm_neon.h>
+#endif
+#if defined(NX_ARM64_SIMD) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -250,8 +263,20 @@ static inline uint32_t clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v)
 static inline uint64_t clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64; }
 static inline uint32_t cls32(uint32_t v) { return clz32(((v >> 1) ^ v) & 0x7fffffffu) - 1; }
 static inline uint64_t cls64(uint64_t v) { return clz64(((v >> 1) ^ v) & 0x7fffffffffffffffull) - 1; }
+#ifdef NX_ARM64_SIMD
+static inline uint32_t rbit32(uint32_t v) {
+    __asm__("rbit %w0, %w1" : "=r"(v) : "r"(v));
+    return v;
+}
+static inline uint64_t rbit64(uint64_t v) {
+    __asm__("rbit %0, %1" : "=r"(v) : "r"(v));
+    return v;
+}
+#else
 static inline uint32_t rbit32(uint32_t v) { uint32_t r = 0; for (int i = 0; i < 32; i++) r |= ((v >> i) & 1u) << (31 - i); return r; }
 static inline uint64_t rbit64(uint64_t v) { uint64_t r = 0; for (int i = 0; i < 64; i++) r |= ((v >> i) & 1ull) << (63 - i); return r; }
+#endif
+
 static inline uint64_t umulh(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
 static inline uint64_t smulh(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); }
 static inline uint32_t sdiv32(uint32_t a, uint32_t b) {
@@ -266,10 +291,33 @@ static inline uint64_t sdiv64(uint64_t a, uint64_t b) {
 }
 
 /* float -> integer with AArch64 saturation semantics */
+#ifdef NX_ARM64_FP
+static inline uint32_t f2s32(double v) {
+    uint32_t r;
+    __asm__("fcvtzs %w0, %d1" : "=r"(r) : "w"(v));
+    return r;
+}
+static inline uint32_t f2u32(double v) {
+    uint32_t r;
+    __asm__("fcvtzu %w0, %d1" : "=r"(r) : "w"(v));
+    return r;
+}
+static inline uint64_t f2s64(double v) {
+    uint64_t r;
+    __asm__("fcvtzs %x0, %d1" : "=r"(r) : "w"(v));
+    return r;
+}
+static inline uint64_t f2u64(double v) {
+    uint64_t r;
+    __asm__("fcvtzu %x0, %d1" : "=r"(r) : "w"(v));
+    return r;
+}
+#else
 static inline uint32_t f2s32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return 0x7fffffffu; if (v <= -2147483648.0) return 0x80000000u; return (uint32_t)(int32_t)v; }
 static inline uint32_t f2u32(double v) { if (v != v || v <= 0) return 0; if (v >= 4294967295.0) return 0xffffffffu; return (uint32_t)v; }
 static inline uint64_t f2s64(double v) { if (v != v) return 0; if (v >= 9223372036854775807.0) return 0x7fffffffffffffffull; if (v <= -9223372036854775808.0) return 0x8000000000000000ull; return (uint64_t)(int64_t)v; }
 static inline uint64_t f2u64(double v) { if (v != v || v <= 0) return 0; if (v >= 18446744073709551615.0) return ~0ull; return (uint64_t)v; }
+#endif
 
 #ifdef __cplusplus
 }

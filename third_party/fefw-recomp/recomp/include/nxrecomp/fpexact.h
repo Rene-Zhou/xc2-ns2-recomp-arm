@@ -5,6 +5,11 @@
 #ifndef NXRECOMP_FPEXACT_H
 #define NXRECOMP_FPEXACT_H
 
+static inline uint32_t fp_bits32(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+static inline float fp_from_bits32(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
+static inline uint64_t fp_bits64(double x) { uint64_t b; memcpy(&b, &x, 8); return b; }
+static inline double fp_from_bits64(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }
+
 /* x86 produces a negative quiet NaN for invalid operations, AArch64 a positive one. */
 static inline float fnan32(float r) {
     uint32_t b;
@@ -54,6 +59,19 @@ static inline uint32_t recip_sqrt_estimate(uint32_t a) {       /* a in 128..511 
     return a - 128 < 384 ? nx_rsqrt_estimates[a - 128] : recip_sqrt_estimate_loop(a);
 }
 
+#ifdef NX_ARM64_FP
+static inline float recpe_f(float x) { return vrecpes_f32(x); }
+static inline double recpe_d(double x) { return vrecped_f64(x); }
+static inline float rsqrte_f(float x) { return vrsqrtes_f32(x); }
+static inline double rsqrte_d(double x) { return vrsqrted_f64(x); }
+
+static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
+    return dbl ? fp_bits64(recpe_d(fp_from_bits64(bits))) : fp_bits32(recpe_f(fp_from_bits32((uint32_t)bits)));
+}
+static inline uint64_t fp_rsqrte_bits(uint64_t bits, int dbl) {
+    return dbl ? fp_bits64(rsqrte_d(fp_from_bits64(bits))) : fp_bits32(rsqrte_f(fp_from_bits32((uint32_t)bits)));
+}
+#else
 /* Generic implementations on (sign, biased exponent, fraction left-aligned to 52 bits). */
 static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
@@ -106,10 +124,31 @@ static inline float recpe_f(float x) { uint32_t b; memcpy(&b, &x, 4); b = (uint3
 static inline double recpe_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_recpe_bits(b, 1); memcpy(&x, &b, 8); return x; }
 static inline float rsqrte_f(float x) { uint32_t b; memcpy(&b, &x, 4); b = (uint32_t)fp_rsqrte_bits(b, 0); memcpy(&x, &b, 4); return x; }
 static inline double rsqrte_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_rsqrte_bits(b, 1); memcpy(&x, &b, 8); return x; }
+#endif
 
 /* FCVT between half precision (IEEE binary16, FPCR.AHP = 0) and single / double: FPConvert of the Arm manual with
  * round-to-nearest-even and FPCR.DN = 0. A NaN keeps its sign and the top bits of its payload and becomes quiet
- * (FPConvertNaN). Done on the bit patterns, so there is one rounding and no dependence on the host's conversions. */
+ * (FPConvertNaN). The conversion rounds once, including when the source is double. */
+#ifdef NX_ARM64_FP
+/* FCVT to/from H is part of base Armv8-A. Use the low half of a SIMD register
+ * directly, including for double: a conversion through float would round twice. */
+static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
+    uint32_t h;
+    if (dbl) __asm__("fcvt %h0, %d1" : "=w"(h) : "w"(bits));
+    else     __asm__("fcvt %h0, %s1" : "=w"(h) : "w"((uint32_t)bits));
+    return (uint16_t)h;
+}
+static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
+    if (dbl) {
+        uint64_t bits;
+        __asm__("fcvt %d0, %h1" : "=w"(bits) : "w"((uint32_t)h));
+        return bits;
+    }
+    uint32_t bits;
+    __asm__("fcvt %s0, %h1" : "=w"(bits) : "w"((uint32_t)h));
+    return bits;
+}
+#else
 static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
     uint16_t sign = (uint16_t)(((bits >> (ebits + fbits)) & 1) << 15);
@@ -150,6 +189,8 @@ static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
     } else e = exp - 15;
     return sign | ((uint64_t)(e + bias) << fbits) | (frac << (fbits - 10));
 }
+#endif
+
 static inline uint16_t f32_to_half(float x) { uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0); }
 static inline uint16_t f64_to_half(double x) { uint64_t b; memcpy(&b, &x, 8); return fp_to_half_bits(b, 1); }
 static inline float half_to_f32(uint16_t h) { uint32_t b = (uint32_t)fp_from_half_bits(h, 0); float x; memcpy(&x, &b, 4); return x; }
@@ -159,6 +200,36 @@ static inline double half_to_f64(uint16_t h) { uint64_t b = fp_from_half_bits(h,
  * A signalling NaN operand wins (first operand first) and is returned quiet; then a quiet NaN (first operand first),
  * except that the NM forms return the other operand when exactly one operand is a quiet NaN and none is signalling.
  * +0 is greater than -0. The C library's fmax / fmin do neither. */
+#ifdef NX_ARM64_FP
+static inline float fp_maxmin32(float a, float b, int is_min, int num) {
+    float r;
+    if (num) {
+        if (is_min) __asm__("fminnm %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+        else        __asm__("fmaxnm %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+    } else {
+        if (is_min) __asm__("fmin %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+        else        __asm__("fmax %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+    }
+    return r;
+}
+static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
+    return fp_bits32(fp_maxmin32(fp_from_bits32(a), fp_from_bits32(b), is_min, num));
+}
+static inline double fp_maxmin64(double a, double b, int is_min, int num) {
+    double r;
+    if (num) {
+        if (is_min) __asm__("fminnm %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
+        else        __asm__("fmaxnm %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
+    } else {
+        if (is_min) __asm__("fmin %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
+        else        __asm__("fmax %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
+    }
+    return r;
+}
+static inline uint64_t fp_maxmin64_bits(uint64_t a, uint64_t b, int is_min, int num) {
+    return fp_bits64(fp_maxmin64(fp_from_bits64(a), fp_from_bits64(b), is_min, num));
+}
+#else
 static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
     int na = (a & 0x7fffffffu) > 0x7f800000u, nb = (b & 0x7fffffffu) > 0x7f800000u;
     if (na | nb) {
@@ -197,6 +268,7 @@ static inline double fp_maxmin64(double x, double y, int is_min, int num) {
     memcpy(&x, &a, 8);
     return x;
 }
+#endif
 
 /* ---- Exact NaN rules of the arithmetic (FPCR.DN = 0). The host result is used whenever it is not a NaN: x86 SSE /
  * the C library already give the IEEE value for every non-NaN case. When the host result is a NaN, the result is
@@ -206,11 +278,6 @@ static inline double fp_maxmin64(double x, double y, int is_min, int num) {
  * NaN taken from them keeps the flipped sign. Pure sign operations (fneg, fabs, fcsel, fmov) never go through here. */
 #define FP_QBIT32 0x00400000u
 #define FP_QBIT64 0x0008000000000000ull
-
-static inline uint32_t fp_bits32(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
-static inline float fp_from_bits32(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
-static inline uint64_t fp_bits64(double x) { uint64_t b; memcpy(&b, &x, 8); return b; }
-static inline double fp_from_bits64(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }
 
 static inline int fp_nan32b(uint32_t b) { return (b & 0x7fffffffu) > 0x7f800000u; }
 static inline int fp_snan32b(uint32_t b) { return fp_nan32b(b) && !(b & FP_QBIT32); }
@@ -239,6 +306,94 @@ static inline double fp_nan_result64(int n, double x0, double x1, double x2) {
     return fp_from_bits64(res);
 }
 
+/* The lifter encodes FRINTN/X/I as mode 0 for its default, nearest-even guest
+ * FPCR. Explicit X/I modes round in the current direction (X signals inexact). */
+enum { NX_FRINTX = 5, NX_FRINTI = 6 };
+
+#ifdef NX_ARM64_FP
+/* Specify the hardware operands even for commutative operations: swapping them
+ * changes the winning NaN payload. FMADD takes its addend last in assembly. */
+#define NX_FP_BINARY(name, type, reg, insn) \
+    static inline type name(type a, type b) { \
+        type r; \
+        __asm__(insn " %" reg "0, %" reg "1, %" reg "2" : "=w"(r) : "w"(a), "w"(b)); \
+        return r; \
+    }
+#define NX_FP_UNARY(name, type, reg, insn) \
+    static inline type name(type a) { \
+        type r; \
+        __asm__(insn " %" reg "0, %" reg "1" : "=w"(r) : "w"(a)); \
+        return r; \
+    }
+NX_FP_BINARY(fp_add32, float, "s", "fadd")
+NX_FP_BINARY(fp_sub32, float, "s", "fsub")
+NX_FP_BINARY(fp_mul32, float, "s", "fmul")
+NX_FP_BINARY(fp_div32, float, "s", "fdiv")
+NX_FP_UNARY(fp_sqrt32, float, "s", "fsqrt")
+NX_FP_UNARY(fp_neg32, float, "s", "fneg")
+NX_FP_UNARY(fp_abs32, float, "s", "fabs")
+NX_FP_BINARY(fp_add64, double, "d", "fadd")
+NX_FP_BINARY(fp_sub64, double, "d", "fsub")
+NX_FP_BINARY(fp_mul64, double, "d", "fmul")
+NX_FP_BINARY(fp_div64, double, "d", "fdiv")
+NX_FP_UNARY(fp_sqrt64, double, "d", "fsqrt")
+NX_FP_UNARY(fp_neg64, double, "d", "fneg")
+NX_FP_UNARY(fp_abs64, double, "d", "fabs")
+#undef NX_FP_BINARY
+#undef NX_FP_UNARY
+
+static inline float fp_fma32(float n, float m, float a) {
+    float r;
+    __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(r) : "w"(n), "w"(m), "w"(a));
+    return r;
+}
+static inline float fp_recps32(float a, float b) { return vrecpss_f32(a, b); }
+static inline float fp_rsqrts32(float a, float b) { return vrsqrtss_f32(a, b); }
+static inline double fp_fma64(double n, double m, double a) {
+    double r;
+    __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(r) : "w"(n), "w"(m), "w"(a));
+    return r;
+}
+static inline double fp_recps64(double a, double b) { return vrecpsd_f64(a, b); }
+static inline double fp_rsqrts64(double a, double b) { return vrsqrtsd_f64(a, b); }
+static inline float fp_d2s(double a) {
+    float r;
+    __asm__("fcvt %s0, %d1" : "=w"(r) : "w"(a));
+    return r;
+}
+static inline double fp_s2d(float a) {
+    double r;
+    __asm__("fcvt %d0, %s1" : "=w"(r) : "w"(a));
+    return r;
+}
+
+static inline float fp_frint32(float a, int mode) {
+    float r;
+    switch (mode) {
+    case 1: __asm__("frinta %s0, %s1" : "=w"(r) : "w"(a)); break;
+    case 2: __asm__("frintm %s0, %s1" : "=w"(r) : "w"(a)); break;
+    case 3: __asm__("frintp %s0, %s1" : "=w"(r) : "w"(a)); break;
+    case 4: __asm__("frintz %s0, %s1" : "=w"(r) : "w"(a)); break;
+    case NX_FRINTX: __asm__("frintx %s0, %s1" : "=w"(r) : "w"(a)); break;
+    case NX_FRINTI: __asm__("frinti %s0, %s1" : "=w"(r) : "w"(a)); break;
+    default: __asm__("frintn %s0, %s1" : "=w"(r) : "w"(a)); break;
+    }
+    return r;
+}
+static inline double fp_frint64(double a, int mode) {
+    double r;
+    switch (mode) {
+    case 1: __asm__("frinta %d0, %d1" : "=w"(r) : "w"(a)); break;
+    case 2: __asm__("frintm %d0, %d1" : "=w"(r) : "w"(a)); break;
+    case 3: __asm__("frintp %d0, %d1" : "=w"(r) : "w"(a)); break;
+    case 4: __asm__("frintz %d0, %d1" : "=w"(r) : "w"(a)); break;
+    case NX_FRINTX: __asm__("frintx %d0, %d1" : "=w"(r) : "w"(a)); break;
+    case NX_FRINTI: __asm__("frinti %d0, %d1" : "=w"(r) : "w"(a)); break;
+    default: __asm__("frintn %d0, %d1" : "=w"(r) : "w"(a)); break;
+    }
+    return r;
+}
+#else
 static inline float fp_add32(float a, float b) { float r = a + b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
 static inline float fp_sub32(float a, float b) { float r = a - b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
 static inline float fp_mul32(float a, float b) { float r = a * b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
@@ -337,6 +492,7 @@ static inline float fp_frint32(float x, int mode) {
     case 2: return floorf(x);
     case 3: return ceilf(x);
     case 4: return truncf(x);
+    case NX_FRINTI: return nearbyintf(x);
     default: return rintf(x);
     }
 }
@@ -348,8 +504,10 @@ static inline double fp_frint64(double x, int mode) {
     case 2: return floor(x);
     case 3: return ceil(x);
     case 4: return trunc(x);
+    case NX_FRINTI: return nearbyint(x);
     default: return rint(x);
     }
 }
+#endif
 
 #endif
