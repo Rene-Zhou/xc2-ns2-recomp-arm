@@ -1,0 +1,503 @@
+diff --git a/recomp/nxrecomp/function_opt.py b/recomp/nxrecomp/function_opt.py
+new file mode 100644
+index 0000000..ba00253
+--- /dev/null
++++ b/recomp/nxrecomp/function_opt.py
+@@ -0,0 +1,192 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Whole-function register localization and NZCV liveness for both instruction emitters."""
++import collections
++import re
++from typing import NamedTuple
++
++from .lift import Lifter
++from .lift.a64 import SET, T
++
++
++GPR = re.compile(r'\bc->x\[([12]?\d|3[01])\]')
++# A subscript on the left makes & binary. Exclude the register on any ambiguous match.
++ADDRESS = re.compile(r'(\]\s*)?&\s*(?:\(\s*)*c->x\[(\d+)\]')
++BOUNDARY = re.compile(r'@(\d+)@')
++INDIRECT_GPR = re.compile(r'\bc->x\b(?!\[\d+\])')
++BARE_CTX = re.compile(r'\bc\b(?!->)')
++FLAG_FIELD = re.compile(r'\bc->[NZCV]\b')
++
++# These ctx.h / cxx.h / neon.h helpers only access the exclusive monitor (and fn
++# in stx_diag), vector registers, or NZCV. Other uses of the whole Ctx are opaque.
++MONITOR_VECTOR = re.compile(r'\b(?:ldxp128|stx(?:8|16|32|64)|stxp(?:32|64)|ldxr|stxr|ldxp|stxp|clrex|'
++                            r'v_tbl|v_ldn|v_stn)(?:<\w+>)?\(c(?=[,)])')
++FLAG_HELPER = re.compile(r'\b(?:adds(?:32|64)|subs(?:32|64)|logic(?:32|64)|fcmp|cond|get_nzcv|set_nzcv)'
++                         r'(?:<\w+>)?\(c(?=[,)])')
++
++
++def falls_through(w):
++    """Unconditional B, BR and RET are the non-fallthrough transfers in Fn.branch."""
++    return w >> 26 != 5 and not (w >> 25 == 0x6b and ((w >> 21) & 15) in (0, 2))
++
++
++class FlagWrite(NamedTuple):
++    rd: int
++    sf: int
++    op: str
++    a: str
++    b: str
++    prefix: str
++
++    def dead(self):
++        stmt = ';'
++        if self.rd != 31:
++            u = T(self.sf)
++            stmt = SET(self.rd, self.sf, f'{u}({self.a}) {self.op} {u}({self.b})')
++        return '{ %s %s }' % (self.prefix, stmt) if self.prefix else stmt
++
++    def predicate(self, cc):
++        if cc >= 14:
++            return 'true'
++        if self.op == 'fcmp':
++            # Unordered sets NZCV to 0011. Negated ordered comparisons include NaNs.
++            return ('a == b', 'a != b', '!(a < b)', 'a < b', 'a < b', '!(a < b)',
++                    'std::isunordered(a, b)', '!std::isunordered(a, b)', '!(a <= b)', 'a <= b',
++                    'a >= b', '!(a >= b)', 'a > b', '!(a > b)')[cc]
++        s = 'int64_t' if self.sf else 'int32_t'
++        n = f'({s}(r) < 0)'
++        if self.op == '-':
++            return ('a == b' if self.rd == 31 else 'r == 0', 'a != b' if self.rd == 31 else 'r != 0',
++                    'a >= b', 'a < b', n, '!' + n, 'overflow', '!overflow', 'a > b', 'a <= b',
++                    f'{s}(a) >= {s}(b)', f'{s}(a) < {s}(b)', f'{s}(a) > {s}(b)', f'{s}(a) <= {s}(b)')[cc]
++        if self.op == '&':  # ANDS and BICS clear both C and V.
++            return ('r == 0', 'r != 0', 'false', 'true', n, '!' + n, 'false', 'true', 'false', 'true',
++                    '!' + n, n, f'{s}(r) > 0', f'{s}(r) <= 0')[cc]
++        return ('r == 0', 'r != 0', 'r < a', 'r >= a', n, '!' + n, 'overflow', '!overflow',
++                'r < a && r != 0', 'r >= a || r == 0', f'{n} == overflow', f'{n} != overflow',
++                f'r != 0 && {n} == overflow', f'r == 0 || {n} != overflow')[cc]
++
++    def fuse(self, consumer, cc):
++        # Snapshot the operands before writing Rd: Rd may alias either operand,
++        # and the select's arms must then see the *new* Rd.
++        pred = self.predicate(cc)
++        u = 'double' if self.op == 'fcmp' else T(self.sf)
++        parts = [self.prefix] if self.prefix else []
++        if self.rd != 31 or pred not in ('true', 'false'):
++            parts.append(f'const {u} a = {u}({self.a}), b = {u}({self.b});')
++        if self.rd != 31 or re.search(r'\br\b', pred):
++            parts.append(f'const {u} r = a {self.op} b;')
++        if 'overflow' in pred:
++            s = 'int64_t' if self.sf else 'int32_t'
++            op = 'add' if self.op == '+' else 'sub'
++            parts.append(f'{s} sr; const bool overflow = __builtin_{op}_overflow({s}(a), {s}(b), &sr);')
++        if self.rd != 31:
++            parts.append(SET(self.rd, self.sf, 'r'))
++        parts.append(consumer.replace(f'cond(c, {cc})', f'({pred})'))
++        return '{ ' + ' '.join(parts) + ' }'
++
++
++class FunctionLifter(Lifter):
++    def __init__(self, entry, end, env):
++        super().__init__(entry, end, env)
++        self.writes = {}
++        self.consumers = {}
++        self.edges = {}             # PCs other than ordinary fallthrough. None is an observable exit.
++        self.boundaries = []        # raw C++ to insert after substituting local registers
++
++    def context(self, stmt, exits=False):
++        token = f'@{len(self.boundaries)}@'
++        self.boundaries.append((stmt, exits))
++        return token
++
++    def jump(self, target):
++        self.taken.append(target if self.entry <= target < self.end else None)
++        return super().jump(target)
++
++    def flags(self, pc, rd, sf, op, a, b, prefix=''):
++        self.writes[pc] = FlagWrite(rd, sf, op, a, b, prefix)
++        return super().flags(pc, rd, sf, op, a, b, prefix)
++
++    def lift(self, w, pc):
++        self.taken = []
++        stmt = super().lift(w, pc)
++        if not falls_through(w):
++            # Even a resolved BR table has a default arm which can call outside.
++            if w >> 26 != 5:
++                self.taken.append(None)
++            self.edges[pc] = self.taken
++        elif self.taken:
++            self.edges[pc] = [*self.taken, pc + 4]
++        if w & 0xff000010 == 0x54000000:          # B.cond
++            self.consumers[pc] = w & 15
++        elif w & 0x3fe00800 == 0x1a800000:       # CSEL / CSINC / CSINV / CSNEG
++            self.consumers[pc] = (w >> 12) & 15
++        # Execute an unknown whole-context operation on canonical registers,
++        # including its result assignment (e.g. MRS). Known transfers have
++        # already marked the precise substatement, after BL/BLR writes LR.
++        bare = FLAG_HELPER.sub('', MONITOR_VECTOR.sub('', stmt))
++        if BARE_CTX.search(bare) or INDIRECT_GPR.search(stmt) or stmt.startswith(('guest_trap(', 'nx_spin_hint(')):
++            return self.context(stmt)
++        return stmt
++
++    def optimize_flags(self, code, protected, observed):
++        """Propagate a live NZCV use backwards until the first unconditional definition."""
++        if not self.writes:
++            return
++        predecessors = collections.defaultdict(list)
++        live_in = {None, *observed}
++        for pc, stmt in code.items():
++            for target in self.edges.get(pc, (pc + 4,)):
++                predecessors[target if target in code else None].append(pc)
++            # An explicit flag field, a non-vector/non-monitor Ctx argument, or
++            # any opaque call/exit can observe NZCV. Only recorded definitions kill it.
++            if pc not in self.writes and ('@' in stmt or FLAG_FIELD.search(stmt)
++                                         or BARE_CTX.search(MONITOR_VECTOR.sub('', stmt))):
++                live_in.add(pc)
++        live_out = set()
++        work = list(live_in)
++        while work:
++            for pred in predecessors[work.pop()]:
++                live_out.add(pred)
++                if pred not in self.writes and pred not in live_in:
++                    live_in.add(pred)
++                    work.append(pred)
++        for pc, write in self.writes.items():
++            if pc in observed:  # preserve the full state either side of a hook or landing pad
++                continue
++            nxt = pc + 4
++            if pc not in live_out:
++                code[pc] = write.dead()
++            elif nxt in self.consumers and nxt not in protected and nxt not in live_out:
++                cc = self.consumers[nxt]
++                if code[nxt].count(f'cond(c, {cc})') == 1:
++                    code[pc] = write.fuse(code[nxt], cc)
++                    code[nxt] = ';'
++
++
++class RegisterLocals:
++    def __init__(self, code, boundaries, enabled):
++        self.boundaries = boundaries
++        self.names = {}
++        if enabled:
++            body = '\n'.join([*code, *(stmt for stmt, _ in boundaries)])
++            taken = {reg for left, reg in ADDRESS.findall(body) if not left}
++            regs = sorted(set(GPR.findall(body)) - taken, key=int)
++            self.names = {f'c->x[{reg}]': f'r_x{reg}' for reg in regs}
++        self.spill = ' '.join(f'{ctx} = {local};' for ctx, local in self.names.items())
++        self.reload = ' '.join(f'{local} = {ctx};' for ctx, local in self.names.items())
++
++    def declarations(self):
++        return [f'  uint64_t {local} = {ctx};' for ctx, local in self.names.items()]
++
++    def render(self, stmt):
++        if self.names:
++            stmt = GPR.sub(lambda m: self.names.get(m[0], m[0]), stmt)
++
++        def boundary(m):
++            raw, exits = self.boundaries[int(m[1])]
++            if not self.names:
++                return raw
++            after = '' if exits else ' ' + self.reload
++            return '{ ' + self.spill + ' ' + raw + after + ' }'
++
++        return BOUNDARY.sub(boundary, stmt) if '@' in stmt else stmt
+diff --git a/recomp/nxrecomp/lift/a64.py b/recomp/nxrecomp/lift/a64.py
+index 4c6a553..60628f1 100644
+--- a/recomp/nxrecomp/lift/a64.py
++++ b/recomp/nxrecomp/lift/a64.py
+@@ -112,11 +112,30 @@ class Fn:
+         self.has_br_fallback = False     # an unresolved `br`: the function ends in a dispatch over all its instructions
+         self.targets = set()             # addresses inside the function that a goto needs a label for
+
++    def context(self, stmt, exits=False):
++        """A statement that must execute with the architectural registers in Ctx."""
++        return stmt
++
++    @staticmethod
++    def flags(pc, rd, sf, op, a, b, prefix=''):
++        """Unconditional NZCV definitions. Keep the decoded operands for whole-function lifting."""
++        size = 64 if sf else 32
++        if op == 'fcmp':
++            return f'fcmp(c, (double){a}, (double){b});'
++        if op == '&':
++            expr = f'logic{size}(c, {a} & {b})'
++        else:
++            sub = op == '-'
++            addend = f'~({T(sf)})({b})' if sub else b
++            expr = f'adds{size}(c, {a}, {addend}, {int(sub)})'
++        stmt = SET(rd, sf, expr)
++        return '{ %s %s }' % (prefix, stmt) if prefix else stmt
++
+     def jump(self, target):
+         if self.entry <= target < self.end:
+             self.targets.add(target)
+             return 'goto L_%x;' % target
+-        return '{ %s return; }' % self.env.call(target)
++        return '{ %s }' % self.context(self.env.call(target) + ' return;', exits=True)
+
+     def lift(self, w, pc):
+         op0 = bits(w, 28, 25)
+@@ -149,8 +168,7 @@ class Fn:
+             sub, s = bits(w, 30, 30), bits(w, 29, 29)
+             a = R(rn, sf, sp=True)
+             if s:
+-                return SET(rd, sf, '%s%d(c, %s, %s, %d)' % ('adds', 64 if sf else 32, a,
+-                                                              ('~(%s)%dULL' % (T(sf), imm)) if sub else '%dULL' % imm, sub))
++                return self.flags(pc, rd, sf, '-' if sub else '+', a, '%dULL' % imm)
+             return SET(rd, sf, '%s %s %dULL' % (a, '-' if sub else '+', imm), sp=True)
+         if g == 4:
+             opc = bits(w, 30, 29)
+@@ -158,7 +176,7 @@ class Fn:
+             a = R(rn, sf)
+             e = '%s %s 0x%xULL' % (a, '&|^&'[opc], wmask)
+             if opc == 3:
+-                return SET(rd, sf, 'logic%d(c, %s)' % (64 if sf else 32, e))
++                return self.flags(pc, rd, sf, '&', a, '0x%xULL' % wmask)
+             return SET(rd, sf, e, sp=True)
+         if g == 5:
+             opc, hw, imm = bits(w, 30, 29), bits(w, 22, 21) * 16, bits(w, 20, 5)
+@@ -193,7 +211,7 @@ class Fn:
+         if bits(w, 30, 26) == 5:
+             target = pc + sext(bits(w, 25, 0), 26) * 4
+             if bits(w, 31, 31):
+-                return 'c->x[30] = 0x%xULL; %s' % (pc + 4, self.env.call(target))
++                return 'c->x[30] = 0x%xULL; %s' % (pc + 4, self.context(self.env.call(target)))
+             return self.jump(target)
+         if bits(w, 31, 24) == 0x54:
+             target = pc + sext(bits(w, 23, 5), 19) * 4
+@@ -208,16 +226,18 @@ class Fn:
+         if bits(w, 31, 25) == 0x6b:
+             opc, rn = bits(w, 24, 21), bits(w, 9, 5)
+             if opc == 2:
+-                return 'return;'
++                return self.context('return;', exits=True)
+             if opc == 1:
+-                return '{ uint64_t t = %s; c->x[30] = 0x%xULL; call_indirect(c, t); }' % (X(rn), pc + 4)
++                return '{ uint64_t t = %s; c->x[30] = 0x%xULL; %s }' % (
++                    X(rn), pc + 4, self.context('call_indirect(c, t);'))
+             if opc == 0:
++                tail = 'call_indirect(c, %s); return;' % X(rn)
+                 tg = self.env.jt.get(pc)
+                 if tg:                                   # a resolved jump table: a switch over exactly its targets
+-                    return 'switch (%s) { %s default: call_indirect(c, %s); return; }' % (
+-                        X(rn), ' '.join('case 0x%xULL: %s' % (t, self.jump(t)) for t in tg), X(rn))
++                    return 'switch (%s) { %s default: %s }' % (
++                        X(rn), ' '.join('case 0x%xULL: %s' % (t, self.jump(t)) for t in tg), self.context(tail, exits=True))
+                 if pc in self.env.tailbr:                # an indirect tail call (vtable / function pointer): no dispatch
+-                    return '{ call_indirect(c, %s); return; }' % X(rn)
++                    return '{ %s }' % self.context(tail, exits=True)
+                 self.has_br_fallback = True
+                 return '{ jt = %s; goto L_dispatch; }' % X(rn)
+             raise Unimpl('br%d' % opc)
+@@ -474,7 +494,7 @@ class Fn:
+                     b = '~%s' % b
+                 e = '%s %s %s' % (R(rn, sf), '&|^&'[opc], b)
+                 if opc == 3:
+-                    return SET(rd, sf, 'logic%d(c, %s)' % (size, e))
++                    return self.flags(pc, rd, sf, '&', R(rn, sf), b)
+                 return SET(rd, sf, e)
+             sub, s = bits(w, 30, 30), bits(w, 29, 29)
+             if bits(w, 21, 21) == 0:                     # add/sub, shifted register
+@@ -486,7 +506,7 @@ class Fn:
+                 a = R(rn, sf, sp=True)
+                 sp = True
+             if s:
+-                return SET(rd, sf, 'adds%d(c, %s, %s, %d)' % (size, a, ('~(%s)' % b) if sub else b, sub))
++                return self.flags(pc, rd, sf, '-' if sub else '+', a, b)
+             return SET(rd, sf, '%s %s %s' % (a, '-' if sub else '+', b), sp=sp)
+         g = bits(w, 24, 21)
+         if bits(w, 24, 24):                              # three-source
+@@ -647,7 +667,7 @@ class Fn:
+                 raise Unimpl('fp1')
+             if bits(w, 13, 10) == 8:
+                 b2 = '0' if bits(w, 3, 3) else b
+-                return 'fcmp(c, (double)%s, (double)%s);' % (a, b2)
++                return self.flags(pc, 31, ty, 'fcmp', a, b2)
+             if bits(w, 12, 10) == 4:
+                 imm8 = bits(w, 20, 13)
+                 sign = -1.0 if imm8 & 0x80 else 1.0
+diff --git a/recomp/nxrecomp/lift/tier2/fp.py b/recomp/nxrecomp/lift/tier2/fp.py
+index d5c9f12..424fcec 100644
+--- a/recomp/nxrecomp/lift/tier2/fp.py
++++ b/recomp/nxrecomp/lift/tier2/fp.py
+@@ -144,8 +144,7 @@ class FpOps:
+     def i_fcmp(self, f, i, ops):
+         n = self.regop(i, ops[0])
+         b = "0.0" if ops[1].type == A.ARM64_OP_FP or (ops[1].type == A.ARM64_OP_IMM) else self.fr(self.regop(i, ops[1]))
+-        ty = "float" if n.kind in ("s", "h") else "double"
+-        return f"nx::fcmp<{ty}>(c, {self.fr(n)}, {ty}({b}));"
++        return f.flags(i.address, 31, n.kind == "d", "fcmp", self.fr(n), b)
+
+     i_fcmpe = i_fcmp
+
+diff --git a/recomp/nxrecomp/program.py b/recomp/nxrecomp/program.py
+index c2f4641..143d19d 100644
+--- a/recomp/nxrecomp/program.py
++++ b/recomp/nxrecomp/program.py
+@@ -22,6 +22,7 @@ import struct
+ import sys
+ import time
+
++from .function_opt import FunctionLifter, RegisterLocals, falls_through
+ from .image import Image
+ from .lift import Lifter, Fn, Unimpl, bits, sext
+ from . import eh as ehmod
+@@ -249,7 +250,7 @@ def load_census(path):
+     return out
+
+
+-def dynimm_stmt(w, pc):
++def dynimm_stmt(w, pc, flags=Fn.flags):
+     """The instruction at pc with its immediate fetched from guest memory (add/sub immediate, movz, movn)."""
+     sf, rd, rn = bits(w, 31, 31), bits(w, 4, 0), bits(w, 9, 5)
+     T = 'uint64_t' if sf else 'uint32_t'
+@@ -258,9 +259,7 @@ def dynimm_stmt(w, pc):
+         a = 'c->x[%d]' % rn
+         if bits(w, 29, 29):                                  # adds / subs: flags
+             sub = bits(w, 30, 30)
+-            return ('{ %s %s r_ = adds%d(c, (%s)%s, %s, %d); %s }'
+-                    % (fetch, T, 64 if sf else 32, T, a, ('~(%s)i_' % T) if sub else '(%s)i_' % T, sub,
+-                       ('c->x[%d] = r_;' % rd) if rd != 31 else ''))
++            return flags(pc, rd, sf, '-' if sub else '+', a, 'i_', prefix=fetch)
+         op = '-' if bits(w, 30, 30) else '+'
+         return '{ %s c->x[%d] = (%s)(%s %s i_); }' % (fetch, rd, T, a, op)
+     if bits(w, 28, 23) == 0x25 and bits(w, 30, 29) in (0, 2):  # movn / movz
+@@ -440,12 +439,8 @@ class Env:
+
+
+ # ---------------------------------------------------------------------------------------------------- one function
+-TAILS = ('return;', 'goto', '{ jt', '{ f_', '{ h_', '{ call_indirect', 'switch (', '{ nx_')
+-
+-
+-def lift_function(env, entry):
++def lift_function(env, entry, emit=True):
+     """-> (text, instruction count, [(pc, word, reason)], [(pad, entry)])."""
+-    img = env.img
+     if env.full and env.plt_entry(entry):
+         sym, shndx, value = env.plt_entry(entry)
+         if shndx:                                    # symbol defined inside this module
+@@ -455,72 +450,82 @@ def lift_function(env, entry):
+         env.imports.add(env.plt_symbol(entry))
+         return 'void f_%x(Ctx *__restrict c) { host_import(c, NX_IMPORT_ID(%d, %d)); }' % (entry, env.module_index, sym), 0, [], []
+     end = env.extent(entry)
+-    fn = Lifter(entry, end, env)
+-    lines, bad = [], []
+-    pc = entry
+-    while pc < end:
++    fn = FunctionLifter(entry, end, env) if emit else Lifter(entry, end, env)
++    code, prefixes, bad = {}, {}, []
++    for pc in range(entry, end, 4):
+         w = env.word(pc)
+         try:
+             if pc in env.sites['dynimm']:
+-                stmt = dynimm_stmt(w, pc)
++                stmt = dynimm_stmt(w, pc, fn.flags)
+             else:
+                 stmt = fn.lift(w, pc)
+         except Unimpl as e:
+-            stmt = 'guest_unimpl(0x%xULL, 0x%08xU, "%s");' % (pc, w, str(e).replace('"', "'"))
++            stmt = fn.context('guest_unimpl(0x%xULL, 0x%08xU, "%s");' % (pc, w, str(e).replace('"', "'")))
+             bad.append((pc, w, str(e)))
+-        pre = ''
+-        if pc in env.counters:                     # the game's time first: the census then measures the converted value
+-            pre += env.counters[pc] + ' '
+-        if pc in env.census:                       # the census probe: it must read the field before the store
+-            pre += env.census[pc] + ' '
+-        if pc in env.sites['inline']:
+-            pre += 'nx_site_inline(c, 0x%xULL); ' % pc
+-        if pc in env.sites['midhook'] and pc != entry:
+-            pre += 'if (nx_site_midhook(c, 0x%xULL)) return; ' % pc
+-        if pre:
+-            stmt = '{ %s%s }' % (pre, stmt)
+-        lines.append((pc, stmt))
+-        pc += 4
++        if emit:
++            code[pc] = stmt
++            pre = []
++            if pc in env.counters:
++                pre.append(fn.context(env.counters[pc]))
++            if pc in env.census:
++                pre.append(fn.context(env.census[pc]))
++            if pc in env.sites['inline']:
++                pre.append(fn.context('nx_site_inline(c, 0x%xULL);' % pc))
++            if pc in env.sites['midhook'] and pc != entry:
++                pre.append(fn.context('if (nx_site_midhook(c, 0x%xULL)) return;' % pc))
++            if pre:
++                prefixes[pc] = ' '.join(pre)
++    # Discovery needs the same call registrations, but none of the generated text.
++    fallthrough = entry >= end or falls_through(w)
++    if fallthrough and end < env.text_hi and end in env.ends:
++        tail = 'f_%x(c); return;' % end
++        env.wanted.setdefault(end, None)
++    elif fallthrough:
++        tail = 'guest_trap("fell off the end of a function", 0x%xULL); return;' % end
++    if not emit:
++        return '', len(range(entry, end, 4)), bad, []
++
+     pads = env.pads[bisect.bisect_left(env.pads, entry):bisect.bisect_left(env.pads, end)]
+     two = bool(pads) or entry in env.catchers
+     cold = ''
+-    if len(lines) > env.cfg.optnone_insns:
++    if len(code) > env.cfg.optnone_insns:
+         cold = 'NX_OPTNONE '
+     elif entry in env.sites['noinline'] or entry in env.sites['entryhook'] or entry in env.sites['midhook']:
+         cold = '__attribute__((noinline)) '
++    if fallthrough:
++        tail = fn.context(tail, exits=True)
++    if fn.has_br_fallback:
++        dispatch_tail = fn.context('call_indirect(c, jt); return;', exits=True)
++    labels = set(code) if fn.has_br_fallback else fn.targets.union(pads)
++    observed = set(prefixes).union(pads)
++    fn.optimize_flags(code, labels | observed, observed)
++    regs = RegisterLocals(code.values(), fn.boundaries, len(code) <= env.cfg.optnone_insns)
++
+     out = ['%svoid %s_%x(Ctx *__restrict c%s) {' % (cold, 'u' if two else 'f', entry, ', uint64_t rp' if two else ''),
+            '  c->fn = 0x%xULL;' % entry]
+     if entry in env.sites['entryhook']:
+         out.append('  if (nx_hook_entry(c, 0x%xULL)) return;' % entry)
++    out.extend(regs.declarations())
+     if fn.has_br_fallback:
+         out.append('  uint64_t jt = 0;')
+     if pads:
+         out.append('  if (rp) switch (rp) {')
+         out.extend('  case 0x%xULL: goto L_%x;' % (lp, lp) for lp in pads)
+         out.append('  default: guest_trap("resume at an address that is not a landing pad of this function", rp); return; }')
+-    needed = set(fn.targets) | set(pads)
+-    if fn.has_br_fallback:
+-        needed = {pc for pc, _ in lines}
+-    for pc, stmt in lines:
+-        out.append(('L_%x: %s' % (pc, stmt)) if pc in needed else '  ' + stmt)
+-    last = lines[-1][1]
+-    ends_open = not last.startswith(TAILS)
+-    listed = env.ends
+-    if ends_open and end < env.text_hi and end in listed:
+-        out.append('  f_%x(c); return;' % end)           # falls through into the next listed function
+-        env.wanted.setdefault(end, None)
+-    elif ends_open:
+-        out.append('  guest_trap("fell off the end of a function", 0x%xULL); return;' % end)
+-    else:
+-        out.append('  return;')
++    for pc, stmt in code.items():
++        if pc in prefixes:
++            stmt = '{ %s %s }' % (prefixes[pc], stmt)
++        out.append(('L_%x: ' % pc if pc in labels else '  ') + regs.render(stmt))
++    if fallthrough:
++        out.append('  ' + regs.render(tail))
+     if fn.has_br_fallback:
+         out.append('L_dispatch: switch (jt) {')
+-        out.extend('  case 0x%xULL: goto L_%x;' % (pc, pc) for pc, _ in lines)
+-        out.append('  default: call_indirect(c, jt); return; }')
++        out.extend('  case 0x%xULL: goto L_%x;' % (pc, pc) for pc in code)
++        out.append('  default: ' + regs.render(dispatch_tail) + ' }')
+     out.append('}')
+     if two:
+         out.append('void f_%x(Ctx *__restrict c) { %s }' % (entry, 'nx_catch_call(c, u_%x);' % entry if entry in env.catchers else 'u_%x(c, 0);' % entry))
+-    return '\n'.join(out), len(lines), bad, [(lp, entry) for lp in pads]
++    return '\n'.join(out), len(code), bad, [(lp, entry) for lp in pads]
+
+
+ # ---------------------------------------------------------------------------------------------------- whole module
+@@ -581,7 +586,7 @@ def _worker_scan(entries):
+     env.wanted = collections.OrderedDict()
+     total = bad = 0
+     for a in entries:
+-        _, n, b, _ = lift_function(env, a)
++        _, n, b, _ = lift_function(env, a, emit=False)
+         total += n
+         bad += len(b)
+     return total, bad, list(env.wanted)
