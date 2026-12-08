@@ -28,8 +28,18 @@ if(NOT DEFINED XC2_NXRECOMP_FETCH_TIME)
     set(XC2_NXRECOMP_FETCH_TIME "${_now}" CACHE INTERNAL "Initial nxrecomp fetch")
 endif()
 FetchContent_Declare(xc2_nxrecomp URL "${_url}" "${_url}?fetch=${XC2_NXRECOMP_FETCH_TIME}" URL_HASH "SHA256=${_sha}"
-    PATCH_COMMAND "${XC2_PATCH}" -p1 -i "${_xc2_repo}/tools/lifter/patches/0003-native-arm64-build.patch")
+    PATCH_COMMAND "${CMAKE_COMMAND}"
+        "-DPATCH_PROG=${XC2_PATCH}"
+        "-DPATCH_DIR=${_xc2_repo}/tools/lifter/patches"
+        -P "${_xc2_repo}/tools/lifter/apply_patches.cmake")
 FetchContent_MakeAvailable(xc2_nxrecomp)
+execute_process(
+    COMMAND "${CMAKE_COMMAND}"
+        "-DPATCH_PROG=${XC2_PATCH}"
+        "-DPATCH_DIR=${_xc2_repo}/tools/lifter/patches"
+        "-DSOURCE_DIR=${xc2_nxrecomp_SOURCE_DIR}"
+        -P "${_xc2_repo}/tools/lifter/apply_patches.cmake"
+    COMMAND_ERROR_IS_FATAL ANY)
 include("${xc2_nxrecomp_SOURCE_DIR}/recomp/cmake/NxRecomp.cmake")
 
 # Apply these settings to the generated C++ only. The pinned SDK puts -O1

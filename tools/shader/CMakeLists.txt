@@ -90,7 +90,11 @@ install(FILES "${repo}/xc2/recomp/cmake/Xc2Lifter.cmake" DESTINATION xc2/recomp/
 install(FILES "${repo}/xc2/sites/sites-main.txt" "${repo}/xc2/sites/sites-sdk.txt"
     "${repo}/xc2/sites/sites-rtld.txt" DESTINATION xc2/sites)
 install(FILES "${lock_file}" "${repo}/tools/setup/xc2_setup.py" DESTINATION tools/setup)
-install(FILES "${repo}/tools/lifter/patches/0003-native-arm64-build.patch" DESTINATION tools/lifter/patches)
+file(GLOB _lifter_patches CONFIGURE_DEPENDS
+    "${repo}/tools/lifter/patches/000[3-9]-*.patch"
+    "${repo}/tools/lifter/patches/00[1-9][0-9]-*.patch")
+install(FILES "${repo}/tools/lifter/apply_patches.cmake" DESTINATION tools/lifter)
+install(FILES ${_lifter_patches} DESTINATION tools/lifter/patches)
 install(FILES "${repo}/docs/ARM64.md" DESTINATION docs)
 
 # Install only the inputs to the native player build.

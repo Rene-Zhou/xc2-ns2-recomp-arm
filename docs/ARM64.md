@@ -30,6 +30,23 @@ Apple Silicon synthetic tests have verified physical mappings inside the reporte
 
 ---
 
+## Arm64 Native Recompilation Architecture (Plan B)
+
+Profiling retail 3.0.1 beyond title/opening cutscenes (e.g. Goldmouth Return Port with ~20,000+ NVN records/frame) showed that portable cross-ISA C++ code generation in `nxrecomp` expanded guest AArch64 `.text` by **4.98x** overall (**32.3x** in NEON-heavy functions) and spent **6.6–13.5 ms/frame** in command-recording intervals on the presenting guest thread.
+
+Rather than discarding the verified `void(Ctx*)` hook, cooperative fiber, and DWARF-CFI `nx_catch_call` exception ABI (or hitting AArch64 `ADRP` ±4 GiB cross-segment limits in raw binary rewriting), **Plan B** upgrades `nxrecomp` and `nxrt` into an Arm64-aware AOT C++ pipeline shared identically across **Apple Silicon (`macos-arm64`)** and **Linux Arm64 (`linux-arm64`)**:
+
+| Track | Scope | Target Bottleneck Addressed |
+|---|---|---|
+| **B1 · Native AArch64 NEON & FP (`0004`)** | `<arm_neon.h>` vector & lane-broadcast fast paths in `neon.h` / `fpexact.h` / `cxx_fp.h` / `cxx_neon*.h`; hardware `FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FMAX`/`FMIN`/`FMAXNM`/`FMINNM`, `FCVT`, `RBIT`, `CRC32` under `#ifdef __aarch64__` | Collapses `~32x` scalarized NEON + software x86-NaN branch expansion back to 1:1 native AArch64 vector instructions |
+| **B2 · Register Localization & Dead-Flag Elimination (`0005`)** | Unaddressed local SSA variables for `x[0..31]` (including guest `SP`) inside lifted functions with exact sync at calls, hooks (`entryhook`/`midhook`/`inline`), landing pads (`rp`), and returns; CFG flag-liveness elimination for dead `NZCV` writes | Eliminates `417k+` pointer-aliasing `c->x[31]` reloads across guest stores and shrinks `CMP + B.cond` / `CSEL` from ~16 host instructions to 2 |
+| **B3 · Multi-Range Inline Indirect Dispatch & Sharding** | Inline `HLE` (`0x7e80000000`) and module-local `sdk` (`0x7500000000`) + `main` (`0x7100000000`) flat-table lookups at lifted `BLR` sites in [`flat_dispatch.h`](../third_party/fefw-recomp/runtime/include/nxrt/flat_dispatch.h); bounded shard counts and optional `XC2_LIFT_LTO` ThinLTO in [`xc2/recomp/`](../xc2/recomp/CMakeLists.txt) | Gives every NVN HLE and SDK indirect call site an independent host BTB entry and reduces I-cache fragmentation across 1,000+ shards |
+| **T · Arm64 ISA & Codegen Verification Suite** | Expanded [`host_abi.cpp`](../xc2/tests/host_abi.cpp), multi-instruction lifted AArch64 assembly CTest (`plan_b_isa`) covering NaN/denormal NEON edge cases, all 14 `NZCV` condition codes + live carry chains, stack-aliasing stores, hooks, and multi-range `BLR` targets | Guarantees bit-exact AArch64 guest semantics across `macos-arm64` and `linux-arm64` |
+
+Patches `0003` and above in [`tools/lifter/patches/`](../tools/lifter/patches) are applied idempotently during configure by [`tools/lifter/apply_patches.cmake`](../tools/lifter/apply_patches.cmake).
+
+---
+
 ## Reproducible Local Checks
 
 ### 1. Lift and run the full CTest suite
