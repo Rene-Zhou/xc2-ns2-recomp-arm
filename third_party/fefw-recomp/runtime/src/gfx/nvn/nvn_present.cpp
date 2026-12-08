@@ -100,6 +100,7 @@ double game_rate(Window* w) {
 // [nvn] frame_csv = <file> (default empty: off): one line per present for frame pacing analysis: the present's number, the time the
 // frame left the limiter and the time its present call returned (ms since the first line), the limiter's wait (ms), the game's rate (fps).
 struct FrameCsv {
+    std::mutex mutex;
     FILE* f = nullptr;
     uint64_t t0 = 0;
     bool tried = false;
@@ -107,6 +108,7 @@ struct FrameCsv {
 FrameCsv g_csv;
 
 void frame_csv_line(int64_t n, uint64_t start_ns, uint64_t end_ns, uint64_t wait_ns, double game_fps) {
+    std::lock_guard lock(g_csv.mutex);
     if (!g_csv.tried) {
         g_csv.tried = true;
         const std::string path = nxrt::config_get_str("nvn", "frame_csv", "");
@@ -144,6 +146,20 @@ void prepare_overlay_depth(gfx::FrameInfo& fi) {
     fi.scene_depth_mode = mode;
 }
 }  // namespace
+
+void frame_csv_begin_session() {
+    std::lock_guard lock(g_csv.mutex);
+    g_csv.tried = false;
+}
+
+void frame_csv_close() {
+    std::lock_guard lock(g_csv.mutex);
+    g_csv.tried = true; // a late present during process exit must not reopen the file
+    if (g_csv.f) {
+        std::fclose(g_csv.f);
+        g_csv.f = nullptr;
+    }
+}
 
 void present_on_render_thread(Window* w, int index, bool again) {
     NXFT("present");

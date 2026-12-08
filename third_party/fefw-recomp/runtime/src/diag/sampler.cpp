@@ -10,11 +10,19 @@
 // The label is the scene a script marked with `@log SCENE start NAME` (empty when none). Frames in mpr.exe are named from the linker map
 // (lifted game functions are f_<guest address>); frames in other modules show as module!+0x<offset>. `prof_report.py` (local test script) turns the file
 // into tables. Cost: a few percent of one core per 100 Hz and 10 threads; each sampled thread is stopped for a few microseconds per sample.
+#ifdef _WIN32
 #include <windows.h>
+#include "nxrt/symbols.h"
+#include "stackwalk.h"
+#else
+#include "posix_thread_sample.h"
+#include "../../platform/posix/read_mapped.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -26,8 +34,6 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
-#include "nxrt/symbols.h"
-#include "stackwalk.h"
 
 namespace nxrt {
 namespace {
@@ -45,7 +51,9 @@ struct Sample {
 struct State {
     std::mutex ctl;
     std::thread th;
-    std::atomic<bool> stop{false};
+    std::mutex wait_mu;
+    std::condition_variable wake;
+    bool stop = false;
     std::mutex lm;                       // labels
     std::vector<std::string> labels{std::string()};
     std::atomic<uint32_t> label{0};
@@ -71,15 +79,58 @@ uint32_t name_index(State& s, const std::string& n) {
     return static_cast<uint32_t>(s.names.size() - 1);
 }
 
-// True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call. No C++ objects here (SEH).
+#ifdef _WIN32
+// True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call.
 bool after_syscall(uint64_t ip) {
     uint8_t b[2] = {0, 0};
     SIZE_T got = 0;
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(ip - 2), b, 2, &got) || got != 2) return false;   // no fault if the page is not mapped
     return b[0] == 0x0F && b[1] == 0x05;
 }
+#endif
 
 void flush_samples(State& s);
+
+void collect_samples(State& s, std::vector<Sample>& batch) {
+#ifdef _WIN32
+    std::vector<ThreadRecord> recs = diag_threads_dup();   // private handles: a thread unregistering mid-sample cannot close ours
+    batch.assign(recs.size(), Sample{});
+    for (size_t i = 0; i < recs.size(); i++) {
+        HANDLE h = static_cast<HANDLE>(recs[i].host_handle);
+        if (!h || recs[i].host_tid == GetCurrentThreadId()) continue;
+        if (!s.only.empty() && std::find(s.only.begin(), s.only.end(), recs[i].name) == s.only.end()) continue;
+        if (SuspendThread(h) == static_cast<DWORD>(-1)) continue;
+        CONTEXT tc{};
+        tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(h, &tc)) {
+            batch[i].n = static_cast<uint8_t>(detail::capture_stack(&tc, batch[i].frames, kDepth));
+            batch[i].waiting = after_syscall(tc.Rip) ? 1 : 0;
+        }
+        ResumeThread(h);
+    }
+    for (size_t i = 0; i < batch.size(); ++i)
+        if (batch[i].n) batch[i].thread = name_index(s, recs[i].name);
+    diag_threads_release(recs);
+#else
+    // The POSIX registry snapshots x29 and LR while the guest context is alive.
+    // Use fault-tolerant reads to follow its AArch64 frame chain after that.
+    batch.clear();
+    for (const auto& t : detail::thread_samples()) {
+        if (!t.have_context || (!s.only.empty() && std::find(s.only.begin(), s.only.end(), t.rec.name) == s.only.end())) continue;
+        auto& sample = batch.emplace_back();
+        sample.thread = name_index(s, t.rec.name);
+        if (t.registers[1]) sample.frames[sample.n++] = t.registers[1];
+        uint64_t fp = t.registers[0];
+        while (fp && !(fp & 15) && sample.n < kDepth) {
+            uint64_t saved[2];
+            if (!mem::read_mapped(saved, reinterpret_cast<void*>(fp), sizeof saved) || !saved[1]) break;
+            sample.frames[sample.n++] = saved[1];
+            if (saved[0] <= fp) break;
+            fp = saved[0];
+        }
+    }
+#endif
+}
 
 void loop() {
     State& s = st();
@@ -87,37 +138,16 @@ void loop() {
     auto next = std::chrono::steady_clock::now() + period;
     auto last_flush = std::chrono::steady_clock::now();
     std::vector<Sample> batch;
-    while (!s.stop.load()) {
-        std::this_thread::sleep_until(next);
+    for (;;) {
+        std::unique_lock lock(s.wait_mu);
+        if (s.wake.wait_until(lock, next, [&] { return s.stop; })) break;
+        lock.unlock();
         next += period;
         if (next < std::chrono::steady_clock::now()) next = std::chrono::steady_clock::now() + period;   // do not catch up after a stall
-        std::vector<ThreadRecord> recs = diag_threads_dup();   // private handles: a thread unregistering mid-sample cannot close ours
-        batch.assign(recs.size(), Sample{});
-        std::vector<char> ok(recs.size(), 0);
         const uint32_t label = s.label.load(std::memory_order_relaxed);
-        for (size_t i = 0; i < recs.size(); i++) {
-            HANDLE h = static_cast<HANDLE>(recs[i].host_handle);
-            if (!h || recs[i].host_tid == GetCurrentThreadId()) continue;
-            if (!s.only.empty() && std::find(s.only.begin(), s.only.end(), recs[i].name) == s.only.end()) continue;
-            if (SuspendThread(h) == static_cast<DWORD>(-1)) continue;
-            CONTEXT tc{};
-            tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-            if (GetThreadContext(h, &tc)) {
-                batch[i].n = static_cast<uint8_t>(detail::capture_stack(&tc, batch[i].frames, kDepth));
-                batch[i].waiting = after_syscall(tc.Rip) ? 1 : 0;
-                ok[i] = batch[i].n > 0;
-            }
-            ResumeThread(h);
-        }
-        const std::vector<std::string> names = [&] {   // the names are copied: the records go away with the handles
-            std::vector<std::string> n;
-            for (const ThreadRecord& r : recs) n.push_back(r.name);
-            return n;
-        }();
-        diag_threads_release(recs);
+        collect_samples(s, batch);
         for (size_t i = 0; i < batch.size(); i++) {
-            if (!ok[i]) continue;
-            batch[i].thread = name_index(s, names[i]);
+            if (!batch[i].n) continue;
             batch[i].label = label;
             const Sample& x = batch[i];
             std::string key(reinterpret_cast<const char*>(&x), offsetof(Sample, frames) + x.n * sizeof(uint64_t));
@@ -135,6 +165,7 @@ void loop() {
 std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>& cache, const std::vector<std::string>& offsets) {
     auto it = cache.find(addr);
     if (it != cache.end()) return it->second;
+#ifdef _WIN32
     const SymbolInfo si = symbols_lookup(addr);
     std::string n;
     if (si.from_map && !si.symbol.empty()) {
@@ -151,6 +182,11 @@ std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>&
     } else n = "unknown";
     for (char& c : n)
         if (c == ';' || c == ' ' || c == '\n') c = '_';
+#else
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "guest_lr_0x%llx", static_cast<unsigned long long>(addr));
+    std::string n = buf;
+#endif
     cache[addr] = n;
     return n;
 }
@@ -229,6 +265,7 @@ void prof_sampler_start() {
         if (b > a) s.only.push_back(only.substr(a, b - a));
         a = b + 1;
     }
+    s.total = s.waiting = 0;
     s.stop = false;
     s.th = std::thread(loop);
     NXLOG_I("prof", "sampling profiler: %.0f Hz, output %s", s.hz, s.out.c_str());
@@ -238,7 +275,11 @@ void prof_sampler_stop() {
     State& s = st();
     std::lock_guard<std::mutex> g(s.ctl);
     if (!s.th.joinable()) return;
-    s.stop = true;
+    {
+        std::lock_guard lock(s.wait_mu);
+        s.stop = true;
+    }
+    s.wake.notify_one();
     s.th.join();
     flush_samples(s);
     if (s.f) {

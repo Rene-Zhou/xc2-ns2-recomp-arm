@@ -29,6 +29,7 @@
 namespace nxrt::mem {
 namespace {
 
+std::atomic<uint64_t> fixed_epoch{1};
 std::atomic<WriteWatchForgetHook> forget_hook{nullptr};
 const uint64_t host_page = static_cast<uint64_t>(getpagesize());
 constexpr int8_t reserved = -1;
@@ -187,6 +188,7 @@ bool change(uint64_t addr, uint64_t size, Prot prot, Change op) {
     }
     std::fill(begin, finish, next);
     if (r.kind == Kind::Heap) ++epoch;
+    if (r.kind == Kind::Fixed) fixed_epoch.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -215,6 +217,7 @@ bool release_mapping(uint64_t addr, uint64_t size) {
 bool release(uint64_t addr) {
     auto it = regions.find(addr);
     if (it == regions.end() || !release_mapping(addr, it->second.size)) return false;
+    if (it->second.kind == Kind::Fixed) fixed_epoch.fetch_add(1, std::memory_order_release);
     regions.erase(it);
     return true;
 }
@@ -431,6 +434,8 @@ bool is_mapped(uint64_t addr, uint64_t size) {
     return host_readable(addr, addr + size);
 }
 
+uint64_t fixed_mapping_epoch() { return fixed_epoch.load(std::memory_order_acquire); }
+
 bool copy_from_guest(void* dst, uint64_t addr, size_t size) {
     std::lock_guard guard(lock);
     if (!accessible(addr, size, PROT_READ)) return false;
@@ -487,6 +492,7 @@ void shutdown() {
         }
     }
     regions.clear();
+    fixed_epoch.fetch_add(1, std::memory_order_release);
     vm_clear();
 #ifndef __APPLE__
     if (section_fd >= 0) close(section_fd);

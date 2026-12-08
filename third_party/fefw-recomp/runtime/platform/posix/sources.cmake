@@ -46,6 +46,7 @@ set(nxrt_loader_sources
     "${nxrt_root}/src/services/logfault.cpp"
     "${nxrt_root}/src/services/misc.cpp"
     "${nxrt_root}/src/services/npad_readers.cpp"
+    "${nxrt_root}/src/diag/sampler.cpp"
     "${nxrt_root}/src/diag/gauge.cpp"
     "${nxrt_root}/src/diag/watchdog.cpp"
     "${nxrt_root}/src/kernel/busy_mutex.cpp"

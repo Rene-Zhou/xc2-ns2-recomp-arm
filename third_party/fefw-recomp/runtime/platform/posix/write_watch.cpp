@@ -247,6 +247,14 @@ bool capture_valid(const Region* r, uint64_t first, uint64_t count) {
     return true;
 }
 
+uint64_t count_valid(const Region* r) {
+    if (!r) return 0;
+    std::lock_guard lock(r->mutex);
+    uint64_t count = 0;
+    for (const auto& [base, chunk] : r->chunks) count += std::popcount(chunk.valid & chunk.armed);
+    return count;
+}
+
 bool page_valid(const Region* r, uint64_t page) { return all_valid(r, page, 1); }
 
 bool all_valid(const Region* r, uint64_t first, uint64_t count) {

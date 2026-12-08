@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Count tracked mirror pages from validity bitmaps, bound stale-page sweeps and age capture copies by presents. Close the frame CSV on backend exit, track fixed-mapping changes for cached hook reads, and support POSIX sampling of registered guest stacks alongside the hitch, soak and frame trace recorders.
+
 - 2026-12-08: Share the Vulkan pipeline cache reader with a read-only headless setup pass that warms Metal shader libraries before gameplay.
 
 - 2026-12-08: Publish lock-free SDK function-offset and direct HLE handler tables to lifted Arm64 indirect call sites (`flat_dispatch.h`, `dispatch.cpp`), preserving frame tracing, named stubs, and hook replacements in the slow fallback.

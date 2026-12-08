@@ -343,6 +343,41 @@ bool capture_roundtrip(gfx::Device& dev) {
     return ok;
 }
 
+bool capture_sweep() {
+    constexpr size_t page = 4096, bytes = 16 * page;
+    if (!mem::heap_create(bytes) || !mem::heap_commit(0, bytes)) return false;
+    MemoryPool pool;
+    pool.base = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    pool.gpu_base = mem::kHeapBase;
+    pool.size = bytes;
+    pool_register(&pool);
+    bool ok = true;
+    auto bind = [&](size_t index) {
+        return gpu::resolve_read(pool.gpu_base + index * page, page, gpu::kReadVertex).snapped;
+    };
+    auto valid = [&](size_t index) { return gpu::mirror_span(pool.gpu_base + index * page, page).valid; };
+    for (uint32_t present : {0, 50, 70, 71}) {
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            gpu::counters().presents.store(present);
+            gpu::mirror_begin_submit(f, true);
+            if (present == 0) {
+                ok &= bind(0) && bind(1) && bind(2);
+                ok &= gpu::mirror_capture_bind(pool.gpu_base + 3 * page, page, false, true).snapped;
+            } else if (present == 50) {
+                ok &= bind(1);        // still in use
+                ++pool.base[2 * page]; // re-filled from the CPU at the next submit
+            } else {
+                ok &= !valid(0) && valid(1) && valid(2) && valid(3);
+                if (present == 71) ok &= bind(0) && valid(0);
+            }
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+        });
+    }
+    pool_unregister(&pool);
+    return ok;
+}
+
 bool exercise_pool(bool refuse_import, bool disjoint) {
     constexpr uint64_t stride = 4ull << 20;
     constexpr uint64_t size = 3 * stride;
@@ -433,7 +468,8 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
 
 int main(int argc, char** argv) {
     const bool refuse_import = argc > 1;
-    const bool capture = refuse_import && !std::strcmp(argv[1], "capture");
+    const bool sweep = refuse_import && !std::strcmp(argv[1], "sweep");
+    const bool capture = sweep || (refuse_import && !std::strcmp(argv[1], "capture"));
     const bool disjoint = refuse_import && !std::strcmp(argv[1], "disjoint");
     gfx::DeviceDesc desc;
     desc.headless = 1;
@@ -451,6 +487,7 @@ int main(int argc, char** argv) {
     config_set("nvn", "pool_import_granule_mb", "4");
     config_set("nvn", "pool_import_chunk_mb", "4");
     config_set("nvn", "pool_view", capture ? "1" : "0");
+    if (sweep) config_set("nvn", "mirror_valid_s", "1");
     if (capture) {
         config_set("nvn", "submit_batch", "frame");
         config_set("nvn", "mirror_capture", "1");
@@ -465,7 +502,7 @@ int main(int argc, char** argv) {
     auto gauges = [] { return std::array{vk_gauge_buffers().get(), vk_gauge_memory_allocs().get(), vk_gauge_memory_bytes().get()}; };
     const auto before = gauges();
     if (dev->features().external_memory_host != refuse_import || !gpu::init_for_test(*dev)) return 1;
-    const bool ok = capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
+    const bool ok = sweep ? capture_sweep() : capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
     gpu::shutdown_for_test();
     mem::shutdown();
     const auto validation = dev->validation_stats();

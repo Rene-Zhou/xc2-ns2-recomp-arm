@@ -101,13 +101,16 @@ void lifecycle() {
     CHECK(!ww::faults() && !ww::guard_faults());
     ww::set_capture_owns_vamm(true);
 
+    CHECK(!ww::count_valid(nullptr) && !ww::count_valid(r));
     CHECK(ww::arm(r, 62, 5));
     data[63 * page_size] ^= 1;
+    CHECK(ww::count_valid(r) == 5); // counting must not sample the changed guest page
     CHECK(ww::arm(r, 63, 3));
     CHECK(ww::all_valid(r, 62, 5));
     CHECK(take(r) == Pages{63});
 
     ww::invalidate(r, 63, 3);
+    CHECK(ww::count_valid(r) == 2);
     CHECK(!ww::any_valid(r, 63, 3));
     CHECK(ww::any_valid(r, 63, UINT64_MAX));
     std::array<std::atomic<uint64_t>, 3> alternate{};
@@ -126,7 +129,9 @@ void lifecycle() {
     CHECK((capture == Pages{900, 65}));
     CHECK(ww::page_valid(r, 65) && !ww::page_valid(r, 63));
     CHECK(take(r).empty());
+    CHECK(ww::count_valid(r) == 3);
     ww::release_written(r, 65);
+    CHECK(ww::count_valid(r) == 2);
     CHECK(!ww::page_valid(r, 65) && take(r) == Pages{65});
     // A missing page ends an all-valid query before it can consume a later write.
     data[66 * page_size + 1] ^= 1;

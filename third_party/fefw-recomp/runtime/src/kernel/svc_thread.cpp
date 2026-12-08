@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -35,6 +36,8 @@ namespace nxrt {
 namespace {
 
 using namespace kernel;
+
+std::atomic<void (*)()> g_exit_hook{nullptr};
 
 uint64_t& X(::Ctx* c, int n) { return c->x[n]; }
 
@@ -77,6 +80,7 @@ void svc_exit_process(::Ctx* c) {
         NXLOG_I("svc", "svcExitProcess caller chain: %s", chain.c_str());
     }
     NXLOG_I("runtime", "state at svcExitProcess:\n%s", process_state().c_str());
+    if (auto fn = g_exit_hook.load(std::memory_order_acquire)) fn();
     log_flush();
 #ifdef _WIN32
     ExitProcess(0);
@@ -136,6 +140,8 @@ void svc_return_from_exception(::Ctx* c) {
 }
 
 }  // namespace
+
+void svc_set_exit_hook(void (*fn)()) { g_exit_hook.store(fn, std::memory_order_release); }
 
 void svc_register_thread_group() {
     svc_register_basic_threads();

@@ -37,7 +37,7 @@ struct BackendDesc {
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails
 void shutdown_backend();                         // waits for the GPU, destroys every Vulkan object of the back end
 bool backend_installed();
-// Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).
+// Flush the pipeline cache and close the frame CSV before a process exit that skips backend teardown.
 void backend_flush_caches();
 // Standalone setup operation. Restores an existing disk cache on a headless device without writing it.
 bool warm_pipeline_cache();

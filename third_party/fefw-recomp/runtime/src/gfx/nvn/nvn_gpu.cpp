@@ -1560,6 +1560,7 @@ void register_counter_gauges();
 bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool keep_aspect) {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (g) return g->dev == &dev;
+    frame_csv_begin_session();
     auto* gp = new Gpu();
     gp->dev = &dev;
     gp->rend = rend;
@@ -1698,6 +1699,7 @@ void tear_down() {
     }
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
+    frame_csv_close();
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
     for (Slot& s : gp->slots) {
@@ -1768,6 +1770,7 @@ bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r) {
 }
 bool backend_installed() { return be::gpu::active(); }
 void backend_flush_caches() {
+    be::gpu::frame_csv_close();
     if (be::gpu::active()) be::gpu::flush_caches();
 }
 
