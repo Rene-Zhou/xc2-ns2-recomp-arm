@@ -4,7 +4,7 @@
 // The lifted code references these functions but the scaffold does not run guest code yet, so every one of them is a
 // diagnostic abort. Their purpose here is to satisfy the link and to make the next step (running `main`'s entry inside
 // a real runtime, or inside the FEFW fork) a matter of replacing this file, not of changing the build.
-#include <nxrecomp/ctx.h>
+#include "../../third_party/fefw-recomp/runtime/include/nxrt/flat_dispatch.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -14,7 +14,19 @@ static void unimplemented(const char *what, unsigned long long a, unsigned long 
     std::abort();
 }
 
+namespace nxrt::ft {
+std::atomic<bool> g_on{false};
+}
+
 extern "C" {
+
+uint32_t* nx_fn_flat = nullptr;
+uint64_t nx_fn_flat_n = 0;
+uintptr_t nx_fn_flat_host = 0;
+uint32_t* nx_sdk_flat = nullptr;
+uint64_t nx_sdk_flat_n = 0;
+nxrt::FlatGuestFn nx_hle_fast_table[1]{};
+uint64_t nx_hle_fast_n = 0;
 
 void call_indirect(Ctx *c, uint64_t addr) { unimplemented("call_indirect", addr, c ? c->fn : 0); }
 void host_import(Ctx *c, uint32_t import_id) { unimplemented("host_import", import_id, c ? c->fn : 0); }
