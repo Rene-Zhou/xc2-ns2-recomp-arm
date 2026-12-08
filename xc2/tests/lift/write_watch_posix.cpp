@@ -2,7 +2,9 @@
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 
+#include <algorithm>
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -213,6 +215,122 @@ void capture_versions() {
     CHECK(mem::heap_alias_unmap(alias));
     mem::shutdown();
 }
+
+void parallel_alias_writes() {
+    namespace mem = nxrt::mem;
+    constexpr unsigned pages = 4096;
+    constexpr size_t size = pages * page_size;
+    CHECK(mem::heap_create(size) && mem::heap_commit(0, size));
+    const auto alias = mem::heap_alias(0, size, 0, mem::Prot::RW);
+    CHECK(alias);
+    auto* data = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    for (size_t i = 0; i < size; ++i) data[i] = (i * 37 + i / 257) & 255;
+    auto* primary = ww::region_create(mem::kHeapBase, size);
+    auto* view = ww::region_create(alias, size);
+    std::vector<uint8_t> snapshot(size);
+    CHECK(primary && view && ww::arm_copy(primary, 0, pages, snapshot.data()) && ww::arm(view, 0, pages));
+    CHECK(!std::memcmp(snapshot.data(), data, size));
+    // The copied baseline uses stock XXH3-128. Every in-place digest must match it.
+    CHECK(take(primary).empty() && take(view).empty());
+
+    std::barrier start(3);
+    std::atomic<bool> finished{false};
+    Pages a, b;
+    auto collect = [&](ww::Region* r, Pages& dirty) {
+        start.arrive_and_wait();
+        do { ww::take_written(r, dirty); } while (!finished.load());
+        ww::take_written(r, dirty);
+    };
+    std::thread first(collect, primary, std::ref(a)), second(collect, view, std::ref(b));
+    start.arrive_and_wait();
+    // Touch every byte offset of a 4 KiB page, through the other mapping.
+    auto* writer = reinterpret_cast<uint8_t*>(alias);
+    for (unsigned p = 0; p < pages; ++p) writer[p * page_size + p] ^= 0x80;
+    finished = true;
+    first.join();
+    second.join();
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    CHECK(a == b && a.size() == pages);
+    for (unsigned p = 0; p < pages; ++p) CHECK(a[p] == p);
+
+    // Kernel copyout into one armed guest page must leave its 16 KiB host-page neighbours alone.
+    CHECK(ww::arm(primary, 0, 4));
+    FILE* f = std::tmpfile();
+    const uint8_t byte = data[page_size + 7] ^ 1;
+    CHECK(f && std::fwrite(&byte, 1, 1, f) == 1 && std::fflush(f) == 0);
+    CHECK(pread(fileno(f), writer + page_size + 7, 1, 0) == 1);
+    std::fclose(f);
+    CHECK(take(primary) == Pages{1});
+    CHECK(ww::page_valid(primary, 0) && ww::page_valid(primary, 2));
+    ww::region_destroy(primary);
+    ww::region_destroy(view);
+    CHECK(mem::heap_alias_unmap(alias));
+    mem::shutdown();
+}
+
+void concurrent_mapping_changes() {
+    namespace mem = nxrt::mem;
+    constexpr size_t size = 8u << 20, pages = size / page_size;
+    CHECK(mem::heap_create(size) && mem::heap_commit(0, size));
+    const auto alias = mem::heap_alias(0, size, 0, mem::Prot::RW);
+    const size_t host_page = mem::protection_page_size();
+    CHECK(alias);
+    auto* r = ww::region_create(alias, size);
+    CHECK(r && ww::arm(r, 0, pages));
+    const auto hole = alias + size / 2;
+    CHECK(mem::protect(hole, host_page, mem::Prot::None));
+    Pages expected;
+    for (unsigned i = 0; i < host_page / page_size; ++i) expected.push_back(pages / 2 + i);
+    CHECK(take(r) == expected);
+    CHECK(mem::protect(hole, host_page, mem::Prot::RW));
+    CHECK(ww::arm(r, 0, pages));
+
+    std::barrier start(2);
+    std::thread remap([&] {
+        start.arrive_and_wait();
+        for (int i = 0; i < 30; ++i) {
+            CHECK(mem::protect(hole, host_page, mem::Prot::None));
+            CHECK(mem::heap_alias_unmap(alias));
+            CHECK(mem::heap_alias(0, size, alias, mem::Prot::RW) == alias);
+        }
+    });
+    start.arrive_and_wait();
+    for (int i = 0; i < 30; ++i) {
+        (void)ww::arm(r, 0, pages);    // an unavailable page may terminate this arm
+        (void)take(r);
+    }
+    remap.join();
+    CHECK(ww::arm(r, 0, pages) && take(r).empty());
+    ww::region_destroy(r);
+    CHECK(mem::heap_alias_unmap(alias));
+    mem::shutdown();
+}
+
+// Run the Release executable with --bench for the soak-sized, unchanged-page poll.
+void benchmark_poll() {
+    namespace mem = nxrt::mem;
+    constexpr size_t size = 155u << 20, pages = size / page_size;
+    CHECK(mem::heap_create(size) && mem::heap_commit(0, size));
+    auto* data = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    for (size_t i = 0; i < size; ++i) data[i] = (i * 37 + i / 257) & 255;
+    auto* r = ww::region_create(mem::kHeapBase, size);
+    CHECK(r && ww::arm(r, 0, pages));
+    using Clock = std::chrono::steady_clock;
+    Pages dirty;
+    std::vector<double> times;
+    for (int i = -20; i < 101; ++i) {
+        const auto t = Clock::now();
+        ww::take_written(r, dirty);
+        const auto elapsed = Clock::now() - t;
+        CHECK(dirty.empty());
+        if (i >= 0) times.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+    }
+    std::sort(times.begin(), times.end());
+    std::printf("%zu pages, 101 polls: min %.3f ms, median %.3f ms, p95 %.3f ms\n", pages, times[0], times[50], times[95]);
+    ww::region_destroy(r);
+    mem::shutdown();
+}
 void mapping_hole(bool capture) {
     const long host_page = sysconf(_SC_PAGESIZE);
     CHECK(host_page >= long(page_size) && host_page % page_size == 0);
@@ -257,11 +375,14 @@ void mapping_hole(bool capture) {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--bench")) { benchmark_poll(); return 0; }
     large_ranges();
     lifecycle();
     mapping_hole(false);
     mapping_hole(true);
     capture_versions();
+    parallel_alias_writes();
+    concurrent_mapping_changes();
     return 0;
 }

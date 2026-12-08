@@ -2,9 +2,23 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <shared_mutex>
+#include <span>
 namespace nxrt::mem {
 // Changes when fixed mappings (including loaded modules) are reprotected or released.
 uint64_t fixed_mapping_epoch();
+
+// Pins the readable prefix of one registered mapping. Unmap, protection changes
+// and copy_to_guest take the exclusive side. Raw guest stores can still change the bytes.
+class GuestReadSpan {
+public:
+    GuestReadSpan(uint64_t addr, std::size_t bytes);
+    std::span<const unsigned char> bytes() const { return bytes_; }
+private:
+    std::shared_lock<std::shared_mutex> guard_;
+    std::span<const unsigned char> bytes_;
+};
+
 bool copy_from_guest(void* dst, uint64_t addr, std::size_t size);
 bool copy_to_guest(uint64_t addr, const void* src, std::size_t size);
 }

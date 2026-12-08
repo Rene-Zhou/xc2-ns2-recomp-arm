@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Hash registered 4 KiB guest pages in place on Arm64 under a shared mapping lock. Shard large POSIX write-watch polls across persistent workers and preserve ordered dirty reports.
+
 - 2026-12-08: Compile missing whole scene pipelines on prewarm workers. Keep required draws synchronous and report deferred draws and failed builds.
 
 - 2026-12-08: Count tracked mirror pages from validity bitmaps, bound stale-page sweeps and age capture copies by presents. Restore Windows page write permission and clear guards in `release_written`. Close the frame CSV on backend exit, track fixed-mapping changes for cached hook reads, and support POSIX sampling of registered guest stacks alongside the hitch, soak and frame trace recorders.
