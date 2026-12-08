@@ -740,17 +740,18 @@ void gpl_note_presents(uint64_t presents) {
     static uint64_t last = 0;
     if (presents == last) return;
     last = presents;
-    g_frame_seen_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+    g_frame_seen_ns.store(presents ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count() : 0, std::memory_order_relaxed);
 }
 
-namespace {
-bool frames_flowing() {
+bool pipeline_frames_flowing() {
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     const int64_t seen = g_frame_seen_ns.load(std::memory_order_relaxed);
     // Allow a 1.5 s window so a heavy scene-load upload frame (>100 ms) does not disable gpl_async
     // and cascade into dozens of synchronous fragment-part compiles on the render thread.
     return seen != 0 && now - seen < 1500000000ll;
 }
+
+namespace {
 bool part_done_locked(const std::string& key) {
     auto it = g_libs.find(key);
     return it != g_libs.end() && it->second.state == 2;
@@ -784,7 +785,7 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     if (const std::vector<SpvIntSlot> ints = key_int_slots(key); !ints.empty()) g_pred_signed.store(ints[0].is_signed, std::memory_order_relaxed);
     StageModules sm;
     static const bool async = config_get_bool("nvn", "gpl_async", true);
-    if (async && pending && frames_flowing()) {
+    if (async && pending && pipeline_frames_flowing()) {
         const uint64_t kh = key.hash();
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_stop) {

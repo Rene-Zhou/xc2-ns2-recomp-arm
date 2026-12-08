@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -61,19 +62,28 @@ struct Rec {
     uint8_t rest[kRestBytes];               // the key after the shader pointers, byte for byte
 };
 
+// A draw supplies the real stages and their shared layout. Both live until the
+// workers join in pipeline_shutdown. Shader hot editing disables these jobs.
+struct DrawBuild {
+    GraphicsKey key;
+    const ProgLayout* layout;
+};
+
 // One recorded key being built ahead. Guarded by g_mu.
 struct Job {
-    Rec rec;
+    Rec rec{};
     uint64_t digest = 0;
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
     bool in_queue = false, promoted = false;
     VkPipeline pipe = VK_NULL_HANDLE;
+    std::unique_ptr<DrawBuild> draw;
     std::shared_ptr<PipeUpgrade> up;        // a draw linked the key from parts meanwhile: the whole pipeline goes here and replaces that one
 };
 
 std::mutex g_mu;
 std::condition_variable g_cv;
 bool g_inited = false, g_enabled = true, g_stop = false;
+bool g_async = false, g_async_with_gpl = false;
 std::string g_path;
 std::vector<Rec> g_recs;
 std::vector<std::shared_ptr<Job>> g_rec_jobs;                // by index in g_recs (null: recorded this session, built at its draw)
@@ -81,6 +91,7 @@ std::vector<std::shared_ptr<Job>> g_rec_jobs;                // by index in g_re
 std::unordered_multimap<uint64_t, size_t> g_by_any;          // any stage's hash -> index in g_recs
 std::unordered_set<uint64_t> g_digests;                      // recorded keys
 std::deque<std::shared_ptr<Job>> g_queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
+std::deque<std::shared_ptr<Job>> g_draw_queue;               // FIFO ahead of speculative key-file builds
 std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
 std::vector<std::thread> g_workers;
 std::thread g_saver;
@@ -204,33 +215,49 @@ void worker_main() {
     set_compile_thread_priority();
     for (;;) {
         std::shared_ptr<Job> j;
+        const DrawBuild* draw;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait(lk, [] { return g_stop || !g_queue.empty(); });
+            g_cv.wait(lk, [] { return g_stop || !g_draw_queue.empty() || !g_queue.empty(); });
             if (g_stop) return;
-            j = std::move(g_queue.front());
-            g_queue.pop_front();
+            auto& queue = g_draw_queue.empty() ? g_queue : g_draw_queue;
+            j = std::move(queue.front());
+            queue.pop_front();
             if (j->state != 0) continue;       // built already (it was moved ahead) or a draw took it over
             j->state = 1;
+            draw = j->draw.get();
         }
         VkPipeline p = VK_NULL_HANDLE;
         {
             NXFT("prewarm.build");
             GraphicsKey k;
             const ProgLayout* pl = nullptr;
-            if (stub_key(j->rec, k, pl)) p = build_graphics_pipeline(k, *pl);
+            if (draw) p = build_graphics_pipeline(draw->key, *draw->layout);
+            else if (stub_key(j->rec, k, pl)) p = build_graphics_pipeline(k, *pl);
         }
         {
             std::lock_guard<std::mutex> lk(g_mu);
+            if (!p && !draw && j->draw && !g_stop) {
+                // A draw adopted an in-flight record whose stand-in shaders failed. Try its live stages exactly once.
+                j->state = 0;
+                g_draw_queue.push_front(j);
+                continue;
+            }
             j->state = 2;
             if (p) ++g_stats.built; else ++g_stats.failed;
-            if (j->up) {                       // a draw linked it meanwhile: this one replaces the linked one (gpl_take_upgrade)
+            if (!p && draw)
+                NXLOG_E(kTag, "async graphics pipeline failed for vs %s fs %s (key %016llx); cached as failed",
+                        draw->key.stage[0] ? draw->key.stage[0]->hash.c_str() : "-", draw->key.stage[1] ? draw->key.stage[1]->hash.c_str() : "-",
+                        static_cast<unsigned long long>(draw->key.hash()));
+            if (j->up) {
                 j->up->pipe = p;
                 j->up->state.store(1, std::memory_order_release);
+                j->up->state.notify_all();
                 j->up.reset();
             } else {
                 j->pipe = p;
             }
+            j->draw.reset();
         }
         g_cv.notify_all();
     }
@@ -242,7 +269,7 @@ void log_summary_locked() {
     static Snap last;
     const GplStats g = gpl_stats();
     Snap now;
-    now.deferred = g.draws_deferred;
+    now.deferred = g.draws_deferred + counters().whole_pipeline_draws_deferred.load(std::memory_order_relaxed);
     now.linked = g.linked;
     now.whole_draw = pipelines_built_at_draw();
     now.whole_bg = g_stats.built;
@@ -306,22 +333,24 @@ void saver_main() {
 
 }  // namespace
 
-void prewarm_init() {
+bool prewarm_init() {
     // Read [nvn] gpl before anything is queued. It used to be consulted lazily by the first draw, which is after the prewarm has
     // already queued every recorded key: on a machine that dies during the first-frame pipeline batch, the "pipeline libraries off"
     // line never appeared and the switch looked ignored (#154). One call here, and the choice is in the log at boot.
-    gpl_active();
+    const bool gpl = gpl_active();
+    const auto async_enabled = [gpl] { return g_enabled && !g_stop && g_async && (!gpl || g_async_with_gpl); };
+    bool async;
     std::vector<Rec> parts;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_inited) return;
+        if (g_inited) return async_enabled();
         g_inited = true;
         g_stop = false;
         g_enabled = config_get_bool("nvn", "prewarm", true);
         g_path = config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin");
         if (!g_enabled || g_path.empty()) {
             g_enabled = false;
-            return;
+            return false;
         }
         load_file();
         // [nvn] prewarm_boot = false: a key waits until the game sets one of its shaders (the old behaviour)
@@ -342,12 +371,27 @@ void prewarm_init() {
         g_stats.queued = boot ? g_recs.size() : 0;
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4));
-        for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
-        g_saver = std::thread(saver_main);
+        for (int64_t i = 0; i < want; ++i) {
+            try { g_workers.emplace_back(worker_main); }
+            catch (const std::system_error& e) {
+                NXLOG_W(kTag, "could start only %zu prewarm workers: %s", g_workers.size(), e.what());
+                break;
+            }
+        }
+        const auto mode = config_get_str("nvn", "async_pipelines", "auto");
+        if (mode != "off" && mode != "on" && mode != "auto")
+            NXLOG_W(kTag, "unknown async_pipelines value '%s', using auto", mode.c_str());
+        g_async = !g_workers.empty() && mode != "off" && config_get_str("nvn", "spv_hot", "").empty();
+        g_async_with_gpl = mode == "on";
+        async = async_enabled();
+        NXLOG_I(kTag, "async whole pipelines %s", async ? "on" : "off");
+        try { g_saver = std::thread(saver_main); }
+        catch (const std::system_error& e) { NXLOG_W(kTag, "could not start the periodic cache saver: %s", e.what()); }
         NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s, %zu worker threads; %s", g_recs.size(), g_path.c_str(), g_workers.size(),
                 boot ? "all queued from boot, in the order they were first used" : "each queued when the game sets one of its shaders ([nvn] prewarm_boot is false)");
     }
     for (const Rec& r : parts) queue_parts(r, false);           // outside g_mu: the pipeline-library side takes its own lock
+    return async;
 }
 
 void prewarm_record(const GraphicsKey& key) {
@@ -393,18 +437,32 @@ size_t prewarm_program(const ShaderInfo* const stages[6]) {
     return ahead.size();
 }
 
-bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later) {
+bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later,
+                  const ProgLayout* defer_layout) {
     Rec want;
-    if (!rec_of(key, &want)) return false;
-    const uint64_t digest = digest_of(want);
+    const bool recordable = rec_of(key, &want);
+    const uint64_t digest = recordable ? digest_of(want) : 0;
     std::unique_lock<std::mutex> lk(g_mu);
-    if (!g_enabled) return false;
+    if (!g_enabled || g_stop) return false;
     std::shared_ptr<Job> j;
-    {
-        auto it = g_jobs.find(digest);
-        if (it == g_jobs.end()) return false;
+    if (auto it = g_jobs.find(digest); recordable && it != g_jobs.end()) {
         for (const auto& e : it->second)
             if (std::memcmp(&e->rec, &want, sizeof want) == 0) { j = e; break; }
+    }
+    if (defer_layout && later && !(j && j->state == 2 && j->pipe)) {
+        if (j) erase_job_locked(j);
+        if (!j || j->state == 2) j = std::make_shared<Job>();
+        j->draw = std::make_unique<DrawBuild>(key, defer_layout);
+        j->up = std::make_shared<PipeUpgrade>();
+        *later = j->up;
+        if (j->state == 0) {
+            if (!j->in_queue) ++g_stats.queued;
+            j->in_queue = true;
+            g_draw_queue.push_back(j);
+            g_cv.notify_all();
+        }
+        ++g_stats.requested_at_draw;
+        return true;
     }
     if (!j) return false;
     bool asked = false;
@@ -418,7 +476,7 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
             return true;
         }
         if (j->state == 3) return false;
-        if (!asked && can_link && later) {                       // queued or building: can the draw link it from its parts now?
+        if (!asked && can_link && later && !g_workers.empty()) { // only attach an upgrade when a worker can deliver it
             asked = true;
             lk.unlock();
             const bool link = can_link();                        // takes the module and pipeline-library locks
@@ -467,6 +525,11 @@ void prewarm_shutdown() {
         workers.swap(g_workers);
         saver = std::move(g_saver);
         g_queue.clear();
+        for (auto& j : g_draw_queue) {
+            j->up->state.store(1, std::memory_order_release);
+            j->up->state.notify_all();
+        }
+        g_draw_queue.clear();
     }
     g_cv.notify_all();
     for (auto& t : workers) t.join();
@@ -500,15 +563,15 @@ PrewarmStats prewarm_stats() {
 // only showed the driver stack. This line goes into both dumps through diag_add_report().
 static std::string prewarm_report() {
     const PrewarmStats s = prewarm_stats();
-    const uint64_t done = s.built + s.claimed;
+    const uint64_t done = s.built + s.failed + s.claimed;
     const uint64_t outstanding = s.queued > done ? s.queued - done : 0;
     char buf[320];
     std::snprintf(buf, sizeof buf,
                   "pipeline prewarm: %llu queued, %llu built ahead (%llu failed), %llu taken by draws, %llu built by the draw,"
-                  " %llu still outstanding%s\n",
+                  " %llu requested by draws for background compilation, %llu still outstanding%s\n",
                   static_cast<unsigned long long>(s.queued), static_cast<unsigned long long>(s.built),
                   static_cast<unsigned long long>(s.failed), static_cast<unsigned long long>(s.taken),
-                  static_cast<unsigned long long>(s.claimed), static_cast<unsigned long long>(outstanding),
+                  static_cast<unsigned long long>(s.claimed), static_cast<unsigned long long>(s.requested_at_draw), static_cast<unsigned long long>(outstanding),
                   outstanding ? " (the workers were still building when this was written)" : "");
     return buf;
 }
@@ -540,7 +603,7 @@ struct PrewarmGauges {
         });
         nxrt::gauge_register("nvn.prewarm.queue", [] {
             std::lock_guard<std::mutex> lk(g_mu);
-            return static_cast<int64_t>(g_queue.size());
+            return static_cast<int64_t>(g_queue.size() + g_draw_queue.size());
         });
         nxrt::gauge_register("nvn.prewarm.jobs", [] {
             std::lock_guard<std::mutex> lk(g_mu);
