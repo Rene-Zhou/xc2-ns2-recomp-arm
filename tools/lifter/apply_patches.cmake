@@ -26,6 +26,7 @@ foreach(_patch IN LISTS _patches)
     set(_sha_file "${_stamp_dir}/${_name}.sha256")
     set(_saved_patch "${_stamp_dir}/${_name}")
 
+    set(_already_applied FALSE)
     if(EXISTS "${_sha_file}")
         file(READ "${_sha_file}" _have_sha)
         string(STRIP "${_have_sha}" _have_sha)
@@ -41,14 +42,31 @@ foreach(_patch IN LISTS _patches)
                 message(FATAL_ERROR "Failed to reverse outdated ${_name} in ${SOURCE_DIR}; clean the build _deps directory and reconfigure.")
             endif()
         endif()
+    elseif(_name STREQUAL "0003-native-arm64-build.patch")
+        # Earlier builds applied 0003 directly. Check every hunk without
+        # changing the tree or letting patch guess the opposite direction.
+        execute_process(
+            COMMAND "${PATCH_PROG}" --dry-run -f -F 0 -R -p1 -i "${_patch}"
+            WORKING_DIRECTORY "${SOURCE_DIR}"
+            RESULT_VARIABLE _reverse_check OUTPUT_QUIET ERROR_QUIET)
+        if(_reverse_check EQUAL 0)
+            set(_already_applied TRUE)
+        else()
+            execute_process(
+                COMMAND "${PATCH_PROG}" --dry-run -f -F 0 -p1 -i "${_patch}"
+                WORKING_DIRECTORY "${SOURCE_DIR}"
+                COMMAND_ERROR_IS_FATAL ANY)
+        endif()
     endif()
 
-    execute_process(
-        COMMAND "${PATCH_PROG}" -p1 -i "${_patch}"
-        WORKING_DIRECTORY "${SOURCE_DIR}"
-        RESULT_VARIABLE _rc)
-    if(NOT _rc EQUAL 0)
-        message(FATAL_ERROR "Failed to apply ${_name} (exit ${_rc}) in ${SOURCE_DIR}")
+    if(NOT _already_applied)
+        execute_process(
+            COMMAND "${PATCH_PROG}" -f -p1 -i "${_patch}"
+            WORKING_DIRECTORY "${SOURCE_DIR}"
+            RESULT_VARIABLE _rc)
+        if(NOT _rc EQUAL 0)
+            message(FATAL_ERROR "Failed to apply ${_name} (exit ${_rc}) in ${SOURCE_DIR}")
+        endif()
     endif()
     file(COPY_FILE "${_patch}" "${_saved_patch}")
     file(WRITE "${_sha_file}" "${_want_sha}\n")

@@ -156,7 +156,7 @@ class ApplyPatchesRunnerTests(unittest.TestCase):
         rel = "recomp/synthetic.txt"
         # Would fail to apply (wrong context): the runner must not touch 0001 / 0002.
         (self.patch_dir / "0002-baked-into-archive.patch").write_text(_diff(rel, ["nope"] * 5, ["NOPE"] * 5), encoding="ascii")
-        (self.patch_dir / "0003-first.patch").write_text(_diff(rel, self.BASE, self.AFTER_0003), encoding="ascii")
+        (self.patch_dir / "0003-native-arm64-build.patch").write_text(_diff(rel, self.BASE, self.AFTER_0003), encoding="ascii")
         (self.patch_dir / "0004-second.patch").write_text(_diff(rel, self.AFTER_0003, self.AFTER_0004), encoding="ascii")
         (self.patch_dir / "README.txt").write_text("not a patch\n", encoding="ascii")
 
@@ -179,7 +179,7 @@ class ApplyPatchesRunnerTests(unittest.TestCase):
         first = self.run_runner()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(self.lines(), self.AFTER_0004)
-        for name in ("0003-first.patch", "0004-second.patch"):
+        for name in ("0003-native-arm64-build.patch", "0004-second.patch"):
             self.assertEqual(self.stamp(name), hashlib.sha256((self.patch_dir / name).read_bytes()).hexdigest())
             self.assertEqual((self.source / ".nxrecomp_patches" / name).read_bytes(), (self.patch_dir / name).read_bytes())
         self.assertFalse((self.source / ".nxrecomp_patches" / "0002-baked-into-archive.patch.sha256").exists())
@@ -198,12 +198,36 @@ class ApplyPatchesRunnerTests(unittest.TestCase):
         self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
         self.assertEqual(self.lines(), self.AFTER_0004_V2, "the old 0004 was not reversed before the new one applied")
         self.assertEqual(self.stamp("0004-second.patch"), hashlib.sha256(updated.read_bytes()).hexdigest())
-        self.assertEqual(self.stamp("0003-first.patch"), hashlib.sha256((self.patch_dir / "0003-first.patch").read_bytes()).hexdigest())
+        self.assertEqual(self.stamp("0003-native-arm64-build.patch"), hashlib.sha256((self.patch_dir / "0003-native-arm64-build.patch").read_bytes()).hexdigest())
         self.assertEqual(sorted(p.name for p in self.target.parent.iterdir()), ["synthetic.txt"], "stray .orig / .rej files")
 
         fourth = self.run_runner()
         self.assertEqual(fourth.returncode, 0, fourth.stdout + fourth.stderr)
         self.assertEqual(self.lines(), self.AFTER_0004_V2)
+
+    def test_upgrade_from_unstamped_0003(self):
+        name = "0003-native-arm64-build.patch"
+        patch = self.patch_dir / name
+        subprocess.run(["patch", "-p1", "-i", str(patch)], cwd=self.source, check=True,
+                       capture_output=True, stdin=subprocess.DEVNULL)
+        for _ in range(2):
+            result = self.run_runner()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.lines(), self.AFTER_0004)
+            self.assertEqual(self.stamp(name), hashlib.sha256(patch.read_bytes()).hexdigest())
+            self.assertEqual((self.source / ".nxrecomp_patches" / name).read_bytes(), patch.read_bytes())
+
+    def test_partial_legacy_patch_is_not_adopted_or_modified(self):
+        name = "0003-native-arm64-build.patch"
+        patch = self.patch_dir / name
+        with patch.open("a", encoding="ascii") as stream:
+            stream.write(_diff("other", ["original"], ["patched"]))
+        (self.source / "other").write_text("patched\n", encoding="ascii")
+        self.assertNotEqual(self.run_runner().returncode, 0)
+        self.assertEqual(self.lines(), self.BASE)
+        self.assertEqual((self.source / "other").read_text(), "patched\n")
+        self.assertFalse(list((self.source / ".nxrecomp_patches").iterdir()))
+        self.assertFalse(list(self.source.rglob("*.rej")))
 
     def test_patch_that_does_not_apply_fails_the_configure(self):
         (self.patch_dir / "0005-broken.patch").write_text(
