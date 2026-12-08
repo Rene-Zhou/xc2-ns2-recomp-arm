@@ -57,7 +57,8 @@ inline void host_vsync_period_301(Ctx* c) {
         const bool readable = addr && nxrt::mem::is_mapped(addr, sizeof interval);
         mapping = {addr, epoch, readable, readable && (nxrt::mem::vm_query(addr).perm & 2)};
     }
-    if (mapping.readable && nxrt::mem::copy_from_guest(&interval, addr, sizeof interval)) {
+    if (mapping.readable) {
+        std::memcpy(&interval, reinterpret_cast<const void*>(addr), sizeof interval);
         if (interval_override && interval != interval_override && mapping.writable &&
             nxrt::mem::copy_to_guest(addr, &interval_override, sizeof interval)) interval = interval_override;
     }

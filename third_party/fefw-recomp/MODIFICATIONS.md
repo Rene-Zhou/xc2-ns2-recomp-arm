@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Make `GraphicsKey` padding before `tess[]` explicit and zero-initialized so value-initialized keys match persisted prewarm records across stack frames.
+
 - 2026-12-08: Keep 3D color targets synchronous on first use and wait for device idle again after joining the NVN worker thread at backend shutdown.
 
 - 2026-12-08: Let required draws claim queued whole pipelines and take over a failed recorded build's live-shader retry. Render cube faces and array layers on first use. Age captured mirror pages from their last bind, keep evicted pages cold through CPU refills, and check the sweep budget every 64 pages. Read the vsync interval under the shared mapping lock and document POSIX guest-context sampling.

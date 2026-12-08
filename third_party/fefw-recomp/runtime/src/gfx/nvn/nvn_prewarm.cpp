@@ -55,6 +55,8 @@ static_assert(offsetof(GraphicsKey, stage) == 0, "the shader pointers come first
 static_assert(offsetof(GraphicsKey, color_format) == kStageBytes, "the plain key bytes follow the shader pointers");
 static_assert(offsetof(GraphicsKey, tess) == ((offsetof(GraphicsKey, single_mip_lod) + 1 + alignof(void*) - 1) & ~(alignof(void*) - 1)),
               "volume_layer occupies former zeroed padding in keys2 files");
+static_assert(offsetof(GraphicsKey, reserved_pad) + sizeof(GraphicsKey::reserved_pad) == offsetof(GraphicsKey, tess),
+              "GraphicsKey has no implicit padding before tess[]");
 constexpr size_t kMaxRecords = 400000;
 
 struct Rec {
