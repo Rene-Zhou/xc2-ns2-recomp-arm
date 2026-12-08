@@ -1,0 +1,10 @@
+# Hook sites for the synthetic plan_b_isa guest (xc2/tests/lift/plan_b_isa.S), not for a game module.
+#
+# plan_b_isa.S page-aligns the start of .text, so these addresses only move when the hook functions at its start
+# change. plan_b_isa_test reads this file and checks every address against the symbol named in its comment.
+
+entryhook 7100011000   # pb_hook_entry_target
+midhook   710001105c   # pb_hook_mid_site
+midhook   7100011078   # pb_hook_flags_site
+inline    71000110b4   # pb_hook_inline_site
+inline    71000110e0   # pb_hook_inline_flags_site

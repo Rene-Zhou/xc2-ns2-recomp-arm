@@ -23,6 +23,30 @@ enable_testing()
 add_test(NAME lifted_guest COMMAND run_lifted_guest "${guest}")
 set_tests_properties(lifted_guest PROPERTIES TIMEOUT 15)
 
+# Plan B hardware oracle: plan_b_isa.S is lifted from a static ELF (with the hook sites of plan_b_sites.txt) and, on
+# AArch64 hosts, also assembled into the test itself so every lifted result is compared with the host CPU's.
+set(plan_b_elf "${CMAKE_CURRENT_BINARY_DIR}/plan_b_isa.elf")
+add_custom_command(OUTPUT "${plan_b_elf}"
+    COMMAND "${NX_PYTHON}" -m ziglang cc -target aarch64-freestanding-none -nostdlib
+            -Wl,--image-base=0x7100000000 -Wl,-e,pb_hook_entry_target
+            "${CMAKE_CURRENT_SOURCE_DIR}/plan_b_isa.S" -o "${plan_b_elf}"
+    DEPENDS plan_b_isa.S VERBATIM)
+nxrecomp_add_module(lifted_plan_b_isa INPUT "${plan_b_elf}" NAME planb KIND static_elf SHARDS 1 JOBS 1
+    SITES "${CMAKE_CURRENT_SOURCE_DIR}/plan_b_sites.txt")
+xc2_configure_lifted_target(lifted_plan_b_isa)
+add_executable(plan_b_isa_test plan_b_isa_test.cpp)
+target_link_libraries(plan_b_isa_test PRIVATE lifted_plan_b_isa nxrt_loader)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(plan_b_isa_test PRIVATE atomic)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+    enable_language(ASM)
+    target_sources(plan_b_isa_test PRIVATE plan_b_isa.S)
+    target_compile_definitions(plan_b_isa_test PRIVATE PLANB_NATIVE_ORACLE)
+endif()
+add_test(NAME plan_b_isa COMMAND plan_b_isa_test "${plan_b_elf}" "${CMAKE_CURRENT_SOURCE_DIR}/plan_b_sites.txt")
+set_tests_properties(plan_b_isa PROPERTIES TIMEOUT 120)
+
 add_executable(nxrt_heap_backing_test heap_backing.cpp)
 target_link_libraries(nxrt_heap_backing_test PRIVATE nxrt_memory)
 add_test(NAME heap_backing COMMAND nxrt_heap_backing_test)
