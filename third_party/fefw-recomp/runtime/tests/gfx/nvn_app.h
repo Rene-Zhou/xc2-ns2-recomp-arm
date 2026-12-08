@@ -398,6 +398,9 @@ public:
     void shutdown() {
         if (!dev) return;
         if (queue && ok) api.nvnQueueFinish(queue.get());
+        // Drop these GPU address ranges before a later test can map new backing at the same addresses.
+        for (auto* p : {pool_main.get(), pool_cmd.get(), pool_desc.get()})
+            if (p) api.nvnMemoryPoolFinalize(p->obj.get());
         nxrt::nvn::shutdown_backend();
         rend.reset();
         dev.reset();

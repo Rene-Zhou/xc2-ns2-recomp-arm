@@ -864,7 +864,7 @@ struct Mirror {
     mem::ww::Region* ww = nullptr;      // the CPU's writes to the pool's pages
     uint64_t npages = 0;
     std::vector<uint64_t> want;         // bitmap: a draw wanted the page while it was not valid
-    std::vector<uint32_t> copied_at;    // present count of the last copy (0: never)
+    std::vector<uint32_t> copied_at;    // present of last regular copy or first capture fill (0: untracked)
     std::vector<uint32_t> capture_used_at; // most recent binding of each capture page
     std::vector<uint64_t> used;         // bitmap: a draw read the page from the copy since it was copied
     std::vector<uint8_t> score;         // copies in a row that the CPU overwrote before any draw read them
@@ -1198,7 +1198,7 @@ bool copyable(const Mirror& m, uint64_t i, uint32_t now) {
     return bit_get(m.want, i) && !page_valid(m, i) && !new_get(m, i) && m.hot_until[static_cast<size_t>(i)] <= now && !mem::ww::page_banned(m.ww, i);
 }
 
-// [nvn] mirror_valid_s (default 60; 0 = off): how long a page may stay valid without being copied again.
+// [nvn] mirror_valid_s (default 60; 0 = off): age since the last capture bind or regular mirror copy.
 //
 // A valid page is armed, so every write-watch poll walks it. Nothing ever released one: the pages the game uploads once (textures,
 // meshes, static buffers) stay armed for the whole session, and in a long one the poll grew from 0.7 ms to 11-15 ms a frame while the
@@ -1239,12 +1239,12 @@ void sweep_stale_pages(uint32_t now) {
             ++finished;
             continue;
         }
-        if (scanned && std::chrono::steady_clock::now() - t0 >= std::chrono::nanoseconds(kSweepBudgetNs)) break;
+        if (scanned && (scanned % 64) == 0 && std::chrono::steady_clock::now() - t0 >= std::chrono::nanoseconds(kSweepBudgetNs)) break;
         const uint64_t p = page++;
         ++scanned;
-        const uint32_t c = m.copied_at[static_cast<size_t>(p)];
-        if (!c || now - c <= age) continue;
-        if (capture && (now - m.capture_used_at[p] <= age || m.gpu_wr[p] > done)) continue;
+        if (!m.copied_at[p]) continue;
+        const uint32_t last_use = capture ? m.capture_used_at[p] : m.copied_at[p];
+        if (now - last_use <= age || (capture && m.gpu_wr[p] > done)) continue;
         ++old;
         if (!(capture ? cap_valid(m, p, 1) : page_valid(m, p))) continue;
         ++valid;
@@ -1973,10 +1973,17 @@ void mirror_capture_begin(Frame& f) {
             if (r.m != last) { last = r.m; alive = mirror_alive(r.m, r.id) && mirror_has_any_chunk(*r.m); if (alive) excl_for(r.m, cap->done, excl); }
             if (!alive) continue;
             const uint64_t p0 = r.lo / kPageBytes, p1 = std::min<uint64_t>((r.hi + kPageBytes - 1) / kPageBytes, r.m->npages);
-            std::fill_n(r.m->copied_at.begin() + p0, p1 - p0, cpu_stamp);
             if (track_cpu_wr) std::fill_n(r.m->cpu_wr_at.begin() + p0, p1 - p0, cpu_stamp);
-            cap_put(uploads, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
-            g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
+            // An earlier submission may have swept pages after this run was captured.
+            for (uint64_t p = p0; p < p1;) {
+                while (p < p1 && !r.m->copied_at[p]) ++p;
+                const uint64_t first = p;
+                while (p < p1 && r.m->copied_at[p]) ++p;
+                if (first == p) break;
+                const uint64_t lo = first * kPageBytes, hi = p * kPageBytes;
+                cap_put(uploads, *r.m, r.a->buf.buffer, r.src + (lo - r.lo), lo, hi, excl);
+                g_cap_poll += static_cast<int64_t>(hi - lo);
+            }
         }
         for (const auto& l : cap->lost)
             if (mirror_alive(l.first, l.first->cap_id)) mem::ww::release_written(l.first->ww, l.second);
@@ -2019,7 +2026,6 @@ void mirror_capture_begin(Frame& f) {
                 continue;
             }
             std::memcpy(u.ptr, vamm ? m.pg->base + lo : captured, bytes);
-            std::fill_n(m.copied_at.begin() + first, count, cpu_stamp);
             if (track_cpu_wr) std::fill_n(m.cpu_wr_at.begin() + first, count, cpu_stamp);
             g_cap_poll += static_cast<int64_t>(bytes);
             cap_put(uploads, m, u.buffer, u.offset, lo, lo + bytes, excl);

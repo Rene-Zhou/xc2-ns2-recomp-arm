@@ -1678,6 +1678,8 @@ void tear_down() {
             gp->last_window = nullptr;
         }
         wait_serial_blocking(gp->submitted);
+        // Standalone presents use renderer fences and can still be reading window textures after the last guest serial.
+        gp->dev->wait_idle();
         retire();
         replay_shutdown();
         tex_shutdown();
@@ -1702,7 +1704,6 @@ void tear_down() {
     if (gp->th.joinable()) gp->th.join();
     frame_csv_close();
     gfx::Device& d = *gp->dev;
-    vkDeviceWaitIdle(d.device());
     for (Slot& s : gp->slots) {
         for (auto& b : s.upload_overflow) d.destroy_buffer(b);
         s.upload_overflow.clear();

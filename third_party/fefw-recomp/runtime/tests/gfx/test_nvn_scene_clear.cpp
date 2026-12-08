@@ -71,8 +71,8 @@ NXTEST(frame_csv_flush_preserves_final_present) {
     }
     CHECK(!std::getline(csv, row));
     csv.close();
+    nxrt::nvn::shutdown_backend();  // include destruction of the last present's resources in the validation check
     CHECK_EQ(app.validation().errors, 0ull);
-    app.shutdown();
     nxrt::config_set("nvn", "frame_csv", "");
     std::filesystem::remove(path);
 }

@@ -356,19 +356,20 @@ bool capture_sweep() {
         return gpu::resolve_read(pool.gpu_base + index * page, page, gpu::kReadVertex).snapped;
     };
     auto valid = [&](size_t index) { return gpu::mirror_span(pool.gpu_base + index * page, page).valid; };
-    for (uint32_t present : {0, 50, 70, 71}) {
+    for (uint32_t present : {0, 20, 40, 50, 70, 71}) {
         gpu::run_frame_sync([&](gpu::Frame& f) {
             gpu::counters().presents.store(present);
+            if (present) ++pool.base[2 * page];  // CPU rewrites before every poll, with no draw rebinding this page
             gpu::mirror_begin_submit(f, true);
             if (present == 0) {
                 ok &= bind(0) && bind(1) && bind(2);
                 ok &= gpu::mirror_capture_bind(pool.gpu_base + 3 * page, page, false, true).snapped;
-            } else if (present == 50) {
-                ok &= bind(1);        // still in use
-                ++pool.base[2 * page]; // re-filled from the CPU at the next submit
+            } else if (present < 70) {
+                ok &= valid(2);                  // CPU refills still work while the initial bind is recent
+                if (present == 50) ok &= bind(1);
             } else {
-                ok &= !valid(0) && valid(1) && valid(2) && valid(3);
-                if (present == 71) ok &= bind(0) && valid(0);
+                ok &= !valid(0) && valid(1) && !valid(2) && valid(3);
+                if (present == 71) ok &= bind(0) && valid(0) && bind(2) && valid(2);
             }
             gpu::mirror_capture_end(f.cb);
             gpu::mirror_end_submit();

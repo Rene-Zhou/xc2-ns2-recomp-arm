@@ -119,7 +119,7 @@ struct GraphicsKey {
     uint64_t hash() const;
 };
 
-// Consult replay's draw policy only on a miss or a pending whole build. Required draws wait for an already requested build.
+// Consult replay's draw policy only on a miss or a pending whole build. Required draws take over queued work.
 using MayDeferDraw = bool (*)(const GraphicsKey&, uint32_t count);
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count = 0, MayDeferDraw may_defer = nullptr);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
@@ -166,6 +166,7 @@ size_t prewarm_program(const ShaderInfo* const stages[6]);                // a p
 // *later can then be the whole pipeline that will replace a GPL link. defer_layout is supplied only for deferrable draws.
 bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later,
                   const ProgLayout* defer_layout = nullptr);
+bool prewarm_claim_draw(PipeUpgrade& up);  // true: the required draw owns the build; false: its result is ready or in flight
 void prewarm_shutdown();                                                  // stops the workers (before the device is torn down)
 void prewarm_hot_disable();                                               // [nvn] spv_hot: the key file's pipelines were made from words that changed
 struct PrewarmStats {
@@ -217,12 +218,14 @@ void pool_sets_shutdown();                       // device idle
 // state (the shaders of a program and three raster flags), so they are compiled by background threads when the game sets a program's
 // shaders, long before the draw whose blend state and formats are only known then. The draw links the parts.
 bool gpl_active();                                                   // enabled and supported (first call reads the settings)
-// The optimised pipeline that replaces a linked one: made by a background thread, taken by the draw side on a later lookup (state 1 = ready;
-// pipe may be null when the build failed). The linked pipeline stays in use until then.
+// A whole pipeline for a deferred draw or an upgrade to a linked pipeline (state 1 = ready, null pipe = failed).
+struct PrewarmJob;
 struct PipeUpgrade {
     ~PipeUpgrade();    // destroys a completed pipeline that the render thread never took
+    void publish(VkPipeline result);
     std::atomic<int> state{0};
     VkPipeline pipe = VK_NULL_HANDLE;
+    std::weak_ptr<PrewarmJob> draw_job;  // only for a deferred whole build
 };
 // null: not possible for this key, build it whole. *up (when given) gets the upgrade the linked pipeline will be replaced by (null: none queued).
 VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up = nullptr, bool* pending = nullptr);

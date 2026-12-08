@@ -34,6 +34,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -67,32 +68,36 @@ struct Rec {
 struct DrawBuild {
     GraphicsKey key;
     const ProgLayout* layout;
+    bool retry_at_draw = false;  // a required draw is waiting for the recorded build it adopted
 };
 
-// One recorded key being built ahead. Guarded by g_mu.
-struct Job {
+}  // namespace
+
+// One recorded key or live draw build. Guarded by g_mu.
+struct PrewarmJob {
     Rec rec{};
     uint64_t digest = 0;
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
     bool in_queue = false, promoted = false;
     VkPipeline pipe = VK_NULL_HANDLE;
-    std::unique_ptr<DrawBuild> draw;
-    std::shared_ptr<PipeUpgrade> up;        // a draw linked the key from parts meanwhile: the whole pipeline goes here and replaces that one
+    std::unique_ptr<DrawBuild> draw;        // pending live stages; the builder takes ownership when it starts
+    std::shared_ptr<PipeUpgrade> up;        // delivers the result to a deferred draw or upgrades a pipeline linked from parts
 };
 
+namespace {
 std::mutex g_mu;
 std::condition_variable g_cv;
 bool g_inited = false, g_enabled = true, g_stop = false;
 bool g_async = false, g_async_with_gpl = false;
 std::string g_path;
 std::vector<Rec> g_recs;
-std::vector<std::shared_ptr<Job>> g_rec_jobs;                // by index in g_recs (null: recorded this session, built at its draw)
+std::vector<std::shared_ptr<PrewarmJob>> g_rec_jobs;          // by index in g_recs (null: recorded this session, built at its draw)
 // Programs of one stage each (Pokopia binds a vertex program and a fragment program separately): a record is found by any of its stages.
 std::unordered_multimap<uint64_t, size_t> g_by_any;          // any stage's hash -> index in g_recs
 std::unordered_set<uint64_t> g_digests;                      // recorded keys
-std::deque<std::shared_ptr<Job>> g_queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
-std::deque<std::shared_ptr<Job>> g_draw_queue;               // FIFO ahead of speculative key-file builds
-std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
+std::deque<std::shared_ptr<PrewarmJob>> g_queue;              // a job can sit in it twice (moved ahead): the second visit skips it
+std::deque<std::shared_ptr<PrewarmJob>> g_draw_queue;         // FIFO ahead of speculative key-file builds
+std::unordered_map<uint64_t, std::vector<std::shared_ptr<PrewarmJob>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
 std::vector<std::thread> g_workers;
 std::thread g_saver;
 PrewarmStats g_stats;
@@ -160,7 +165,7 @@ void queue_parts(const Rec& r, bool front) {
     gpl_prebuild([r](GraphicsKey& k, const ProgLayout*& pl) { return stub_key(r, k, pl); }, front);
 }
 
-void erase_job_locked(const std::shared_ptr<Job>& j) {
+void erase_job_locked(const std::shared_ptr<PrewarmJob>& j) {
     auto it = g_jobs.find(j->digest);
     if (it == g_jobs.end()) return;
     auto& vec = it->second;
@@ -214,8 +219,8 @@ void worker_main() {
     log_set_thread_name("nvn-prewarm");
     set_compile_thread_priority();
     for (;;) {
-        std::shared_ptr<Job> j;
-        const DrawBuild* draw;
+        std::shared_ptr<PrewarmJob> j;
+        std::unique_ptr<DrawBuild> draw;
         {
             std::unique_lock<std::mutex> lk(g_mu);
             g_cv.wait(lk, [] { return g_stop || !g_draw_queue.empty() || !g_queue.empty(); });
@@ -225,7 +230,7 @@ void worker_main() {
             queue.pop_front();
             if (j->state != 0) continue;       // built already (it was moved ahead) or a draw took it over
             j->state = 1;
-            draw = j->draw.get();
+            draw = std::move(j->draw);
         }
         VkPipeline p = VK_NULL_HANDLE;
         {
@@ -239,8 +244,13 @@ void worker_main() {
             std::lock_guard<std::mutex> lk(g_mu);
             if (!p && !draw && j->draw && !g_stop) {
                 // A draw adopted an in-flight record whose stand-in shaders failed. Try its live stages exactly once.
-                j->state = 0;
-                g_draw_queue.push_front(j);
+                if (j->draw->retry_at_draw) {
+                    j->state = 3;
+                    g_cv.notify_all();
+                } else {
+                    j->state = 0;
+                    g_draw_queue.push_front(j);
+                }
                 continue;
             }
             j->state = 2;
@@ -250,14 +260,12 @@ void worker_main() {
                         draw->key.stage[0] ? draw->key.stage[0]->hash.c_str() : "-", draw->key.stage[1] ? draw->key.stage[1]->hash.c_str() : "-",
                         static_cast<unsigned long long>(draw->key.hash()));
             if (j->up) {
-                j->up->pipe = p;
-                j->up->state.store(1, std::memory_order_release);
-                j->up->state.notify_all();
+                j->up->publish(p);
                 j->up.reset();
             } else {
                 j->pipe = p;
             }
-            j->draw.reset();
+            j->draw.reset();  // discard an unused live fallback when a recorded build finishes
         }
         g_cv.notify_all();
     }
@@ -357,7 +365,7 @@ bool prewarm_init() {
         const bool boot = config_get_bool("nvn", "prewarm_boot", true);
         g_rec_jobs.resize(g_recs.size());
         for (size_t i = 0; i < g_recs.size(); ++i) {
-            auto j = std::make_shared<Job>();
+            auto j = std::make_shared<PrewarmJob>();
             j->rec = g_recs[i];
             j->digest = digest_of(j->rec);
             g_rec_jobs[i] = j;
@@ -418,7 +426,7 @@ size_t prewarm_program(const ShaderInfo* const stages[6]) {
             if (!stages[i]) continue;
             auto range = g_by_any.equal_range(parse_hash(stages[i]->hash));
             for (auto it = range.first; it != range.second; ++it) {
-                const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
+                const std::shared_ptr<PrewarmJob>& j = g_rec_jobs[it->second];
                 if (!j || j->state != 0 || j->promoted) continue;
                 j->promoted = true;
                 if (!j->in_queue) {
@@ -444,16 +452,17 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
     const uint64_t digest = recordable ? digest_of(want) : 0;
     std::unique_lock<std::mutex> lk(g_mu);
     if (!g_enabled || g_stop) return false;
-    std::shared_ptr<Job> j;
+    std::shared_ptr<PrewarmJob> j;
     if (auto it = g_jobs.find(digest); recordable && it != g_jobs.end()) {
         for (const auto& e : it->second)
             if (std::memcmp(&e->rec, &want, sizeof want) == 0) { j = e; break; }
     }
     if (defer_layout && later && !(j && j->state == 2 && j->pipe)) {
         if (j) erase_job_locked(j);
-        if (!j || j->state == 2) j = std::make_shared<Job>();
+        if (!j || j->state == 2) j = std::make_shared<PrewarmJob>();
         j->draw = std::make_unique<DrawBuild>(key, defer_layout);
         j->up = std::make_shared<PipeUpgrade>();
+        j->up->draw_job = j;
         *later = j->up;
         if (j->state == 0) {
             if (!j->in_queue) ++g_stats.queued;
@@ -507,6 +516,28 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
     }
 }
 
+bool prewarm_claim_draw(PipeUpgrade& up) {
+    std::unique_lock lk(g_mu);
+    const auto j = up.draw_job.lock();
+    if (!j || !j->draw || g_stop) return false;  // finished, compiling the live stages, or shutting down
+
+    if (j->state == 1) {
+        // A recorded build was already running when the draw supplied live stages.
+        // Reserve its retry here so a failed stand-in cannot send this draw back to the queue.
+        j->draw->retry_at_draw = true;
+        ++g_stats.waited;
+        const auto start = std::chrono::steady_clock::now();
+        g_cv.wait(lk, [&] { return j->state != 1; });
+        g_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (j->state == 2) return false;  // the worker published the recorded result or shutdown cancellation
+    }
+    j->state = 3;  // workers skip every queued reference, including a promoted record
+    j->draw.reset();
+    j->up.reset();
+    ++g_stats.claimed;
+    return true;
+}
+
 // [nvn] spv_hot: the words a shader was built with changed under the running game, so the pipelines of the key file (and the parts built
 // ahead from stand-in shaders) were made from words that no longer exist. None of them is taken this run: the draws build what they need
 // from the files as they are now.
@@ -526,8 +557,11 @@ void prewarm_shutdown() {
         saver = std::move(g_saver);
         g_queue.clear();
         for (auto& j : g_draw_queue) {
-            j->up->state.store(1, std::memory_order_release);
-            j->up->state.notify_all();
+            if (j->state != 0) continue;  // the render thread or a worker owns the result
+            j->state = 2;
+            j->up->publish(VK_NULL_HANDLE);
+            j->up.reset();
+            j->draw.reset();
         }
         g_draw_queue.clear();
     }

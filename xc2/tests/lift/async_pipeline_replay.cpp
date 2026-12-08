@@ -35,9 +35,9 @@ NXTEST(scene_draws_resume_and_required_draws_render_on_first_use) {
 
     auto& api = app.api;
     auto* c = cmd->obj.get();
-    auto draw = [&](const NVNtexture* target, int count, int mask, uint32_t expected) {
+    auto draw = [&](const NVNtexture* target, int count, int mask, uint32_t expected, const NVNtextureView* view = nullptr) {
         api.nvnCommandBufferBeginRecording(c);
-        api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
+        api.nvnCommandBufferSetRenderTargets(c, 1, &target, view ? &view : nullptr, nullptr, nullptr);
         api.nvnCommandBufferSetViewport(c, 0, 0, side, side);
         api.nvnCommandBufferSetScissor(c, 0, 0, side, side);
         constexpr float black[4] = {0,0,0,1};
@@ -51,7 +51,7 @@ NXTEST(scene_draws_resume_and_required_draws_render_on_first_use) {
             api.nvnCommandBufferDrawElements(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_BYTE, count, ib.address);
         }
         NVNcopyRegion area{0,0,0,side,side,1};
-        api.nvnCommandBufferCopyTextureToBuffer(c, target, nullptr, &area, rb.address, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToBuffer(c, target, view, &area, rb.address, NVN_COPY_FLAGS_NONE);
         app.end_and_submit(*cmd);
         app.finish();
         const auto* pixels = reinterpret_cast<const uint32_t*>(rb.ptr);
@@ -73,6 +73,29 @@ NXTEST(scene_draws_resume_and_required_draws_render_on_first_use) {
     const int next = app.acquire();
     REQUIRE(next >= 0);
     draw(app.window_textures[next]->obj.get(), 9, 2, 0xff00ff00); // a new display key also renders immediately
+
+    // Each layer uses a cold pipeline key and the same draw count as the skippable 2D scene.
+    struct LayerCase { NVNtextureTarget target; int layers, mask; uint32_t expected; };
+    constexpr LayerCase cases[] = {{NVN_TEXTURE_TARGET_CUBEMAP, 6, 3, 0xff00ffff},
+                                   {NVN_TEXTURE_TARGET_2D_ARRAY, 2, 4, 0xffff0000},
+                                   {NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 12, 5, 0xffff00ff}};
+    for (const auto& layer : cases) {
+        NVNtextureBuilder b{};
+        api.nvnTextureBuilderSetDevice(&b, app.device.get());
+        api.nvnTextureBuilderSetDefaults(&b);
+        api.nvnTextureBuilderSetTarget(&b, layer.target);
+        api.nvnTextureBuilderSetSize3D(&b, side, side, layer.layers);
+        api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+        const auto offset = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+        api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), offset);
+        NVNtexture tex{};
+        REQUIRE(api.nvnTextureInitialize(&tex, &b));
+        NVNtextureView view{};
+        api.nvnTextureViewSetDefaults(&view);
+        api.nvnTextureViewSetLayers(&view, 1, 1);
+        draw(&tex, 9, layer.mask, layer.expected, &view);
+        api.nvnTextureFinalize(&tex);
+    }
     CHECK(gpu::prewarm_stats().requested_at_draw == 1);
     CHECK(gpu::counters().whole_pipeline_draws_deferred == 1);
     CHECK_EQ(app.validation().errors, 0ull);

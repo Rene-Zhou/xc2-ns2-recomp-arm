@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <semaphore>
 #include <string>
@@ -110,6 +111,49 @@ struct Scene {
     }
 };
 
+void queued_preemption(Scene& scene) {
+    block_next = true;
+    CHECK(!scene.lookup(2));
+    CHECK(entered.try_acquire_for(10s));  // the only worker is inside Job 1's driver call
+    CHECK(!scene.lookup(3));              // Job 2 is queued by a skippable draw
+    const auto pipe = scene.lookup(3, false);
+    CHECK(pipe && scene.lookup(3) == pipe);
+    CHECK(on_render == 2 && on_worker == 1);
+
+    // A claimed build that fails is terminal for both draw policies.
+    CHECK(!scene.lookup(4));
+    fail_pipeline = true;
+    CHECK(!scene.lookup(4, false) && !scene.lookup(4) && !scene.lookup(4, false));
+    CHECK(gpu::prewarm_stats().claimed == 2);
+    CHECK(gpu::pipelines_built_at_draw() == 2); // initial pipeline and Job 2
+
+    CHECK(!scene.lookup(5));              // the worker must pass both claimed queue entries to reach this one
+    resume.release();
+    await([] { return gpu::prewarm_stats().built == 2; });
+    CHECK(scene.lookup(2) && scene.lookup(5) && scene.lookup(3) == pipe);
+    CHECK(on_worker == 2 && on_render == 3 && made == 4);
+}
+
+void adopted_retry(Scene& scene, nxrt::gfx::Device& dev) {
+    // The first session recorded a single key. Let a worker begin its stand-in build in the second session.
+    gpu::shutdown_for_test();
+    CHECK(made == destroyed);
+    nxrt::config_set("nvn", "prewarm_boot", "1");
+    CHECK(gpu::init_for_test(dev));
+    gpu::run_on_render_thread([] { render_thread = std::this_thread::get_id(); });
+    block_next = true;
+    CHECK(gpu::prewarm_init());
+    CHECK(entered.try_acquire_for(10s));
+    CHECK(!scene.lookup(1));  // a skippable draw adopts the worker's running record
+    auto required = std::async(std::launch::async, [&] { return scene.lookup(1, false); });
+    await([] { return gpu::prewarm_stats().waited == 1; });
+    fail_pipeline = true;
+    resume.release();
+    const auto pipe = required.get();
+    CHECK(pipe && scene.lookup(1) == pipe && gpu::prewarm_stats().claimed == 1);
+    CHECK(on_worker == 1 && on_render == 2);  // the required draw compiled the live retry
+}
+
 void async_builds(Scene& scene) {
     block_next = true;
     CHECK(!scene.lookup(2));
@@ -135,9 +179,11 @@ void async_builds(Scene& scene) {
     // Exercise failures in both module resolution and pipeline creation.
     fail_module = true;
     CHECK(!scene.lookup(4, true, true, true));
+    await([] { return gpu::prewarm_stats().failed == 1; });
     CHECK(!scene.lookup(4, false, true, true));
     fail_pipeline = true;
     CHECK(!scene.lookup(5));
+    await([] { return gpu::prewarm_stats().failed == 2; });
     CHECK(!scene.lookup(5, false));
     const auto deferred = gpu::counters().whole_pipeline_draws_deferred.load();
     for (int i = 0; i < 16; ++i) {
@@ -155,6 +201,9 @@ void async_builds(Scene& scene) {
     CHECK(!scene.lookup(7));
     CHECK(entered.try_acquire_for(10s));
     CHECK(!scene.lookup(8));
+    CHECK(!scene.lookup(9));
+    const auto claimed = scene.lookup(9, false);
+    CHECK(claimed);
     auto stop = std::async(std::launch::async, [] { gpu::prewarm_shutdown(); });
     await([] {
         for (const auto& [name, value] : nxrt::gauge_read_all())
@@ -162,6 +211,7 @@ void async_builds(Scene& scene) {
         return false;
     });
     CHECK(stop.wait_for(0ms) == std::future_status::timeout);
+    CHECK(!scene.lookup(8, false) && scene.lookup(9, false) == claimed);
     resume.release();
     stop.get();
     CHECK(on_worker == 5);
@@ -183,6 +233,17 @@ int main(int argc, char** argv) {
     nxrt::config_set("nvn", "gpl", "0");
 
     Scene scene;
+    if (mode == "adopted_retry") {
+        const auto shaders = std::filesystem::path(directory) / "spirv";
+        CHECK(std::filesystem::create_directory(shaders));
+        std::ofstream(shaders / "results.tsv") << "hash\tresources\n";
+        for (const auto* s : {&scene.vs, &scene.fs}) {
+            std::ofstream file(shaders / (s->hash + ".spv"), std::ios::binary);
+            CHECK(file.write(reinterpret_cast<const char*>(s->spirv.data()), s->spirv.size() * sizeof(uint32_t)));
+        }
+        nxrt::config_set("nvn", "shader_cache", shaders.c_str());
+        nxrt::config_set("nvn", "shader_order", "");
+    }
     nxrt::gfx::DeviceDesc desc{};
     desc.headless = desc.validation = true;
     std::string why;
@@ -199,7 +260,11 @@ int main(int argc, char** argv) {
 
     CHECK(scene.lookup(1, true, false)); // no presents yet
     CHECK(on_render == 1 && on_worker == 0);
-    if (async) {
+    if (mode == "preemption") {
+        queued_preemption(scene);
+    } else if (mode == "adopted_retry") {
+        adopted_retry(scene, *dev);
+    } else if (async) {
         async_builds(scene);
     } else {
         const auto pipe = scene.lookup(2);
@@ -213,8 +278,9 @@ int main(int argc, char** argv) {
         CHECK(gpu::init_for_test(*dev));
         gpu::run_on_render_thread([] { render_thread = std::this_thread::get_id(); });
         CHECK(!scene.lookup(2));
+        await([] { return gpu::prewarm_stats().built == 1; });
         CHECK(scene.lookup(2, false));
-        CHECK(gpu::prewarm_stats().loaded == 8 && gpu::prewarm_stats().requested_at_draw == 1);
+        CHECK(gpu::prewarm_stats().loaded == 9 && gpu::prewarm_stats().requested_at_draw == 1);
         CHECK(gpu::prewarm_stats().built == 1 && gpu::prewarm_stats().claimed == 0);
         gpu::shutdown_for_test();
         CHECK(made == destroyed);

@@ -1,5 +1,9 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Let required draws claim queued whole pipelines and take over a failed recorded build's live-shader retry. Render cube faces and array layers on first use. Age captured mirror pages from their last bind, keep evicted pages cold through CPU refills, and check the sweep budget every 64 pages. Read the vsync interval under the shared mapping lock and document POSIX guest-context sampling.
+
+- 2026-12-08: Wait for outstanding presents before destroying window textures at backend shutdown. Finalize the graphics test app's pools before reusing their address ranges.
+
 - 2026-12-08: Hash registered 4 KiB guest pages in place on Arm64 under a shared mapping lock. Shard large POSIX write-watch polls across persistent workers and preserve ordered dirty reports.
 
 - 2026-12-08: Compile missing whole scene pipelines on prewarm workers. Keep required draws synchronous and report deferred draws and failed builds.
