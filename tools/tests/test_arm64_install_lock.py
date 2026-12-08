@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -69,6 +70,26 @@ class InstallationLockTest(unittest.TestCase):
                 args = result.stdout.split()
                 self.assertEqual(args.count("--gfx"), 1)
                 self.assertEqual(args[args.index("--gfx") + 1], expected)
+
+    def test_metal_preparation_after_completed_shader_setup(self):
+        spec = importlib.util.spec_from_file_location("xc2_setup", SETUP)
+        setup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup)
+        args = [str(SETUP), "--prepare-cache", "--install", str(self.install)]
+        for platform, rc in (("darwin", 0), ("darwin", 2), ("linux", 0)):
+            with self.subTest(platform=platform, rc=rc), mock.patch.object(sys, "argv", args), \
+                 mock.patch.object(sys, "platform", platform), \
+                 mock.patch.object(setup, "step_shaders_package", return_value=True), \
+                 mock.patch.object(setup.Runner, "run", return_value=rc) as run:
+                self.assertEqual(setup.native_setup(), 0)
+                if platform == "linux":
+                    run.assert_not_called()
+                    continue
+                self.assertEqual(run.call_args.args[0][:2], [self.install.resolve() / "xc2_boot", "--warm-pipeline-cache"])
+                self.assertEqual(run.call_args.kwargs["cwd"], self.install.resolve())
+                status = json.loads((self.install / "setup/status.json").read_text())
+                self.assertEqual(status["state"], "done")
+                self.assertEqual("at launch" in status["note"], rc != 0)
 
     def test_installer_and_prefill_share_the_open_lock(self):
         spec = importlib.util.spec_from_file_location("xc2_setup", SETUP)

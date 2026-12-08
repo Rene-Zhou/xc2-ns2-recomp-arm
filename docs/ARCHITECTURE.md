@@ -13,7 +13,7 @@ POSIX / Arm64 Runtime (fefw-recomp: kernel, services, NVN/NVN2 → Vulkan) ─�
 
 ## 1. Static Recompilation (`nxrecomp`)
 
-The seven retail NSO modules are translated ahead of time to C++ by [nxrecomp](https://github.com/drakolordx7/nxrecomp) with Arm64 patches (`tools/lifter/patches/0003-native-arm64-build.patch`). The 3.0.1 ExeFS lifts with zero untranslated instructions (older development build numbers are documented in [LIFT-REPORT.md](reports/LIFT-REPORT.md)):
+The seven retail NSO modules are translated ahead of time to C++ by [nxrecomp](https://github.com/drakolordx7/nxrecomp) with the Arm64 patch series in [`tools/lifter/patches/`](../tools/lifter/patches) applied deterministically via [`tools/lifter/apply_patches.cmake`](../tools/lifter/apply_patches.cmake). The 3.0.1 ExeFS lifts with zero untranslated instructions (older development build numbers are documented in [LIFT-REPORT.md](reports/LIFT-REPORT.md)):
 
 | Module | Functions | Instructions | Untranslated |
 |---|---:|---:|---:|
@@ -24,6 +24,14 @@ The seven retail NSO modules are translated ahead of time to C++ by [nxrecomp](h
 | `subsdk2` | 9,970 | — | 0 |
 | `subsdk3` | 1,533 | — | 0 |
 | `rtld` | 46 | 2,408 | 0 |
+
+### Arm64 Native Codegen Pipeline (Plan B)
+
+Because upstream `nxrecomp` originally targeted cross-ISA AArch64-to-x86-64 translation (scalarized `V128` loops, x86 default-NaN branch guards, per-instruction `c->x[i]` / `c->x[31]` memory traffic, unconditional 4-flag `NZCV` materialization, and `main`-only inline indirect dispatch), unmodified `-O3` builds expanded the seven retail NSO modules by ~`4.98x` overall and up to ~`32x` in NEON-heavy functions. On **Apple Silicon (`macos-arm64`)** and **Linux Arm64 (`linux-arm64`)**, the Arm64 Plan B pipeline adapts the C++ lifter and dispatch layer natively to AArch64 hosts while preserving the `void(Ctx*)` external runtime/hook/exception ABI:
+
+1. **Native AArch64 NEON & Hardware FP Lowering (`0004-arm64-native-simd-fp.patch`)**: Maps `V128` vector arithmetic, fused multiply-add, `FMAX`/`FMIN`/`FMAXNM`/`FMINNM`, reciprocal/rsqrt estimates (`FRECPE`/`FRSQRTE`/`FRECPS`/`FRSQRTS`), FP16 conversions, `RBIT`, and `CRC32` directly to `<arm_neon.h>` and AArch64 hardware intrinsics under `#ifdef __aarch64__`, bypassing x86-specific software NaN branching and lookup tables.
+2. **Intra-Function Register Localization & Dead-Flag Elimination (`0005-arm64-reg-local-flags.patch`)**: Caches referenced scalar registers and guest `SP` (`x[0..31]`) in unaddressed C++ SSA local variables across basic blocks—eliminating pointer-aliasing reloads across guest memory stores and synchronizing with `Ctx` only at call, hook, landing-pad, and return boundaries—and fuses dead-flag compare/branch or conditional-select pairs (`CMP`/`SUBS`/`ADDS`/`ANDS` into `B.cond`/`CSEL`) without materializing dead `c->n/z/c/v` fields.
+3. **Multi-Range Inline Indirect Dispatch & Bounded Sharding ([`flat_dispatch.h`](../third_party/fefw-recomp/runtime/include/nxrt/flat_dispatch.h), [`Xc2Lifter.cmake`](../xc2/recomp/cmake/Xc2Lifter.cmake))**: Extends lifted `BLR` call sites to inline module-aware flat-table lookups (`main` at `0x7100000000` and `sdk` at `0x7500000000`) plus lock-free HLE fast-table dispatch (`0x7400000000` / `mem::kHleBase`, covering ~20,000+ NVN command calls per frame) so each call site retains an independent host indirect branch predictor entry, paired with bounded translation-unit sharding and optional ThinLTO (`XC2_LIFT_LTO`).
 
 Game-specific hook addresses (`xc2/sites/`), POSIX startup/HLE glue ([`xc2/src/xc2_boot_posix.cpp`](../xc2/src/xc2_boot_posix.cpp), `xc2/src/xc2_sdk_boot.h`), Opus/audio shims, and CMake build rules ([`xc2/recomp/`](../xc2/recomp/CMakeLists.txt)) link these static libraries into the native `xc2_boot` binary.
 

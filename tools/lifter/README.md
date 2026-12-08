@@ -15,9 +15,13 @@ pwsh -File tools/lifter/apply-patches.ps1 -Check   # report only; exit 1 if some
 
 | patch | what |
 |---|---|
-| `0001-retail-301-instructions` | the retail 3.0.1 program uses instruction families the dev build does not: ARMv8.3 pointer authentication and MTE (as no-ops, pointers stay plain pointers), the ARMv8.1 `LDAPR` acquire loads (2,559 in main, 2,734 in sdk), and half-precision SIMD lanes. Also wraps two CFI values to the widths of `NxCfiRow`, which the parser hands over out of range and which failed to compile. |
-| `0002-xc2ns2-game-profile` | `recomp/games/xc2ns2/`: the module table, bases and per-game settings the lifter needs for this title. |
-| `0003-native-arm64-build` | Selects the host Python interpreter on Linux and macOS and applies the x86-64 atomic instruction flag only to x86-64 builds. The [shared lift build](../../xc2/recomp/cmake/Xc2Lifter.cmake) applies this patch to the pinned archive. |
+| `0001-retail-301-instructions` | the retail 3.0.1 program uses instruction families the dev build does not: ARMv8.3 pointer authentication and MTE (as no-ops, pointers stay plain pointers), the ARMv8.1 `LDAPR` acquire loads (2,559 in main, 2,734 in sdk), and half-precision SIMD lanes. Also wraps two CFI values to the widths of `NxCfiRow`, which the parser hands over out of range and which failed to compile. *(Baked into the pinned archive.)* |
+| `0002-xc2ns2-game-profile` | `recomp/games/xc2ns2/`: the module table, bases and per-game settings the lifter needs for this title. *(Baked into the pinned archive.)* |
+| `0003-native-arm64-build` | Selects the host Python interpreter on Linux and macOS and applies the x86-64 atomic instruction flag only to x86-64 builds. |
+| `0004-arm64-native-simd-fp` | *(Plan B · Track B1)* Native `#ifdef __aarch64__` `<arm_neon.h>` SIMD and hardware AArch64 floating-point / reciprocal-estimate / bit-manipulation intrinsics in `recomp/include/nxrecomp/`, bypassing x86-oriented scalar loops and software NaN branches on Arm64 hosts. |
+| `0005-arm64-reg-local-flags` | *(Plan B · Track B2)* Intra-function scalar register & guest `SP` SSA localization (eliminating `Ctx*` pointer-aliasing reloads across guest memory stores) and CFG-based `NZCV` dead-flag elimination in `recomp/nxrecomp/`. |
+
+On Apple Silicon and Linux Arm64, [`apply_patches.cmake`](apply_patches.cmake) (invoked automatically by the [shared lift build](../../xc2/recomp/cmake/Xc2Lifter.cmake)) applies every `0003+` patch in lexical order and tracks SHA-256 stamps in `.nxrecomp_patches/` so iterative CMake reconfigures stay idempotent.
 
 ## What is NOT a patch
 

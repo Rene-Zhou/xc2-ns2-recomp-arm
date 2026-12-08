@@ -26,14 +26,19 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 
-// The flat table of the main module's functions, under C names: one entry per 4-byte guest slot of [kMainBase, kMainBase +
-// kFlatSpan), the function as an offset from nx_fn_flat_host (0: not a registered function). Generated code built with a cxx.h that
-// has nx_call_indirect reads it at the call site (a range test and a load), so every site has its own indirect branch; anything else
-// goes through call_indirect. nx_fn_flat_n stays 0 until the table exists.
+// Lifted call sites read these tables directly. Main and SDK store offsets from
+// the same host image base. HLE stores only handlers that can run without a name.
+namespace {
+constexpr size_t kMaxThunks = nxrt::mem::kHleSize / 16;
+}
 extern "C" {
 uint32_t* nx_fn_flat = nullptr;
 uint64_t nx_fn_flat_n = 0;
 uintptr_t nx_fn_flat_host = 0;
+uint32_t* nx_sdk_flat = nullptr;
+uint64_t nx_sdk_flat_n = 0;
+nxrt::FlatGuestFn nx_hle_fast_table[kMaxThunks]{};
+uint64_t nx_hle_fast_n = 0;
 }
 
 namespace nxrt {
@@ -73,10 +78,9 @@ thread_local uint32_t t_fn_epoch = 0;
 constexpr uint64_t kFlatSpan = 0x4000000;
 constexpr uint64_t kSdkBase = 0x7500000000ull;
 constexpr uint64_t kSdkSpan = 0x2000000;   // 32 MiB guest code span -> 32 MiB sparse VM (~180 KiB touched)
-std::atomic<uint32_t*> g_sdk_flat{nullptr};
 
 static_assert(kFlatMainBase == mem::kMainBase);
-inline uint64_t sdk_flat_index(uint64_t a) { return std::rotr(a - kSdkBase, 2); }
+static_assert(kFlatSdkBase == kSdkBase && kSdkBase == mem::kSdkBase);
 
 void* allocate_flat(size_t bytes) {
 #ifdef _WIN32
@@ -86,37 +90,37 @@ void* allocate_flat(size_t bytes) {
 #endif
 }
 
-void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
-    if (!nx_fn_flat) {
-        void* p = allocate_flat(kFlatSpan);
-        if (!p) return;
+// Both table pointers and the shared base stay valid for the process lifetime.
+void flat_put_at(uint64_t index, GuestFn fn, uint32_t*& table, uint64_t& count, uint64_t span) {
+    if (!table) {
+        if (!fn) return;
+        if (!nx_fn_flat && !nx_sdk_flat) {
 #ifdef _WIN32
-        nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 #else
-        Dl_info info{};
-        if (dladdr(reinterpret_cast<const void*>(fn), &info)) nx_fn_flat_host = reinterpret_cast<uintptr_t>(info.dli_fbase);
+            Dl_info info{};
+            if (!dladdr(reinterpret_cast<const void*>(fn), &info)) return;
+            nx_fn_flat_host = reinterpret_cast<uintptr_t>(info.dli_fbase);
 #endif
-        nx_fn_flat = static_cast<uint32_t*>(p);
-        std::atomic_ref<uint64_t>(nx_fn_flat_n).store(kFlatSpan / 4, std::memory_order_release);
+        }
+        table = static_cast<uint32_t*>(allocate_flat(span));
+        if (!table) return;
     }
     const uintptr_t h = reinterpret_cast<uintptr_t>(fn);
     const uint32_t off = h > nx_fn_flat_host && h - nx_fn_flat_host <= UINT32_MAX ? uint32_t(h - nx_fn_flat_host) : 0;
+    std::atomic_ref(table[index]).store(off, std::memory_order_release);
+    std::atomic_ref published(count);
+    if (fn && !published.load(std::memory_order_relaxed)) published.store(span / 4, std::memory_order_release);
+}
+
+void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     const uint64_t i = main_flat_index(guest_addr);
-    if (i < nx_fn_flat_n) {
-        std::atomic_ref<uint32_t>(nx_fn_flat[i]).store(off, std::memory_order_release);
+    if (i < kFlatSpan / 4) {
+        flat_put_at(i, fn, nx_fn_flat, nx_fn_flat_n, kFlatSpan);
         return;
     }
     const uint64_t si = sdk_flat_index(guest_addr);
-    if (si < kSdkSpan / 4) {
-        uint32_t* sf = g_sdk_flat.load(std::memory_order_relaxed);
-        if (!sf) {
-            void* p = allocate_flat(kSdkSpan);
-            if (!p) return;
-            sf = static_cast<uint32_t*>(p);
-            g_sdk_flat.store(sf, std::memory_order_release);
-        }
-        std::atomic_ref<uint32_t>(sf[si]).store(off, std::memory_order_release);
-    }
+    if (si < kSdkSpan / 4) flat_put_at(si, fn, nx_sdk_flat, nx_sdk_flat_n, kSdkSpan);
 }
 std::vector<std::unique_ptr<Table>> g_all_tables;   // owns current + retired tables
 std::atomic<size_t> g_fn_count{0};
@@ -156,7 +160,7 @@ ByHost g_byhost;
 // ---- HLE thunks
 struct Thunk {
     std::string name;
-    HleFn fn = nullptr;       // null: logging stub
+    std::atomic<HleFn> fn{nullptr};       // null: logging stub
     std::atomic<uint64_t> calls{0};
     std::atomic<int> ft_zone{-1};   // frame trace zone ("hle:<name>"), registered on the first slow call
 };
@@ -184,22 +188,37 @@ HleTrace& hle_trace() {
     return *t;
 }
 
-// Flat contiguous HLE fast-dispatch table (16 bytes/entry, zero unique_ptr chase, zero LOCK XADD on normal calls).
-struct HleFast {
-    std::atomic<HleFn> fn{nullptr};
-    const char* name = nullptr;
-};
-constexpr size_t kMaxThunks = mem::kHleSize / 16;
-HleFast g_hle_fast[kMaxThunks];
 std::atomic<HleFn> g_named_hle_fn{nullptr};
-std::atomic<bool> g_hle_trace_checked{false};
-std::atomic<bool> g_hle_trace_on{false};
+
+// Sample the configured prefix on the first HLE call. Thunks can be registered
+// before configuration is loaded. Each registered slot is published separately.
+bool hle_trace_on() {
+    static const bool enabled = [] {
+        const bool traced = !hle_trace().prefix.empty();
+        if (!traced) std::atomic_ref(nx_hle_fast_n).store(kMaxThunks, std::memory_order_release);
+        return traced;
+    }();
+    return enabled;
+}
 
 size_t thunk_index(uint64_t addr) { return static_cast<size_t>((addr - mem::kHleBase) / 16); }
 
 }  // namespace
 
-void hle_mark_needs_name(HleFn fn) { g_named_hle_fn.store(fn, std::memory_order_release); }
+void hle_mark_needs_name(HleFn fn) {
+    std::lock_guard<std::mutex> lk(g_hle_lock);
+    const HleFn previous = g_named_hle_fn.load(std::memory_order_relaxed);
+    if (previous == fn) return;
+    // Withdraw all aliases before changing which handler needs a name. Once
+    // dispatch sees the change, aliases of the previous handler can go direct.
+    for (size_t i = 0; fn && i < g_thunks.size(); ++i)
+        if (g_thunks[i]->fn.load(std::memory_order_relaxed) == fn)
+            std::atomic_ref(nx_hle_fast_table[i]).store(nullptr, std::memory_order_release);
+    g_named_hle_fn.store(fn, std::memory_order_release);
+    for (size_t i = 0; previous && i < g_thunks.size(); ++i)
+        if (g_thunks[i]->fn.load(std::memory_order_relaxed) == previous)
+            std::atomic_ref(nx_hle_fast_table[i]).store(previous, std::memory_order_release);
+}
 
 void fn_register(uint64_t guest_addr, GuestFn fn) {
     if (!guest_addr || !fn) return;
@@ -240,9 +259,13 @@ size_t fn_count() { return g_fn_count.load(std::memory_order_relaxed); }
 
 void fn_clear() {
     std::lock_guard<std::mutex> lk(g_write);
-    g_table.store(nullptr);
-    if (nx_fn_flat) std::memset(nx_fn_flat, 0, kFlatSpan);
-    if (uint32_t* sf = g_sdk_flat.load(std::memory_order_relaxed)) std::memset(sf, 0, kSdkSpan);
+    std::atomic_ref(nx_fn_flat_n).store(0, std::memory_order_release);
+    std::atomic_ref(nx_sdk_flat_n).store(0, std::memory_order_release);
+    if (Table* t = g_table.exchange(nullptr)) {
+        // Clear only registered slots, without touching unused sparse pages.
+        for (size_t i = 0; i <= t->mask; ++i)
+            if (uint64_t addr = t->slots[i].addr.load(std::memory_order_relaxed)) flat_put(addr, nullptr);
+    }
     g_fn_epoch.fetch_add(1, std::memory_order_release);
     g_all_tables.clear();
     g_fn_count = 0;
@@ -291,11 +314,11 @@ uint64_t hle_register(const char* name, HleFn fn) {
         g_thunks.push_back(std::make_unique<Thunk>());
         g_thunks[i]->name = name;
         g_thunk_by_name.emplace(name, i);
-        g_thunk_count.store(g_thunks.size(), std::memory_order_release);
     }
-    g_thunks[i]->fn = fn;
-    g_hle_fast[i].name = g_thunks[i]->name.c_str();
-    g_hle_fast[i].fn.store(fn, std::memory_order_release);
+    g_thunks[i]->fn.store(fn, std::memory_order_release);
+    const HleFn direct = fn == g_named_hle_fn.load(std::memory_order_relaxed) ? nullptr : fn;
+    std::atomic_ref(nx_hle_fast_table[i]).store(direct, std::memory_order_release);
+    g_thunk_count.store(g_thunks.size(), std::memory_order_release);
     return mem::kHleBase + i * 16;
 }
 
@@ -311,7 +334,7 @@ uint64_t hle_address(const char* name) {
 HleFn hle_lookup(const char* name) {
     std::lock_guard<std::mutex> lk(g_hle_lock);
     auto it = g_thunk_by_name.find(name);
-    return it == g_thunk_by_name.end() ? nullptr : g_thunks[it->second]->fn;
+    return it == g_thunk_by_name.end() ? nullptr : g_thunks[it->second]->fn.load(std::memory_order_relaxed);
 }
 
 bool hle_is_thunk(uint64_t addr) {
@@ -344,10 +367,8 @@ std::vector<HleInfo> hle_list() {
 void hle_clear() {
     std::lock_guard<std::mutex> lk(g_hle_lock);
     const size_t n = g_thunks.size();
-    for (size_t i = 0; i < n; ++i) {
-        g_hle_fast[i].fn.store(nullptr, std::memory_order_relaxed);
-        g_hle_fast[i].name = nullptr;
-    }
+    for (size_t i = 0; i < n; ++i)
+        std::atomic_ref(nx_hle_fast_table[i]).store(nullptr, std::memory_order_release);
     g_thunk_count.store(0);
     g_thunks.clear();
     g_thunk_by_name.clear();
@@ -379,40 +400,24 @@ void trap(const char* what, uint64_t addr) {
 void dispatch_call(::Ctx* c, uint64_t addr) {
     // HLE thunks live in their own address range, away from every lifted function: direct flat-array dispatch with zero LOCK XADD.
     const bool in_hle_range = addr - mem::kHleBase < mem::kHleSize;
-    if (in_hle_range) {
-        if (!g_hle_trace_checked.load(std::memory_order_relaxed)) {
-            g_hle_trace_on.store(!hle_trace().prefix.empty(), std::memory_order_relaxed);
-            g_hle_trace_checked.store(true, std::memory_order_release);
-        }
+    bool trace_hle = false;
+    if (in_hle_range && (addr & 15) == 0) {
         const size_t idx = thunk_index(addr);
-        if (idx < g_thunk_count.load(std::memory_order_acquire) &&
-            !g_hle_trace_on.load(std::memory_order_relaxed) && !ft::on()) {
-            const HleFast& hf = g_hle_fast[idx];
-            if (HleFn fn = hf.fn.load(std::memory_order_acquire)) {
-                if (fn != g_named_hle_fn.load(std::memory_order_relaxed)) {
-                    fn(c);
-                    return;
-                }
-                const char* saved = t_hle_name;
-                t_hle_name = hf.name;
+        trace_hle = hle_trace_on() || ft::on();
+        if (!trace_hle) {
+            if (HleFn fn = std::atomic_ref(nx_hle_fast_table[idx]).load(std::memory_order_acquire)) {
                 fn(c);
-                t_hle_name = saved;
                 return;
             }
         }
-    } else {
+    } else if (!in_hle_range) {
         if (GuestFn fn = main_flat_function(addr)) {
             fn(c);
             return;
         }
-        const uint64_t si = sdk_flat_index(addr);
-        if (si < kSdkSpan / 4) {
-            if (uint32_t* sf = g_sdk_flat.load(std::memory_order_acquire)) {
-                if (const uint32_t off = std::atomic_ref<uint32_t>(sf[si]).load(std::memory_order_acquire)) {
-                    reinterpret_cast<GuestFn>(nx_fn_flat_host + off)(c);
-                    return;
-                }
-            }
+        if (GuestFn fn = sdk_flat_function(addr)) {
+            fn(c);
+            return;
         }
         const uint32_t ep = g_fn_epoch.load(std::memory_order_acquire);
         if (t_fn_epoch != ep) {
@@ -434,6 +439,18 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
     }
     if (hle_is_thunk(addr)) {
         Thunk& t = *g_thunks[thunk_index(addr)];
+        HleFn fn = t.fn.load(std::memory_order_acquire);
+        if (fn && !trace_hle) {
+            if (fn == g_named_hle_fn.load(std::memory_order_acquire)) {
+                const char* saved = t_hle_name;
+                t_hle_name = t.name.c_str();
+                fn(c);
+                t_hle_name = saved;
+            } else {
+                fn(c);
+            }
+            return;
+        }
         t.calls.fetch_add(1, std::memory_order_relaxed);
         const char* saved = t_hle_name;
         t_hle_name = t.name.c_str();
@@ -446,10 +463,10 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
             tseq = const_cast<HleTrace&>(tr).seq.fetch_add(1, std::memory_order_relaxed) + 1;
             for (int i = 0; i < 4; i++) targs[i] = reg(c, i);
         }
-        if (t.fn) {
+        if (fn) {
             if (ft::on()) {
                 const uint64_t t0 = ft::now_ns();
-                t.fn(c);
+                fn(c);
                 const uint64_t t1 = ft::now_ns();
                 if (t1 - t0 >= 100000) {       // frame trace: HLE calls (services, NVN entry points) of at least 100 us
                     int z = t.ft_zone.load(std::memory_order_relaxed);
@@ -457,7 +474,7 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
                     ft::event(static_cast<uint16_t>(z), t0, t1, 0);
                 }
             } else {
-                t.fn(c);
+                fn(c);
             }
         } else {
             // No handler: the console would fault on an unresolved import. A silent 0 is a fake answer, so say so (every

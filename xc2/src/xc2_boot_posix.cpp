@@ -248,6 +248,7 @@ extern "C" void xc2_rt_set_modules(const ModEntry* entries, int count) {
 extern "C" int xc2_rt_main(int argc, char** argv) {
     nxrt_register_game_xc2ns2_core();
     std::filesystem::path exefs, romfs;
+    bool warm_cache = false;
 #ifdef XC2_NATIVE_GRAPHICS
     bool windowed = false;
 #endif
@@ -255,6 +256,9 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     logging.stderr_all = true;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
+#ifdef XC2_NATIVE_GRAPHICS
+        if (key == "--warm-pipeline-cache") { warm_cache = true; continue; }
+#endif
         if (i + 1 < argc) {
             const char* value = argv[++i];
             if (key == "--exefs") { exefs = value; continue; }
@@ -272,9 +276,10 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         std::fprintf(stderr, "Unsupported option or value for %.*s\n", static_cast<int>(key.size()), key.data());
         return 2;
     }
-    if (exefs.empty()) {
+    if (exefs.empty() && !warm_cache) {
 #ifdef XC2_NATIVE_GRAPHICS
         constexpr auto modes = "headless|window";
+        std::fprintf(stderr, "Cache preparation: xc2_boot --warm-pipeline-cache [--log FILE]\n");
 #else
         constexpr auto modes = "headless";
 #endif
@@ -285,6 +290,7 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     const bool loaded = nxrt::config_load_file(ini && *ini ? ini : "nxrt.ini");
     nxrt::log_init(logging);
 #ifdef XC2_NATIVE_GRAPHICS
+    if (warm_cache) return nxrt::nvn::warm_pipeline_cache() ? 0 : 1;
     WindowSignalHandler interrupt, terminate;
     if (windowed) {
         // Install before any SDL subsystem starts. SDL leaves existing handlers alone.

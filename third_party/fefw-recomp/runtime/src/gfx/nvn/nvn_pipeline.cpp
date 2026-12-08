@@ -32,6 +32,76 @@
 #include "extras/hdr_nvn.h"
 #include "nxrt/extras.h"
 
+namespace nxrt::nvn {
+namespace {
+std::string configured_cache_path() {
+    return config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
+}
+
+bool read_cache_file(const std::string& path, std::vector<char>& data) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size <= 0) return false;
+    data.resize(static_cast<size_t>(size));
+    if (file.seekg(0).read(data.data(), size)) return true;
+    data.clear();
+    return false;
+}
+
+VkResult create_cache(VkDevice device, const std::vector<char>& data, VkPipelineCache* cache) {
+    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    ci.initialDataSize = data.size();
+    ci.pInitialData = data.empty() ? nullptr : data.data();
+    return vkCreatePipelineCache(device, &ci, nullptr, cache);
+}
+}  // namespace
+
+// Setup runs this in the installed player, with the same config and working directory as a game launch.
+bool warm_pipeline_cache() {
+    const std::string path = configured_cache_path();
+    std::error_code error;
+    if (path.empty() || (!std::filesystem::exists(path, error) && !error)) {
+        NXLOG_I("nvn.pipe", "No saved pipeline cache to prepare");
+        return true;
+    }
+
+    std::vector<char> data;
+    if (!read_cache_file(path, data)) {
+        NXLOG_W("nvn.pipe", "Cannot read pipeline cache %s", path.c_str());
+        return false;
+    }
+    std::string reason;
+    gfx::DeviceDesc desc;
+    desc.app_name = "XC2";
+    desc.headless = true;
+    auto device = gfx::Device::create(desc, &reason);
+    if (!device) {
+        NXLOG_W("nvn.pipe", "Cannot prepare pipeline cache: %s", reason.c_str());
+        return false;
+    }
+    VkPipelineCacheHeaderVersionOne header{};
+    const auto& props = device->properties();
+    if (data.size() >= sizeof(header)) std::memcpy(&header, data.data(), sizeof(header));
+    if (header.headerSize != sizeof(header) || header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+        header.vendorID != props.vendorID || header.deviceID != props.deviceID ||
+        std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+        NXLOG_W("nvn.pipe", "Saved pipeline cache is incompatible with this device");
+        return false;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    const VkResult result = create_cache(device->device(), data, &cache);
+    if (result != VK_SUCCESS) {
+        NXLOG_W("nvn.pipe", "Pipeline cache preparation failed (%d)", int(result));
+        return false;
+    }
+    vkDestroyPipelineCache(device->device(), cache, nullptr);
+    NXLOG_I("nvn.pipe", "Prepared %zu bytes of saved pipeline cache in %.3f s", data.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    return true;
+}
+}  // namespace nxrt::nvn
+
 namespace nxrt::nvn::be::gpu {
 namespace {
 
@@ -115,6 +185,8 @@ VkShaderStageFlagBits stage_bit(ShaderStage s) {
 
 std::mutex g_cache_mu;
 std::atomic<bool> g_cache_ready{false};
+using RestoreClock = std::chrono::steady_clock;
+std::atomic<RestoreClock::duration::rep> g_restore_started{0};
 std::atomic<bool> g_gpl_cache_ready{false};
 std::atomic<bool> g_cache_save_on{true};
 std::shared_mutex g_cache_rw_mu;   // shared by pipeline compiles, exclusive for vkGetPipelineCacheData & shutdown
@@ -136,7 +208,7 @@ void ensure_cache() {
     std::lock_guard<std::mutex> lk(g_cache_mu);       // the prewarm workers and the render thread may get here together
     if (g_cache_tried) return;
     g_cache_tried = true;
-    g_cache_path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
+    g_cache_path = configured_cache_path();
     const std::string raw_save = config_get_str("nvn", "pipeline_cache_save", "auto");
     const std::string norm_save = trim_lower(raw_save);
     if (!norm_save.empty() && norm_save != "auto" && !is_explicit_save_on(norm_save) && !is_explicit_save_off(norm_save))
@@ -151,29 +223,18 @@ void ensure_cache() {
             NXLOG_I(kTag, "pipeline cache disk save off ([nvn] pipeline_cache_save = %s)", raw_save.c_str());
     }
     std::vector<char> data;
-    if (!g_cache_path.empty()) {
-        if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
-            std::fseek(f, 0, SEEK_END);
-            const long len = std::ftell(f);
-            std::fseek(f, 0, SEEK_SET);
-            if (len > 0) {
-                data.resize(static_cast<size_t>(len));
-                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
-            }
-            std::fclose(f);
-        }
-    }
+    if (!g_cache_path.empty()) read_cache_file(g_cache_path, data);
     g_cache_big.store(data.size() >= (64u << 20), std::memory_order_relaxed);
-    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    ci.initialDataSize = data.size();
-    ci.pInitialData = data.empty() ? nullptr : data.data();
-    if (vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache) != VK_SUCCESS) {
-        ci.initialDataSize = 0;
-        ci.pInitialData = nullptr;
-        vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache);
+    if (!data.empty()) {
+        g_restore_started.store(RestoreClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        NXLOG_I(kTag, "Restoring saved GPU pipeline cache (%zu bytes)", data.size());
+    }
+    if (create_cache(vkdev(), data, &g_cache) != VK_SUCCESS) {
+        create_cache(vkdev(), {}, &g_cache);
     } else if (!data.empty()) {
         NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
     }
+    g_restore_started.store(0, std::memory_order_relaxed);
     g_cache_ready.store(true, std::memory_order_release);
 }
 
@@ -229,6 +290,11 @@ void save_cache() {
 }
 
 }  // namespace
+
+bool pipeline_cache_restore_is_slow() {
+    const auto started = g_restore_started.load(std::memory_order_relaxed);
+    return started && RestoreClock::now().time_since_epoch() - RestoreClock::duration(started) >= std::chrono::seconds(3);
+}
 
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
     const std::string m = trim_lower(mode);

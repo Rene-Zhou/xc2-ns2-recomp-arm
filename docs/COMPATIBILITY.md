@@ -16,7 +16,7 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 | Target / Environment | CI / Synthetic Status | Retail 3.0.1 Status & Notes |
 |---|---|---|
-| **Apple Silicon (`macos-arm64` + MoltenVK)** | **77/77 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
+| **Apple Silicon (`macos-arm64` + MoltenVK)** | **78/78 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
 | **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | **Passing CI** on `ubuntu-24.04-arm` (74-target graphics-enabled CTest suite under Mesa `lavapipe` + Khronos validation; tests requiring a live display/import skip cleanly with exit 77) | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. **Hardware Arm64 GPU retail playtesting pending.** |
 
 ## What is verified on CI & local Arm64 harnesses
@@ -62,3 +62,24 @@ Revision `169b125` completed the same 225-second route with a warm cache, native
 An earlier 62-second run with cube grouping enabled, before the final sampler-alias guard, averaged 53.29 FPS in the title and 53.86 FPS in the opening. Desktop workload varied independently of the benchmark. During the 225-second route macOS showed the battle window as a thumbnail while the renderer continued at 1920×1080. The source of the whole-frame difference remains unresolved.
 
 In a separate retail run, GPU timestamps covered the same 36 cube-array draws, including attachment loads and writeback, with the original and grouped paths alternating every 20 submissions. The grouped path kept the first draw in its original pass and rendered the remaining 35 in one pass. Mean GPU time for the group fell from 0.359 to 0.224 ms in the title and from 0.530 to 0.130 ms in the opening. Opening P95 fell from 2.716 to 0.283 ms. All four production timing windows exceeded the 16.67 ms budget at P99.
+
+### Arm64 native lifter and multi-range inline dispatch on M5
+
+Revision `1113d56` lifted all seven retail 3.0.1 modules with zero untranslated instructions. The Release `-O3` build used 247 shards, down from 1,016 in the archived pre-Plan B build. The lifts occupied 44.26 s of the 301.01 s build through final link. Linked Mach-O `__TEXT,__text` shrank from 112.47 to 87.06 MiB (22.60%). The seven lifted archives went from 106.17 to 80.65 MiB of text, or 4.31× to 3.27× the 24.66 MiB of guest NSO text. The sampled 149-slot SIMD-heavy function went from 4,814 to 411 host instructions.
+
+The 225-second route used a warm cache, native 1920×1080 scene and HDR10 swapchain, immediate presentation and a 60 FPS target. Validation and per-pass GPU probes were disabled, and the run took zero screenshots. A first launch had a 53.57 s gap between presents during pipeline-cache startup. The freshly staged repeat completed the route with zero logged traps, crashes, audio underruns, or Vulkan and Metal error messages. Pipeline prewarm reported four failed entries. Each row uses complete intervals between successive present returns within the specified time since launch.
+
+| Scene | Time (s) | Intervals | Mean FPS | P95 (ms) | P99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Title cloud sea | 12–26 | 840 | 60.09 | 16.89 | 17.48 |
+| Opening cutscene | 40–58 | 1,038 | 57.74 | 19.31 | 19.85 |
+| Rex and King Crustip | 125–145 | 1,200 | 60.03 | 17.17 | 17.45 |
+| Goldmouth Return Port | 212–222 | 600 | 60.08 | 17.42 | 18.09 |
+
+In the Goldmouth telemetry windows ending near 201 and 211 s, the presenting guest thread recorded 21,207 and 22,051 NVN records per frame in 5.28 and 5.47 ms/frame. The corresponding recording times were 7.18 and 8.25 ms/frame at `7439de5`, and 13.47 and 12.13 ms/frame at `169b125`. In the window ending near 221 s, recording took 4.21 ms/frame with 17,931 records per frame, compared with 6.62 and 12.17 ms/frame at about 19,550–19,580 records per frame in the earlier runs. All four Plan B timing windows exceeded the 16.67 ms budget at P99.
+
+### Preparing the Metal pipeline cache on M5
+
+The installed player took 53.040 s to restore a 34,034,115-byte pipeline cache on a headless M5 device. The pipeline cache and SPIR-V preload pack retained their SHA-256 hashes. On the next windowed launch, 55.4 ms elapsed from the start of prewarm to the cache-loaded message, and 7.54 ms separated the fourth and fifth present returns. This moves the cold library compilation into setup. Future launches still depend on the Metal system cache.
+
+An independent run through `--prepare-cache` used a test copy of the pipeline cache with whitespace changes to its Metal source to trigger cold compilation. Preparation took 53.334 s. The subsequent windowed launch restored the same test cache in 50.3 ms from the start of driver restoration to completion. During a separate cold launch, the SDL main thread handled a scripted close request in 6.5 ms while restoration was still running.
