@@ -1704,6 +1704,7 @@ void tear_down() {
     if (gp->th.joinable()) gp->th.join();
     frame_csv_close();
     gfx::Device& d = *gp->dev;
+    d.wait_idle();
     for (Slot& s : gp->slots) {
         for (auto& b : s.upload_overflow) d.destroy_buffer(b);
         s.upload_overflow.clear();

@@ -5021,9 +5021,10 @@ bool may_defer_scene_draw(const GraphicsKey& key, uint32_t count) {
     for (uint32_t i = 0; i < P.ncolor; ++i) {
         Texture* target = P.color[i].tex;
         if (!target) continue;
-        // Faces and array layers may only be rendered once, even when attached through a single-layer view.
+        // Faces, array layers and 3D slices may only be rendered once, even when attached through a single-layer view.
         if (target->is_display || hudless_is_window_texture(target) ||
-            target_is_cube(target->b.target) || target_is_array(target->b.target)) return false;
+            target_is_cube(target->b.target) || target_is_array(target->b.target) ||
+            target->b.target == NVN_TEXTURE_TARGET_3D) return false;
         writes_color |= key.write_mask[i] != 0;
     }
     return writes_color;
