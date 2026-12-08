@@ -5009,7 +5009,28 @@ bool cube_mip_draw(const ProgLayout& pl) {
     return true;
 }
 
-bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out, bool single_quad = false) {
+// Only direct scene geometry may miss an early frame while its whole pipeline compiles.
+// Full-screen triangles/quads, indirect draws, output targets and draws with observable side effects need their first result.
+bool may_defer_scene_draw(const GraphicsKey& key, uint32_t count) {
+    if (count <= 6 || !key.attr_count || !key.stage[1] || key.stage[2] || key.patch_control_points ||
+        (S.color.logic_op && S.color.logic_op != NVN_LOGIC_OP_COPY) || key.sdr_tone_map || key.volume_layer ||
+        is_ultrawide_fullscreen_fill() || S.rasterizer_discard || S.ds.stencil_test ||
+        g_prog_writes || g_xfb_active || g_color_feedback || g_color_general || !g_fb_use.empty() ||
+        g_occ_active >= 0 || g_occ_single_draw >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return false;
+    bool writes_color = false;
+    for (uint32_t i = 0; i < P.ncolor; ++i) {
+        Texture* target = P.color[i].tex;
+        if (!target) continue;
+        // Faces, array layers and 3D slices may only be rendered once, even when attached through a single-layer view.
+        if (target->is_display || hudless_is_window_texture(target) ||
+            target_is_cube(target->b.target) || target_is_array(target->b.target) ||
+            target->b.target == NVN_TEXTURE_TARGET_3D) return false;
+        writes_color |= key.write_mask[i] != 0;
+    }
+    return writes_color;
+}
+
+bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out, uint32_t direct_count = 0, bool single_quad = false) {
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) { log_once("draw-no-vs", "draw without a vertex shader skipped"); return false; }
@@ -5252,7 +5273,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         key.readonly_depth_test = readonly_depth_test;
         key.single_mip_lod = single_mip;
         key.volume_layer = layered_geometry;
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, direct_count, may_defer_scene_draw); }
         if (key.volume_layer && !g_pipe) {
             if (first_time_key("volume layer fallback"))
                 NXLOG_I(kTag, "volume slices: using the original slice pipeline for an unavailable layered variant");
@@ -6204,7 +6225,7 @@ void snapshot_instances(uint32_t first_instance, uint32_t instances) {
 void do_draw_arrays(const P_DrawArrays& p) {
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
-    if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); return; }
+    if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo, p.count)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, false);
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
@@ -6359,7 +6380,7 @@ void do_draw_elements(RecordReader& reader) {
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
     const bool single_quad = p.mode == NVN_DRAW_PRIMITIVE_QUADS && p.count == 4 && p.instance_count == 1 && !p.base_instance;
-    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo, single_quad)) { counters().draws_skipped.fetch_add(1); return; }
+    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo, p.count, single_quad)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, true);
     if (g_trace) {   // the indices and the first attributes of the first vertices

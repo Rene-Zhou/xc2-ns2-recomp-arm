@@ -2,6 +2,8 @@
 #include "../../src/xc2_modules.h"
 #include "../../src/xc2_hooks_301.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
+#include "nxrt/ftrace.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/hooks.h"
 #include "nxrt/kernel.h"
@@ -163,6 +165,25 @@ bool check_main_hooks() {
     // The guest interval starts at two. The ini case explicitly overrides it to one.
     if (std::fabs(c.v[0].f[0] - 1.f / (fps * (ini ? 1 : 2))) > 1e-6f ||
         *reinterpret_cast<int32_t*>(main_base + 0xe95460) != (ini ? 1 : 2)) return false;
+    // Repeated calls read the live interval, including across guest permission changes.
+    if (ini) {
+        const uint64_t addr = main_base + 0xe95460;
+        constexpr auto bytes = nxrt::mem::kPage;
+        auto protect = [&](uint32_t perm) {
+            Ctx svc{};
+            svc.x[0] = addr & ~(bytes - 1);
+            svc.x[1] = bytes;
+            svc.x[2] = perm;
+            nxrt::svc_dispatch(&svc, 2);
+            return svc.x[0] == 0;
+        };
+        *reinterpret_cast<int32_t*>(addr) = 3;
+        if (!protect(1)) return false;
+        period(&c);
+        if (std::fabs(c.v[0].f[0] - 1.f / (fps * 3)) > 1e-6f || !protect(3)) return false;
+        period(&c);
+        if (*reinterpret_cast<int32_t*>(addr) != 1) return false;
+    }
     if (nx_hook_entry(&c, main_base + 0x8d9ce0) != 1 || c.x[0] != (ini ? 2 : 0)) return false;
     const uint32_t* dims = reinterpret_cast<const uint32_t*>(main_base + 0xc346cc);
     if (dims[0] != (ini ? 1920 : 2560) || dims[1] != (ini ? 1080 : 1440)) return false;
@@ -202,6 +223,17 @@ bool check_page(Ctx* c, uint64_t addr, uint32_t state, uint32_t perm) {
 
 void guest_entry(Ctx* c) {
     namespace mem = nxrt::mem;
+    if (mode == "diagnostics") {
+        c->x[30] = rtld + 4;
+        nxrt::ft::mark("synthetic-guest", 42);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        do {
+            nxrt::diag_frame_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::ifstream("soak.jsonl").peek() == EOF && std::chrono::steady_clock::now() < deadline);
+        c->x[0] = ok;
+        return;
+    }
     if (mode.starts_with("signal-")) {
 #ifdef XC2_NATIVE_GRAPHICS
         if (mode == "signal-headless" && !SDL_InitSubSystem(SDL_INIT_AUDIO)) std::_Exit(1);
@@ -218,6 +250,7 @@ void guest_entry(Ctx* c) {
             struct sigaction action{};
             if (sigaction(SIGINT, nullptr, &action) || action.sa_handler != SIG_IGN) std::_Exit(1);
         }
+        nxrt::ft::mark("signal-fixture", 17);
         std::puts("signal fixture ready");
         std::fflush(stdout);
         // Exercise the window thread's blocked-wait pump, without a guest frame.
@@ -320,7 +353,14 @@ int main(int argc, char** argv) {
     }
     setenv("NXRT_HID_NPAD_HLE", "1", 1);
     const bool signal_test = mode.starts_with("signal-");
-    if (mode != "defaults" && !signal_test) {
+    if (mode == "diagnostics") {
+        std::ofstream("diagnostics.ini") << "[diag]\nhitch_summary_s=0.1\nhitch_ms=1\nsoak_csv=soak.jsonl\nsoak_interval_s=0.5\n"
+            "[prof]\ntrace=frame.trace\ntrace_events=128\nsample_hz=100\nsample_out=profile.folded\n";
+        fs::remove("soak.jsonl");
+        fs::remove("profile.folded");
+        fs::remove("frame.trace");
+        setenv("NXRT_INI", "diagnostics.ini", 1);
+    } else if (mode != "defaults" && !signal_test) {
         write_nso("exefs/sdk");
         write_nso("exefs/main", true);
         setenv("NXRT_INI", "custom.ini", 1);
@@ -342,7 +382,7 @@ int main(int argc, char** argv) {
     const NxModule game{.name="main", .index=2, .base=main_base, .text_end=main_base + 0x822604, .fns=ticks, .nfns=3};
     const ModEntry modules[] = {{"rtld", &linker, &nxrt::kAbiVersion}, {"sdk", &library, &nxrt::kAbiVersion},
                                 {"main", &game, &nxrt::kAbiVersion}};
-    xc2_rt_set_modules(modules, mode == "defaults" || signal_test ? 1 : 3);
+    xc2_rt_set_modules(modules, mode == "defaults" || signal_test || mode == "diagnostics" ? 1 : 3);
     if (signal_test) {
         char program[] = "xc2_boot", exefs[] = "--exefs", folder[] = "exefs", gfx[] = "--gfx";
         char headless[] = "headless", window[] = "window";
@@ -351,5 +391,19 @@ int main(int argc, char** argv) {
     }
     char program[] = "xc2_boot", exefs[] = "--exefs", folder[] = "exefs", romfs[] = "--romfs", cli[] = "cli-romfs";
     char* args[] = {program, exefs, folder, romfs, cli, nullptr};
-    return xc2_rt_main(mode == "cli" ? 5 : 3, args) == ok ? 0 : 1;
+    if (xc2_rt_main(mode == "cli" ? 5 : 3, args) != ok) return 1;
+    if (mode == "diagnostics") {
+        auto contains = [](const char* file, const char* needle) {
+            std::ifstream in(file);
+            std::string line;
+            while (std::getline(in, line)) if (line.find(needle) != line.npos) return true;
+            std::fprintf(stderr, "%s missing %s\n", file, needle);
+            return false;
+        };
+        nxrt::log_flush();
+        return !nxrt::ft::on() && contains("soak.jsonl", "\"ft_p99\":") &&
+            contains("frame.trace", "synthetic-guest") && contains("profile.folded", ";main;guest_lr_0x") &&
+            contains("nxrt.log", "hitch: ") && contains("nxrt.log", "config: [memory] heap_section") ? 0 : 1;
+    }
+    return 0;
 }

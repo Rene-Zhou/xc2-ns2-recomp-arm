@@ -2,6 +2,9 @@
 // NVN scene oracle 1: clears through the NVN API (device, queue, pools, window texture, command buffer), presents and reads the
 // frame back. The first end-to-end test of the back end: the pixels must be exactly what the game asked for.
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include "nxrt/config.h"
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
@@ -43,6 +46,35 @@ NXTEST(clear_color_reaches_the_screen) {
                 static_cast<unsigned long long>(st.clears), static_cast<unsigned long long>(st.presents), static_cast<unsigned long long>(st.pools_imported));
     CHECK(st.clears >= 1);
     app.shutdown();
+}
+
+NXTEST(frame_csv_flush_preserves_final_present) {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("nxrt-frame-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".csv");
+    nxrt::config_set("nvn", "frame_csv", path.string().c_str());
+    App app;
+    REQUIRE(app.init());
+    for (int i = 0; i < 3; ++i) {
+        const int idx = app.acquire();
+        REQUIRE(idx >= 0);
+        app.api.nvnQueuePresentTexture(app.queue.get(), app.window.get(), idx);
+        app.finish();
+    }
+    nxrt::nvn::backend_flush_caches();
+    std::ifstream csv(path, std::ios::binary);
+    std::string row;
+    REQUIRE(std::getline(csv, row) && row.starts_with("present,start_ms,end_ms,wait_ms,game_fps"));
+    for (int n = 1; n <= 3; ++n) {
+        REQUIRE(std::getline(csv, row));
+        CHECK(row.starts_with(std::to_string(n) + ",") && std::count(row.begin(), row.end(), ',') == 4);
+        CHECK(!csv.eof());  // getline consumed a complete, newline-terminated row
+    }
+    CHECK(!std::getline(csv, row));
+    csv.close();
+    nxrt::nvn::shutdown_backend();  // include destruction of the last present's resources in the validation check
+    CHECK_EQ(app.validation().errors, 0ull);
+    nxrt::config_set("nvn", "frame_csv", "");
+    std::filesystem::remove(path);
 }
 
 NXTEST(consecutive_color_clears_share_a_pass_and_keep_each_value) {

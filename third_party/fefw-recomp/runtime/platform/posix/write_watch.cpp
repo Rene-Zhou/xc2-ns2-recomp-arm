@@ -9,14 +9,23 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <condition_variable>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <set>
+#include <span>
+#include <system_error>
+#include <thread>
 
 namespace nxrt::mem::ww {
 namespace {
@@ -33,6 +42,49 @@ Digest page_digest(const unsigned char* bytes) {
     const auto hash = XXH3_128bits(bytes, page_size);
     return {hash.low64, hash.high64};
 }
+
+#if defined(__aarch64__)
+// Guest stores (including stores through an alias) do not take host C++ locks.
+// Load each stripe exactly once in guest address space. The sampled registers can
+// be hashed and optionally copied even if the guest is already writing the next version.
+inline uint8x16x4_t load_guest_stripe(const unsigned char* src) {
+    uint8x16x4_t stripe;
+    asm volatile("ldp %q0, %q1, [%4]\n\tldp %q2, %q3, [%4, #32]"
+                 : "=&w"(stripe.val[0]), "=&w"(stripe.val[1]), "=&w"(stripe.val[2]), "=&w"(stripe.val[3])
+                 : "r"(src), "m"(*reinterpret_cast<const unsigned char (*)[64]>(src)));
+    return stripe;
+}
+
+// The long-input XXH3-128 loop for one 4 KiB page, using xxHash's own mixing
+// and finalization. Feeding registers avoids a scratch-page copy on every poll.
+Digest guest_page_digest(const unsigned char* bytes, unsigned char* copy) {
+    static_assert(XXH_STRIPE_LEN == sizeof(uint8x16x4_t));
+    if (copy) {
+        for (size_t i = 0; i < page_size; i += XXH_STRIPE_LEN) {
+            const auto stripe = load_guest_stripe(bytes + i);
+            std::memcpy(copy + i, &stripe, sizeof stripe);
+        }
+        return page_digest(copy);
+    }
+    constexpr size_t secret_size = sizeof(XXH3_kSecret);
+    constexpr size_t stripes = (secret_size - XXH_STRIPE_LEN) / XXH_SECRET_CONSUME_RATE;
+    constexpr size_t block = stripes * XXH_STRIPE_LEN;
+    static_assert(page_size % block == 0);
+    alignas(XXH_ACC_ALIGN) xxh_u64 acc[XXH_ACC_NB] = XXH3_INIT_ACC;
+    for (size_t base = 0; base < page_size; base += block) {
+        for (size_t i = 0; i < stripes; ++i) {
+            const size_t offset = base + i * XXH_STRIPE_LEN;
+            const auto stripe = load_guest_stripe(bytes + offset);
+            const size_t secret = offset == page_size - XXH_STRIPE_LEN ? secret_size - XXH_STRIPE_LEN - XXH_SECRET_LASTACC_START
+                                                                       : i * XXH_SECRET_CONSUME_RATE;
+            XXH3_accumulate_512(acc, &stripe, XXH3_kSecret + secret);
+        }
+        if (base + block < page_size) XXH3_scrambleAcc(acc, XXH3_kSecret + secret_size - XXH_STRIPE_LEN);
+    }
+    const auto h = XXH3_finalizeLong_128b(acc, XXH3_kSecret, secret_size, page_size);
+    return {h.low64, h.high64};
+}
+#endif
 
 struct Chunk {
     uint64_t armed = 0, valid = 0, banned = 0;
@@ -118,19 +170,9 @@ void drop_armed(const Region& r, uint64_t base, Chunk& chunk, uint64_t mask) {
     chunk.disarm(mask);
 }
 
-// VAMM reservations are 64 KiB. The POSIX memory registry checks permissions
-// and copies under its mapping lock, including while another thread unmaps.
-// Host-owned buffers have no registry entry. Read their remaining run via the OS.
+// Kernel-checked reads cover registered, aliased and host-owned pages while another thread writes or changes mappings.
 bool read_pages(unsigned char* dst, uint64_t addr, size_t size) {
-    while (size) {
-        const size_t n = std::min<size_t>(size, kAllocGranularity - addr % kAllocGranularity);
-        if (!copy_from_guest(dst, addr, n))
-            return read_mapped(dst, reinterpret_cast<const void*>(addr), size);
-        dst += n;
-        addr += n;
-        size -= n;
-    }
-    return true;
+    return read_mapped(dst, reinterpret_cast<const void*>(addr), size);
 }
 
 // Caller holds the region mutex. A capture can supply its own destination so
@@ -144,7 +186,21 @@ bool sample_pages(const Region& r, uint64_t base, uint64_t mask, Visitor visit, 
         const unsigned first = std::countr_zero(mask);
         const unsigned count = std::countr_one(mask >> first);
         const uint64_t addr = r.base + (base + first) * page_size;
-        auto* dest = copy ? copy + (first - start) * page_size : scratch;
+        auto* capture = copy ? copy + (first - start) * page_size : nullptr;
+#if defined(__aarch64__)
+        const GuestReadSpan readable(addr, count * page_size);
+        const unsigned n = readable.bytes().size() / page_size;
+        if (n) {
+            for (unsigned i = 0; i < n; ++i) {
+                const auto* bytes = readable.bytes().data() + i * page_size;
+                const auto digest = guest_page_digest(bytes, capture ? capture + i * page_size : nullptr);
+                if (!visit(first + i, &digest)) return false;
+            }
+            mask &= ~(low_bits(n) << first);
+            continue;
+        }
+#endif
+        auto* dest = capture ? capture : scratch;
         const bool batch = read_pages(dest, addr, count * page_size);
         for (unsigned i = 0; i < count; ++i) {
             auto* bytes = dest + i * page_size;
@@ -169,6 +225,93 @@ bool unchanged(const Region& r, uint64_t base, Chunk& chunk, unsigned slot, cons
     chunk.disarm(uint64_t{1} << slot);
     return false;
 }
+
+struct PollChunk {
+    uint64_t base;
+    const Chunk* chunk;
+    uint64_t changed = 0;
+};
+
+struct PollBatch {
+    const Region& region;
+    std::span<PollChunk> chunks;
+    std::atomic<size_t> next{0};
+
+    void sample() {
+        constexpr size_t group = 4;
+        for (size_t i; (i = next.fetch_add(group, std::memory_order_relaxed)) < chunks.size();) {
+            for (auto& item : chunks.subspan(i, std::min(group, chunks.size() - i))) {
+                sample_pages(region, item.base, item.chunk->armed, [&](unsigned slot, const Digest* now) {
+                    if (!now || *now != (*item.chunk->digests)[slot]) item.changed |= uint64_t{1} << slot;
+                    return true;
+                });
+            }
+        }
+    }
+};
+
+// The polling thread participates. Each worker only reads immutable chunk state and writes its own result masks.
+// A concurrent poll of another region can proceed on its own thread while this pool is busy.
+class PollWorkers {
+    std::mutex mutex;
+    std::condition_variable start, done;
+    std::vector<std::thread> workers;
+    PollBatch* active = nullptr;
+    uint64_t generation = 0;
+    size_t remaining = 0;
+    bool stop = false;
+
+    void work() {
+        uint64_t seen = 0;
+        std::unique_lock lock(mutex);
+        for (;;) {
+            start.wait(lock, [&] { return stop || seen != generation; });
+            if (stop) return;
+            seen = generation;
+            PollBatch& batch = *active;
+            lock.unlock();
+            batch.sample();
+            lock.lock();
+            if (!--remaining) done.notify_one();
+        }
+    }
+
+public:
+    PollWorkers() {
+        const auto threads = std::min(6u, std::max(2u, std::thread::hardware_concurrency()) - 1);
+        for (unsigned i = 1; i < threads; ++i) {
+            try { workers.emplace_back([this] { work(); }); }
+            catch (const std::system_error&) { break; }
+        }
+    }
+
+    ~PollWorkers() {
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        start.notify_all();
+        for (auto& worker : workers) worker.join();
+    }
+
+    void poll(PollBatch& batch) {
+        std::unique_lock lock(mutex);
+        if (active || workers.empty()) {
+            lock.unlock();
+            batch.sample();
+            return;
+        }
+        active = &batch;
+        remaining = workers.size();
+        ++generation;
+        lock.unlock();
+        start.notify_all();
+        batch.sample();
+        lock.lock();
+        done.wait(lock, [&] { return remaining == 0; });
+        active = nullptr;
+    }
+};
 }
 
 void forget(uint64_t addr, uint64_t size, bool ban) {
@@ -247,6 +390,14 @@ bool capture_valid(const Region* r, uint64_t first, uint64_t count) {
     return true;
 }
 
+uint64_t count_valid(const Region* r) {
+    if (!r) return 0;
+    std::lock_guard lock(r->mutex);
+    uint64_t count = 0;
+    for (const auto& [base, chunk] : r->chunks) count += std::popcount(chunk.valid & chunk.armed);
+    return count;
+}
+
 bool page_valid(const Region* r, uint64_t page) { return all_valid(r, page, 1); }
 
 bool all_valid(const Region* r, uint64_t first, uint64_t count) {
@@ -301,12 +452,37 @@ void invalidate(Region* r, uint64_t first, uint64_t count) {
 void take_written(Region* r, std::vector<uint64_t>& out) {
     if (!r) return;
     std::lock_guard lock(r->mutex);
-    visit_chunks(*r, 0, r->pages, [&](auto base, Chunk& chunk, auto) {
-        return sample_pages(*r, base, chunk.armed, [&](unsigned slot, const Digest* now) {
-            unchanged(*r, base, chunk, slot, now);
-            return true;
+    constexpr size_t min_parallel_pages = 2048; // 8 MiB
+    if (r->chunks.size() >= min_parallel_pages / chunk_pages) {
+        thread_local std::vector<PollChunk> chunks;
+        chunks.clear();
+        size_t pages = 0;
+        for (auto& [base, chunk] : r->chunks) {
+            if (!chunk.armed) continue;
+            chunks.push_back({base, &chunk});
+            pages += std::popcount(chunk.armed);
+        }
+        PollBatch batch{*r, chunks};
+        if (pages >= min_parallel_pages) {
+            static PollWorkers workers;
+            workers.poll(batch);
+        } else {
+            batch.sample();
+        }
+        for (auto& item : chunks) {
+            if (!item.changed) continue;
+            auto it = r->chunks.find(item.base);
+            drop_armed(*r, item.base, it->second, item.changed);
+            if (!(it->second.armed | it->second.banned)) r->chunks.erase(it);
+        }
+    } else {
+        visit_chunks(*r, 0, r->pages, [&](auto base, Chunk& chunk, auto) {
+            return sample_pages(*r, base, chunk.armed, [&](unsigned slot, const Digest* now) {
+                unchanged(*r, base, chunk, slot, now);
+                return true;
+            });
         });
-    });
+    }
     out.insert(out.end(), r->dirty.begin(), r->dirty.end());
     r->dirty.clear();
 }

@@ -1560,6 +1560,7 @@ void register_counter_gauges();
 bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool keep_aspect) {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (g) return g->dev == &dev;
+    frame_csv_begin_session();
     auto* gp = new Gpu();
     gp->dev = &dev;
     gp->rend = rend;
@@ -1639,7 +1640,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
 }
 
 const char* const kCounterGauges[] = {"nvn.cnt.draws", "nvn.cnt.passes", "nvn.cnt.pass_breaks", "nvn.cnt.dispatches", "nvn.cnt.clears", "nvn.cnt.copies",
-                                      "nvn.cnt.submits", "nvn.cnt.descriptor_sets"};
+                                      "nvn.cnt.submits", "nvn.cnt.descriptor_sets", "nvn.cnt.whole_pipeline_draws_deferred"};
 
 void register_counter_gauges() {
     auto reg = [](const char* name, std::atomic<uint64_t> Counters::*m) {
@@ -1653,6 +1654,7 @@ void register_counter_gauges() {
     reg("nvn.cnt.copies", &Counters::copies);
     reg("nvn.cnt.submits", &Counters::submits);
     reg("nvn.cnt.descriptor_sets", &Counters::descriptor_sets);
+    reg("nvn.cnt.whole_pipeline_draws_deferred", &Counters::whole_pipeline_draws_deferred);
     // What the hitch log (nxrt/gauge.h) shows for a slow frame: growth of these during the frame, read lock-free on the presenting thread.
     static const bool hitch_registered = [] {
         nxrt::hitch_add_counter("pipelines_created", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.pipelines_created.load(std::memory_order_relaxed) : 0; });
@@ -1676,6 +1678,8 @@ void tear_down() {
             gp->last_window = nullptr;
         }
         wait_serial_blocking(gp->submitted);
+        // Standalone presents use renderer fences and can still be reading window textures after the last guest serial.
+        gp->dev->wait_idle();
         retire();
         replay_shutdown();
         tex_shutdown();
@@ -1698,8 +1702,9 @@ void tear_down() {
     }
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
+    frame_csv_close();
     gfx::Device& d = *gp->dev;
-    vkDeviceWaitIdle(d.device());
+    d.wait_idle();
     for (Slot& s : gp->slots) {
         for (auto& b : s.upload_overflow) d.destroy_buffer(b);
         s.upload_overflow.clear();
@@ -1768,6 +1773,7 @@ bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r) {
 }
 bool backend_installed() { return be::gpu::active(); }
 void backend_flush_caches() {
+    be::gpu::frame_csv_close();
     if (be::gpu::active()) be::gpu::flush_caches();
 }
 

@@ -27,6 +27,8 @@ void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc = 0);
 // A function svc_dispatch calls before every SVC, on the calling thread (null: none). Play mode keeps its window answering with it while
 // the game boots or loads and no frame boundary pumps the events; it must be cheap (it runs on every SVC of every guest thread).
 void svc_set_busy_hook(void (*fn)());
+// Graceful guest process exit: lets the host flush its output before termination.
+void svc_set_exit_hook(void (*fn)());
 // Deliver work queued by background media decoders in the calling guest context.
 void svc_set_media_hook(SvcHandler fn);
 

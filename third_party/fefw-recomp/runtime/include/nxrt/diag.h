@@ -74,6 +74,7 @@ uint32_t crash_exceptions_reported();
 // ---- sampling profiler (S34) -----------------------------------------------------------------------------------------
 // `[prof] sample_hz` > 0 starts a thread that samples every registered thread's host stack, weighted by the CPU cycles the thread used; the
 // folded stacks are written at shutdown to `[prof] sample_out`. The label (a scene name set by the test script) is the first field of each stack.
+// POSIX samples the registered guest AArch64 LR and x29 chain and emits guest return addresses.
 void prof_sampler_start();
 void prof_sampler_stop();
 void prof_sampler_label(const char* label);

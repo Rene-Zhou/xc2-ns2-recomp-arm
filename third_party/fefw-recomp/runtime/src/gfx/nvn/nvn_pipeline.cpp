@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). Pipeline creation is synchronous on the render thread; a
+// Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). The render thread owns the lookup buckets; a
 // VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
 #include "nvn_pipeline.h"
 
@@ -140,6 +140,7 @@ struct GfxEntry {
     VkPipeline second = VK_NULL_HANDLE;
     VkPipeline alt = VK_NULL_HANDLE;                 // measurement only ([nvn] gpl_ab): the optimised pipeline, kept next to the linked one
     std::shared_ptr<PipeUpgrade> up;
+    bool deferred_whole = false;    // this entry has no drawable pipeline until its whole build finishes
 };
 std::unordered_map<uint64_t, std::vector<GfxEntry>> g_gfx;
 // Direct-mapped render-thread L1 cache for settled graphics pipelines (avoids unordered_map bucket lookup + atomic RMW per draw).
@@ -1376,7 +1377,24 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     return pipe;
 }
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+PipeUpgrade::~PipeUpgrade() {
+    if (pipe) vkDestroyPipeline(vkdev(), pipe, nullptr);
+}
+
+void PipeUpgrade::publish(VkPipeline result) {
+    pipe = result;
+    state.store(1, std::memory_order_release);
+    state.notify_all();
+}
+
+static VkPipeline build_at_draw(const GraphicsKey& key, const ProgLayout& layout) {
+    NXFT("pipe.create");
+    VkPipeline pipe = build_graphics_pipeline(key, layout);
+    if (pipe) g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
+    return pipe;
+}
+
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count, MayDeferDraw may_defer) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1386,12 +1404,27 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         }
         return fs.pipe;
     }
+    const auto can_defer = [&] { return may_defer && pipeline_frames_flowing() && may_defer(key, count); };
     ensure_cache();
     auto& bucket = g_gfx[h];
     for (auto& e : bucket)
         if (e.first == key) {
             counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
-            if (e.up && e.up->state.load(std::memory_order_acquire) != 0) {
+            if (e.deferred_whole) {
+                if (e.up->state.load(std::memory_order_acquire) == 0) {
+                    if (can_defer()) {
+                        counters().whole_pipeline_draws_deferred.fetch_add(1, std::memory_order_relaxed);
+                        return VK_NULL_HANDLE;
+                    }
+                    if (prewarm_claim_draw(*e.up)) e.up->publish(build_at_draw(key, layout));
+                    else e.up->state.wait(0, std::memory_order_acquire);
+                }
+                e.second = e.up->pipe;
+                e.up->pipe = VK_NULL_HANDLE;
+                e.up.reset();
+                e.deferred_whole = false;    // a failed build is a settled null entry too
+                if (e.second) ++g_pipeline_count;
+            } else if (e.up && e.up->state.load(std::memory_order_acquire) != 0) {
                 gpl_take_upgrade(e.second, e.alt, e.up);
                 ++g_gfx_fast_gen;
             }
@@ -1404,19 +1437,24 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
             }
             return e.second;
         }
-    prewarm_init();
+    const bool async_whole = prewarm_init();
     VkPipeline pipe = VK_NULL_HANDLE;
     std::shared_ptr<PipeUpgrade> later;          // the key file's whole pipeline, still being built: it replaces the linked one
     // compiled ahead on a worker; one being compiled is linked from its parts meanwhile when they are built (else waited for)
-    if (prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, &later)) {
-        ++g_pipeline_count;
+    const ProgLayout* defer_layout = async_whole && can_defer() ? &layout : nullptr;
+    if (prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, &later, defer_layout)) {
+        if (pipe) ++g_pipeline_count;
+        else {
+            prewarm_record(key);
+            counters().whole_pipeline_draws_deferred.fetch_add(1, std::memory_order_relaxed);
+        }
         g_gfx_keys.add(1);
-        bucket.push_back({key, pipe, VK_NULL_HANDLE, nullptr});
+        bucket.push_back({key, pipe, VK_NULL_HANDLE, std::move(later), !pipe});
         return pipe;
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
-    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
+    pipe = gpl_link(key, layout, later ? nullptr : &up, async_whole && !defer_layout ? nullptr : &pending);
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
     if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
@@ -1435,12 +1473,8 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
         return VK_NULL_HANDLE;
     }
-    NXFT("pipe.create");
-    pipe = build_graphics_pipeline(key, layout);
-    if (pipe) {
-        ++g_pipeline_count;
-        g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
-    }
+    pipe = build_at_draw(key, layout);
+    if (pipe) ++g_pipeline_count;
     bucket.push_back({key, pipe, VK_NULL_HANDLE, up});   // up: the key file's build, when one is under way, replaces this one (same pipeline)
     return pipe;
 }
@@ -2166,6 +2200,7 @@ void pipeline_hot_shader_changed(const ShaderInfo* s) {
                 g_pipeline_count.sub(1);
                 ++dropped;
             }
+            later_pipeline(e->alt);
             e = bucket.erase(e);
             g_gfx_keys.sub(1);
         }
@@ -2200,12 +2235,12 @@ void pipeline_shutdown() {
     VkDevice d = vkdev();
     prewarm_shutdown();
     gpl_stop();
+    gpl_note_presents(0);
     if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
     for (auto& [h, bucket] : g_gfx)
         for (auto& e : bucket) {
             if (e.second) vkDestroyPipeline(d, e.second, nullptr);
             if (e.alt) vkDestroyPipeline(d, e.alt, nullptr);
-            if (e.up && e.up->state.load() == 1 && e.up->pipe) vkDestroyPipeline(d, e.up->pipe, nullptr);     // built and never taken
         }
     g_gfx.clear();
     g_gfx_keys.sub(g_gfx_keys.get());

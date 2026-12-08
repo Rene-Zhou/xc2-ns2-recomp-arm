@@ -29,6 +29,7 @@
 namespace nxrt::mem {
 namespace {
 
+std::atomic<uint64_t> fixed_epoch{1};
 std::atomic<WriteWatchForgetHook> forget_hook{nullptr};
 const uint64_t host_page = static_cast<uint64_t>(getpagesize());
 constexpr int8_t reserved = -1;
@@ -41,7 +42,7 @@ struct Region {
     uint64_t offset = 0;
 };
 
-std::mutex lock;
+std::shared_mutex lock;
 std::map<uint64_t, Region> regions;
 bool section_enabled = true;
 #ifndef __APPLE__
@@ -187,6 +188,7 @@ bool change(uint64_t addr, uint64_t size, Prot prot, Change op) {
     }
     std::fill(begin, finish, next);
     if (r.kind == Kind::Heap) ++epoch;
+    if (r.kind == Kind::Fixed) fixed_epoch.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -215,6 +217,7 @@ bool release_mapping(uint64_t addr, uint64_t size) {
 bool release(uint64_t addr) {
     auto it = regions.find(addr);
     if (it == regions.end() || !release_mapping(addr, it->second.size)) return false;
+    if (it->second.kind == Kind::Fixed) fixed_epoch.fetch_add(1, std::memory_order_release);
     regions.erase(it);
     return true;
 }
@@ -386,6 +389,21 @@ static bool accessible(uint64_t addr, uint64_t size, int required) {
                        [required](int8_t p) { return p >= 0 && (p & required) == required; });
 }
 
+GuestReadSpan::GuestReadSpan(uint64_t addr, size_t bytes) : guard_(lock) {
+    const auto it = containing(addr, 1);
+    if (it != regions.end() && bytes) {
+        const auto offset = addr - it->first;
+        const auto end = offset + std::min<uint64_t>(bytes, it->second.size - offset);
+        const auto& pages = it->second.pages;
+        const auto first = pages.begin() + offset / host_page;
+        const auto last = pages.begin() + (end - 1) / host_page + 1;
+        const auto hole = std::find_if(first, last, [](int8_t p) { return p < 0 || !(p & PROT_READ); });
+        const auto readable_end = hole == last ? end : (hole - pages.begin()) * host_page;
+        if (readable_end > offset) bytes_ = {reinterpret_cast<const unsigned char*>(addr), readable_end - offset};
+    }
+    if (bytes_.empty()) guard_.unlock();
+}
+
 // The ABI also permits runtime-provided data (e.g. a host typeinfo slot).
 // Like VirtualQuery on Windows, report readable mappings beyond our guest regions.
 static bool host_readable(uint64_t addr, uint64_t end) {
@@ -426,13 +444,15 @@ static bool host_readable(uint64_t addr, uint64_t end) {
 bool is_mapped(uint64_t addr, uint64_t size) {
     if (!size) return true;
     if (!addr || size > UINT64_MAX - addr) return false;
-    std::lock_guard guard(lock);
+    std::shared_lock guard(lock);
     if (containing(addr, size) != regions.end()) return accessible(addr, size, PROT_READ);
     return host_readable(addr, addr + size);
 }
 
+uint64_t fixed_mapping_epoch() { return fixed_epoch.load(std::memory_order_acquire); }
+
 bool copy_from_guest(void* dst, uint64_t addr, size_t size) {
-    std::lock_guard guard(lock);
+    std::shared_lock guard(lock);
     if (!accessible(addr, size, PROT_READ)) return false;
     std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
     return true;
@@ -476,7 +496,7 @@ bool init(const Config& cfg) {
     return true;
 }
 
-bool initialised() { std::lock_guard guard(lock); return ready; }
+bool initialised() { std::shared_lock guard(lock); return ready; }
 
 void shutdown() {
     std::lock_guard guard(lock);
@@ -487,6 +507,7 @@ void shutdown() {
         }
     }
     regions.clear();
+    fixed_epoch.fetch_add(1, std::memory_order_release);
     vm_clear();
 #ifndef __APPLE__
     if (section_fd >= 0) close(section_fd);
@@ -560,12 +581,12 @@ bool heap_create(uint64_t bytes) {
     return true;
 }
 
-bool heap_exists() { std::lock_guard guard(lock); return heap_size != 0; }
-bool heap_has_section() { std::lock_guard guard(lock); return heap_size && section_enabled; }
-uint64_t heap_reserved() { std::lock_guard guard(lock); return heap_size; }
-uint64_t heap_committed() { std::lock_guard guard(lock); return charged; }
-uint64_t heap_granted() { std::lock_guard guard(lock); return granted; }
-uint64_t heap_epoch() { std::lock_guard guard(lock); return epoch; }
+bool heap_exists() { std::shared_lock guard(lock); return heap_size != 0; }
+bool heap_has_section() { std::shared_lock guard(lock); return heap_size && section_enabled; }
+uint64_t heap_reserved() { std::shared_lock guard(lock); return heap_size; }
+uint64_t heap_committed() { std::shared_lock guard(lock); return charged; }
+uint64_t heap_granted() { std::shared_lock guard(lock); return granted; }
+uint64_t heap_epoch() { std::shared_lock guard(lock); return epoch; }
 
 static bool set_heap_grant(uint64_t offset, uint64_t size, bool enable) {
     std::lock_guard guard(lock);
@@ -591,7 +612,7 @@ bool heap_commit(uint64_t offset, uint64_t size) { return set_heap_grant(offset,
 bool heap_decommit(uint64_t offset, uint64_t size) { return set_heap_grant(offset, size, false); }
 
 int heap_rw_pages(uint64_t addr, uint64_t size) {
-    std::lock_guard guard(lock);
+    std::shared_lock guard(lock);
     const auto it = containing(addr, size);
     if (it == regions.end() || it->second.kind != Kind::Heap) return -1;
     if (!size) return 1;
@@ -647,18 +668,18 @@ bool heap_alias_unmap(uint64_t addr) { return unmap_view(addr, Kind::Alias); }
 bool heap_private_view_unmap(void* ptr) { return unmap_view(reinterpret_cast<uint64_t>(ptr), Kind::PrivateView); }
 
 void heap_alias_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) {
-    std::lock_guard guard(lock);
+    std::shared_lock guard(lock);
     for (const auto& [addr, r] : regions)
         if (r.kind == Kind::Alias) out.emplace_back(r.offset, r.size);
 }
 
 size_t heap_alias_count() {
-    std::lock_guard guard(lock);
+    std::shared_lock guard(lock);
     return std::count_if(regions.begin(), regions.end(), [](const auto& item) { return item.second.kind == Kind::Alias; });
 }
 
 bool heap_offset_of(uint64_t addr, uint64_t* offset) {
-    std::lock_guard guard(lock);
+    std::shared_lock guard(lock);
     auto it = containing(addr, 1);
     if (!offset || it == regions.end() || (it->second.kind != Kind::Alias && it->second.kind != Kind::Heap)) return false;
     *offset = it->second.offset + addr - it->first;

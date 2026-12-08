@@ -43,6 +43,8 @@ bool capture_valid(const Region* r, uint64_t first, uint64_t count);
 #endif
 // Owner: true when every page of the run is armed and nobody wrote it since.
 bool all_valid(const Region* r, uint64_t first, uint64_t count);
+// Snapshot of the tracker's valid bits. Does not poll for new guest writes.
+uint64_t count_valid(const Region* r);
 bool page_valid(const Region* r, uint64_t page);
 // Owner: some page of [first, first + count) is valid (pages past the region are not); word by word (rt agent).
 bool any_valid(const Region* r, uint64_t first, uint64_t count);

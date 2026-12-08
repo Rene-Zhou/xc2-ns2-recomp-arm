@@ -669,6 +669,13 @@ bool all_valid(const Region* r, uint64_t first, uint64_t count) {
     return all_set(r->valid.get(), first, count);
 }
 
+uint64_t count_valid(const Region* r) {
+    if (!r) return 0;
+    uint64_t count = 0;
+    for (uint64_t i = 0; i < r->nwords; ++i) count += std::popcount(r->valid[i].load(std::memory_order_acquire));
+    return count;
+}
+
 bool page_valid(const Region* r, uint64_t page) { return r && page < r->npages && test(r->valid.get(), page); }
 bool any_valid(const Region* r, uint64_t first, uint64_t count) {
     if (!r || !count || first >= r->npages) return false;
@@ -851,10 +858,8 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
 void release_written(Region* r, uint64_t pg) {
     if (!r || pg >= r->npages) return;
     ExclusiveLock lk(r);
-    const uint64_t b = bit(pg);
-    r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-    r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-    r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+    if (test(r->guard.get(), pg)) unguard_locked(r, pg, 1);
+    release_page(r, pg); // also restore write permission on non-VAMM pages
 }
 
 void take_written(Region* r, std::vector<uint64_t>& out) {

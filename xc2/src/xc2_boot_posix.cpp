@@ -7,6 +7,7 @@
 #include "nxrt/nvn.h"
 #include "xc2ns2_game.h"
 #include "nxrt/config.h"
+#include "../../third_party/fefw-recomp/runtime/platform/posix/diagnostics.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
 #include "nxrt/services.h"
@@ -24,7 +25,6 @@
 #include <signal.h>
 #include "nxrt/gfx.h"
 #include "nxrt/extras.h"
-#include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/nvn_backend.h"
 #ifdef XC2_NATIVE_MEDIA
@@ -74,6 +74,13 @@ extern "C" void xc2_audio301_install();
 #endif
 
 namespace {
+void flush_process_output() {
+#ifdef XC2_NATIVE_GRAPHICS
+    nxrt::nvn::backend_flush_caches();
+#endif
+    nxrt::stop_posix_diagnostics();
+}
+
 std::span<const ModEntry> modules;
 #ifdef XC2_NATIVE_GRAPHICS
 // A process-directed signal can land on a guest worker. Only the window thread
@@ -134,8 +141,8 @@ void pump_host_events() {
         NXLOG_I("boot", "Exit requested");
 #ifdef XC2_NATIVE_GRAPHICS
         nxrt::watchdog_stop();
-        nxrt::nvn::backend_flush_caches();
 #endif
+        flush_process_output();
         nxrt::log_flush();
         // Guest and shader workers can still be running. Avoid tearing down their shared state.
         std::_Exit(0);
@@ -433,10 +440,18 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
         nxrt::svc_set_busy_hook(pump);
         nxrt::kernel::set_blocked_hook(nxrt::kernel::current_thread()->host_tid, pump);
     }
+    nxrt::config_log_effective();
+    nxrt::hitch_start();
+    nxrt::soak_start();
+    nxrt::prof_sampler_start();
+    nxrt::ft::start_from_config();
+    nxrt::svc_set_exit_hook(flush_process_output);
 #ifdef XC2_NATIVE_GRAPHICS
     nxrt::watchdog_start();
 #endif
     nxrt::dispatch_call(ctx, rtld->base());
+    nxrt::svc_set_exit_hook(nullptr);
+    nxrt::stop_posix_diagnostics();
     xc2::stop_retail_main_hooks();
     const auto status = static_cast<int>(ctx->x[0] & 0xff);
     NXLOG_I("boot", "rtld returned %d; %s", status, nxrt::svc_summary().c_str());

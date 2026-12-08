@@ -109,6 +109,7 @@ struct GraphicsKey {
     uint8_t readonly_depth_test = 0;            // former zero-initialized padding in persisted pipeline records
     uint8_t single_mip_lod = 0;                 // also uses former zero-initialized padding
     uint8_t volume_layer = 0;                   // vertex stage routes a single-instance draw to its 3D target slice
+    uint8_t reserved_pad[4] = {};               // explicit zero-initialized padding before tess[] (included in kRestBytes)
     // Tessellation control and evaluation stages (null: none). Last, so that the prewarm key file keeps its record layout (it records the bytes
     // before these and never a tessellated key). A key with them has topology PATCH_LIST and patch_control_points = the NVN patch size.
     const ShaderInfo* tess[2] = {};
@@ -119,8 +120,9 @@ struct GraphicsKey {
     uint64_t hash() const;
 };
 
-// The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// Consult replay's draw policy only on a miss or a pending whole build. Required draws take over queued work.
+using MayDeferDraw = bool (*)(const GraphicsKey&, uint32_t count);
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count = 0, MayDeferDraw may_defer = nullptr);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 
@@ -158,17 +160,20 @@ void pipeline_cache_flush();
 // game to set a program's shaders. A draw finds the pipeline by content (shader hashes and key bytes), not by ShaderInfo pointer. The shader
 // parts of every recorded key are also built ahead (nvn_gpl.cpp), so a draw whose pipeline is still being built links it from the parts.
 struct PipeUpgrade;
-void prewarm_init();                                                      // loads the key file, queues its keys, starts the cache saver (idempotent)
+bool prewarm_init();                                                      // idempotent; true if draws may request async whole builds on this device
 void prewarm_record(const GraphicsKey& key);                              // a draw used this key (built, linked or waiting for its parts)
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many)
-// True with *out: the pipeline was built ahead. False: build it here, except that when a background build of it is under way and can_link()
-// says the draw can link it from parts now, *later gets the whole pipeline that will replace the linked one (link with no upgrade of its own).
-bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later);
+// True with *out for a ready pipeline, or with *later for a deferred whole build. On false, try GPL / synchronous creation;
+// *later can then be the whole pipeline that will replace a GPL link. defer_layout is supplied only for deferrable draws.
+bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later,
+                  const ProgLayout* defer_layout = nullptr);
+bool prewarm_claim_draw(PipeUpgrade& up);  // true: the required draw owns the build; false: its result is ready or in flight
 void prewarm_shutdown();                                                  // stops the workers (before the device is torn down)
 void prewarm_hot_disable();                                               // [nvn] spv_hot: the key file's pipelines were made from words that changed
 struct PrewarmStats {
     uint64_t recorded = 0, loaded = 0, queued = 0, built = 0, taken = 0, waited = 0, claimed = 0;
     uint64_t failed = 0, promoted = 0, linked_meanwhile = 0;   // builds that failed; jobs moved ahead by a program set; draws linked while the whole build ran
+    uint64_t requested_at_draw = 0;   // whole builds requested or adopted by deferrable draws
     double wait_ms = 0;
 };
 PrewarmStats prewarm_stats();
@@ -214,18 +219,22 @@ void pool_sets_shutdown();                       // device idle
 // state (the shaders of a program and three raster flags), so they are compiled by background threads when the game sets a program's
 // shaders, long before the draw whose blend state and formats are only known then. The draw links the parts.
 bool gpl_active();                                                   // enabled and supported (first call reads the settings)
-// The optimised pipeline that replaces a linked one: made by a background thread, taken by the draw side on a later lookup (state 1 = ready;
-// pipe may be null when the build failed). The linked pipeline stays in use until then.
+// A whole pipeline for a deferred draw or an upgrade to a linked pipeline (state 1 = ready, null pipe = failed).
+struct PrewarmJob;
 struct PipeUpgrade {
+    ~PipeUpgrade();    // destroys a completed pipeline that the render thread never took
+    void publish(VkPipeline result);
     std::atomic<int> state{0};
     VkPipeline pipe = VK_NULL_HANDLE;
+    std::weak_ptr<PrewarmJob> draw_job;  // only for a deferred whole build
 };
 // null: not possible for this key, build it whole. *up (when given) gets the upgrade the linked pipeline will be replaced by (null: none queued).
 VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up = nullptr, bool* pending = nullptr);
 // [nvn] gpl_async: a draw whose shader parts are not compiled yet gets no pipeline while frames are flowing (*pending = true: skip it and ask
-// again later); the parts compile on the background threads ahead of everything else. While the game loads (no present for 100 ms) the draw
+// again later); the parts compile on the background threads ahead of everything else. While the game loads (no recent presents) the draw
 // builds them itself as before, so one-time renders of a loading screen are never lost.
 void gpl_note_presents(uint64_t presents);   // the replay, once per submission: when presents were last seen moving
+bool pipeline_frames_flowing();
 bool gpl_ab_whole();                                                 // measurement only ([nvn] gpl_ab): true in the windows that run the optimised pipelines
 void gpl_take_upgrade(VkPipeline& current, VkPipeline& alt, std::shared_ptr<PipeUpgrade>& up);   // render thread: swaps in the finished optimised pipeline (the old one is destroyed once the GPU is done with it)
 void gpl_program(const ShaderInfo* const stages[6], bool covered);   // a program got its shaders: queue its shader parts (covered: the key file has pipelines for it, skip)

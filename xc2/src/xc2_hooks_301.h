@@ -42,18 +42,25 @@ namespace retail_301 {
 
 inline uint64_t fps_main_base = 0;
 inline int32_t interval_override = 0;
+inline std::atomic<uint64_t> interval_address{0};
+
 inline std::atomic<float> limiter_step{1.f / 60};
 inline std::atomic<float> game_step{1.f / 60};
 
 inline void host_vsync_period_301(Ctx* c) {
-    const uint64_t addr = fps_main_base + 0xe95460;
     int32_t interval = 1;
-    if (nxrt::mem::is_mapped(addr, sizeof interval)) {
+    struct Mapping { uint64_t addr = 0, epoch = 0; bool readable = false, writable = false; };
+    static thread_local Mapping mapping;
+    const uint64_t addr = interval_address.load(std::memory_order_relaxed);
+    const uint64_t epoch = nxrt::mem::fixed_mapping_epoch();
+    if (mapping.addr != addr || mapping.epoch != epoch) {
+        const bool readable = addr && nxrt::mem::is_mapped(addr, sizeof interval);
+        mapping = {addr, epoch, readable, readable && (nxrt::mem::vm_query(addr).perm & 2)};
+    }
+    if (mapping.readable) {
         std::memcpy(&interval, reinterpret_cast<const void*>(addr), sizeof interval);
-        if (interval_override && interval != interval_override && (nxrt::mem::vm_query(addr).perm & 2)) {
-            interval = interval_override;
-            std::memcpy(reinterpret_cast<void*>(addr), &interval, sizeof interval);
-        }
+        if (interval_override && interval != interval_override && mapping.writable &&
+            nxrt::mem::copy_to_guest(addr, &interval_override, sizeof interval)) interval = interval_override;
     }
     if (interval <= 0) interval = 2;
     // renderSyncSys waits on the target. Simulation follows the recent display time.
@@ -214,6 +221,7 @@ inline void set_frame_target(int64_t fps, nxrt::FrameLimiter* limiter) {
 }  // namespace retail_301
 
 inline void stop_retail_main_hooks() {
+    retail_301::interval_address.store(0, std::memory_order_relaxed);
 #ifdef XC2_NATIVE_GRAPHICS
     retail_301::poller.stop();
 #endif
@@ -249,6 +257,7 @@ inline void arm_frame_rate(uint64_t main_base, nxrt::FrameLimiter* limiter = nul
     fps_main_base = main_base;
     interval_override = nxrt::config_has("xc2", "fps_interval")
         ? static_cast<int32_t>(std::clamp<int64_t>(nxrt::config_get_int("xc2", "fps_interval", 2), 1, INT32_MAX)) : 0;
+    interval_address.store(main_base + 0xe95460, std::memory_order_relaxed);
     limiter_step = game_step = 1.f / static_cast<float>(fps);
     nxrt::fn_register(main_base + 0xba1320, host_vsync_period_301);
     arm_teardown_cadence_301(main_base, fps);

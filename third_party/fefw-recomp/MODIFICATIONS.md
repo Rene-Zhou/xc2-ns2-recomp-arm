@@ -1,5 +1,19 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Make `GraphicsKey` padding before `tess[]` explicit and zero-initialized so value-initialized keys match persisted prewarm records across stack frames.
+
+- 2026-12-08: Keep 3D color targets synchronous on first use and wait for device idle again after joining the NVN worker thread at backend shutdown.
+
+- 2026-12-08: Let required draws claim queued whole pipelines and take over a failed recorded build's live-shader retry. Render cube faces and array layers on first use. Age captured mirror pages from their last bind, keep evicted pages cold through CPU refills, and check the sweep budget every 64 pages. Read the vsync interval under the shared mapping lock and document POSIX guest-context sampling.
+
+- 2026-12-08: Wait for outstanding presents before destroying window textures at backend shutdown. Finalize the graphics test app's pools before reusing their address ranges.
+
+- 2026-12-08: Hash registered 4 KiB guest pages in place on Arm64 under a shared mapping lock. Shard large POSIX write-watch polls across persistent workers and preserve ordered dirty reports.
+
+- 2026-12-08: Compile missing whole scene pipelines on prewarm workers. Keep required draws synchronous and report deferred draws and failed builds.
+
+- 2026-12-08: Count tracked mirror pages from validity bitmaps, bound stale-page sweeps and age capture copies by presents. Restore Windows page write permission and clear guards in `release_written`. Close the frame CSV on backend exit, track fixed-mapping changes for cached hook reads, and support POSIX sampling of registered guest stacks alongside the hitch, soak and frame trace recorders.
+
 - 2026-12-08: Share the Vulkan pipeline cache reader with a read-only headless setup pass that warms Metal shader libraries before gameplay.
 
 - 2026-12-08: Publish lock-free SDK function-offset and direct HLE handler tables to lifted Arm64 indirect call sites (`flat_dispatch.h`, `dispatch.cpp`), preserving frame tracing, named stubs, and hook replacements in the slow fallback.

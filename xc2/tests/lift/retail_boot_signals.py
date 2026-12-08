@@ -2,6 +2,7 @@
 """Send a real terminal interrupt or process signal to the synthetic retail boot."""
 import fcntl
 import os
+from pathlib import Path
 import pty
 import signal
 import subprocess
@@ -37,6 +38,9 @@ def run(executable, case):
         with tempfile.TemporaryDirectory() as work:
             env = {k: v for k, v in os.environ.items() if not k.startswith(("NXRT_", "XC2_"))}
             env.update(NXRT_GFX_HIDDEN="1", SDL_AUDIO_DRIVER="dummy")
+            if case == "sigterm":
+                trace = Path(work, "quit.trace")
+                env.update(NXRT_PROF_TRACE=str(trace), NXRT_PROF_TRACE_EVENTS="1024")
             if case != "sigint":
                 env.update(NXRT_GFX_WINDOW_WIDTH="640", NXRT_GFX_WINDOW_HEIGHT="360")
             if case == "blocked":
@@ -60,6 +64,10 @@ def run(executable, case):
                             os.kill(child.pid, signum)
                         sent = True
                 status = child.wait()
+            if case == "sigterm" and sent:
+                if not trace.is_file() or "signal-fixture" not in trace.read_text():
+                    print("Window exit did not flush the final frame trace")
+                    return 1
         log = "".join(output)
         expected_exit = status == 0 and "play: ending the process (pass): exit requested" in log
         if sent and (expected_exit if window else status == -signal.SIGINT):

@@ -864,7 +864,8 @@ struct Mirror {
     mem::ww::Region* ww = nullptr;      // the CPU's writes to the pool's pages
     uint64_t npages = 0;
     std::vector<uint64_t> want;         // bitmap: a draw wanted the page while it was not valid
-    std::vector<uint32_t> copied_at;    // present count of the last copy (0: never)
+    std::vector<uint32_t> copied_at;    // present of last regular copy or first capture fill (0: untracked)
+    std::vector<uint32_t> capture_used_at; // most recent binding of each capture page
     std::vector<uint64_t> used;         // bitmap: a draw read the page from the copy since it was copied
     std::vector<uint8_t> score;         // copies in a row that the CPU overwrote before any draw read them
     std::vector<uint8_t> backoff;       // how often the page has been hot in a row (the hold doubles each time)
@@ -1093,6 +1094,16 @@ bool new_servable(const Mirror& m, uint64_t first, uint64_t last);
 
 bool range_valid(const Mirror& m, uint64_t first, uint64_t count) { return mem::ww::all_valid(m.ww, first, count); }
 
+// The copy belongs to this submission. Re-reading a guest page during a bind
+// can pick up a later frame and overwrite bytes already used by earlier draws.
+bool cap_valid(const Mirror& m, uint64_t first, uint64_t count) {
+#ifdef _WIN32
+    return range_valid(m, first, count);
+#else
+    return g_cur_frame ? mem::ww::capture_valid(m.ww, first, count) : range_valid(m, first, count);
+#endif
+}
+
 Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     if (pg->has_shadow || !device().features().external_memory_host) return nullptr;
     if (pg->mirror || pg->mirror_tried) return pg->mirror;
@@ -1134,6 +1145,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->want.assign(words, 0);
     m->copied_at.assign(static_cast<size_t>(m->npages), 0);
     m->used.assign(words, 0);
+    if (mirror_capture_on()) m->capture_used_at.resize(m->npages);
     m->score.assign(static_cast<size_t>(m->npages), 0);
     m->backoff.assign(static_cast<size_t>(m->npages), 0);
     m->hot_until.assign(static_cast<size_t>(m->npages), 0);
@@ -1186,7 +1198,7 @@ bool copyable(const Mirror& m, uint64_t i, uint32_t now) {
     return bit_get(m.want, i) && !page_valid(m, i) && !new_get(m, i) && m.hot_until[static_cast<size_t>(i)] <= now && !mem::ww::page_banned(m.ww, i);
 }
 
-// [nvn] mirror_valid_s (default 60; 0 = off): how long a page may stay valid without being copied again.
+// [nvn] mirror_valid_s (default 60; 0 = off): age since the last capture bind or regular mirror copy.
 //
 // A valid page is armed, so every write-watch poll walks it. Nothing ever released one: the pages the game uploads once (textures,
 // meshes, static buffers) stay armed for the whole session, and in a long one the poll grew from 0.7 ms to 11-15 ms a frame while the
@@ -1213,25 +1225,35 @@ void sweep_stale_pages(uint32_t now) {
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t released = 0, scanned = 0, old = 0, valid = 0, used = 0;
     std::lock_guard<std::mutex> lk(g_cap_mu);      // a game-thread capture holds this while it names pages
-    for (Mirror* mp : g_mirrors) {
-        Mirror& m = *mp;
-        if (!m.ww || m.npages == 0) continue;
-        for (uint64_t p = 0; p < m.npages; ++p) {
-            ++scanned;
-            const uint32_t c = m.copied_at[static_cast<size_t>(p)];
-            if (!c || now - c <= age) continue;
-            ++old;
-            if (!page_valid(m, p)) continue;        // the CPU wrote it: already not valid
-            ++valid;
-            if (!bit_get(m.used, p)) continue;      // never read from the copy: the normal path already handles it
-            ++used;
-            mem::ww::release_written(m.ww, p);      // not armed, not valid, written: the next bind copies it once more
-            m.copied_at[static_cast<size_t>(p)] = 0;
-            bit_put(m.used, p, false);
-            ++released;
-            if (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= kSweepBudgetNs) break;
+    // Resume where the budget expired, including when most pages are still young.
+    static size_t mirror_index = 0;
+    static uint64_t page = 0;
+    const bool capture = mirror_capture_on();
+    const uint64_t done = completed_serial();
+    for (size_t finished = 0; finished < g_mirrors.size();) {
+        if (mirror_index >= g_mirrors.size()) { mirror_index = 0; page = 0; }
+        Mirror& m = *g_mirrors[mirror_index];
+        if (!m.ww || page >= m.npages) {
+            ++mirror_index;
+            page = 0;
+            ++finished;
+            continue;
         }
-        if (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= kSweepBudgetNs) break;
+        if (scanned && (scanned % 64) == 0 && std::chrono::steady_clock::now() - t0 >= std::chrono::nanoseconds(kSweepBudgetNs)) break;
+        const uint64_t p = page++;
+        ++scanned;
+        if (!m.copied_at[p]) continue;
+        const uint32_t last_use = capture ? m.capture_used_at[p] : m.copied_at[p];
+        if (now - last_use <= age || (capture && m.gpu_wr[p] > done)) continue;
+        ++old;
+        if (!(capture ? cap_valid(m, p, 1) : page_valid(m, p))) continue;
+        ++valid;
+        if (!bit_get(m.used, p)) continue;      // never read from the copy: the normal path already handles it
+        ++used;
+        mem::ww::release_written(m.ww, p);      // not armed, not valid, written: the next bind copies it once more
+        m.copied_at[static_cast<size_t>(p)] = 0;
+        if (!capture) bit_put(m.used, p, false);
+        ++released;
     }
     if (released || std::getenv("NXRT_MIRROR_SWEEP_DIAG")) {
         NXLOG_I(kTag, "pool sweep: mirrors %zu, scanned %llu, older %llu, valid %llu, used %llu, released %llu (age %u presents)",
@@ -1246,11 +1268,15 @@ void log_summary(uint32_t now) {
     if (now - last < 1200) return;
     last = now;
     uint64_t valid = 0, hot = 0;
-    for (const Mirror* m : g_mirrors)
-        for (uint64_t p = 0; p < m->npages; ++p) {
-            valid += page_valid(*m, p) ? 1 : 0;
-            hot += m->hot_until[static_cast<size_t>(p)] > now ? 1 : 0;
-        }
+    struct Summary { const Mirror* mirror; uint64_t valid; };
+    std::vector<Summary> top;
+    top.reserve(g_mirrors.size());
+    for (const Mirror* m : g_mirrors) {
+        const uint64_t pages = mem::ww::count_valid(m->ww);
+        top.push_back({m, pages});
+        valid += pages;
+        hot += std::count_if(m->hot_until.begin(), m->hot_until.end(), [now](uint32_t until) { return until > now; });
+    }
     NXLOG_I(kTag, "pool mirrors: %zu, %llu MiB, valid %llu MiB, hot %llu KiB; binds to mirrors %lld, to pools %lld; copied %lld MiB; write faults %llu",
             g_mirrors.size(), static_cast<unsigned long long>(g_mirror_bytes >> 20), static_cast<unsigned long long>(valid * kPageBytes >> 20),
             static_cast<unsigned long long>(hot * kPageBytes >> 10), static_cast<long long>(g_st_dev_binds.load()), static_cast<long long>(g_st_host_binds.load()),
@@ -1263,13 +1289,11 @@ void log_summary(uint32_t now) {
             (long long)g_wr_pages[4], (long long)g_wr_calls[5], (long long)g_wr_pages[5]);
     NXLOG_I(kTag, "pool mirror binds not eligible: outside a pool %lld, over 64 MiB %lld, pool without a copy %lld, across two chunks %lld, no chunk %lld",
             (long long)g_skip_why[0], (long long)g_skip_why[1], (long long)g_skip_why[2], (long long)g_skip_why[3], (long long)g_skip_why[4]);
-    std::vector<const Mirror*> top(g_mirrors.begin(), g_mirrors.end());
-    std::sort(top.begin(), top.end(), [](const Mirror* a, const Mirror* b) { return a->st_copied > b->st_copied; });
+    std::sort(top.begin(), top.end(), [](const Summary& a, const Summary& b) { return a.mirror->st_copied > b.mirror->st_copied; });
     for (size_t i = 0; i < top.size() && i < 6; ++i) {
-        uint64_t v = 0;
-        for (uint64_t p = 0; p < top[i]->npages; ++p) v += page_valid(*top[i], p) ? 1 : 0;
-        NXLOG_I(kTag, "  mirror of %llu KiB (flags 0x%x): valid %llu KiB, copied %lld KiB, written by the CPU after a copy %lld KiB", (unsigned long long)(top[i]->npages * 4),
-                top[i]->pool_flags, (unsigned long long)(v * 4), (long long)(top[i]->st_copied * 4), (long long)(top[i]->st_written * 4));
+        const auto [m, pages] = top[i];
+        NXLOG_I(kTag, "  mirror of %llu KiB (flags 0x%x): valid %llu KiB, copied %lld KiB, written by the CPU after a copy %lld KiB", (unsigned long long)(m->npages * 4),
+                m->pool_flags, (unsigned long long)(pages * 4), (long long)(m->st_copied * 4), (long long)(m->st_written * 4));
     }
 }
 
@@ -1480,16 +1504,6 @@ void cap_log() {
     for (int64_t& e : g_cap_esc) e = 0;
 }
 
-// The copy belongs to this submission. Re-reading a guest page during a bind
-// can pick up a later frame and overwrite bytes already used by earlier draws.
-bool cap_valid(const Mirror& m, uint64_t first, uint64_t count) {
-#ifdef _WIN32
-    return range_valid(m, first, count);
-#else
-    return g_cur_frame ? mem::ww::capture_valid(m.ww, first, count) : range_valid(m, first, count);
-#endif
-}
-
 bool cap_arm_copy(Mirror& m, uint64_t first, uint64_t count, void* dst) {
 #ifdef _WIN32
     if (!arm_timed(m.ww, first, count)) return false;
@@ -1512,6 +1526,7 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
 }
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
+    const uint32_t now = presents_now();
     bool any_copied = false;
     uint64_t p = first;
     while (p <= last) {
@@ -1540,6 +1555,8 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         any_copied |= pc != VK_NULL_HANDLE;
         g_cap_first += static_cast<int64_t>(len);
         for (uint64_t i = p; i < q; ++i) {   // diag: [nvn] mirror_capture reuses `used` as "was in the copy once", st_* as page counts
+            m.copied_at[i] = now ? now : 1;
+            m.gpu_wr[i] = 0;
             if (bit_get(m.used, i)) { g_cap_again += static_cast<int64_t>(kPageBytes); ++m.st_copied; }
             else { bit_put(m.used, i, true); ++m.st_written; }
         }
@@ -1714,6 +1731,14 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
         return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
     }
     if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
+    const uint32_t now = presents_now();
+    std::fill_n(m->capture_used_at.begin() + plan.first_page, plan.last_page - plan.first_page + 1, now ? now : 1);
+    // A writable binding may leave the only current bytes on the GPU. Keep those
+    // pages through write-back, or until destruction for bindings without write-back.
+    if (write || gfx_no_wb) {
+        const uint64_t serial = gfx_no_wb ? UINT64_MAX : current_serial();
+        for (uint64_t p = plan.first_page; p <= plan.last_page; ++p) m->gpu_wr[p] = std::max(m->gpu_wr[p], serial);
+    }
     ++g_cap_binds;
     const uint64_t end_off = std::min<uint64_t>(poff + plan.size, m->npages * kPageBytes);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }
@@ -1737,6 +1762,8 @@ void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void*
     Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     if (last >= m.npages || !cap_valid(m, first, last - first + 1)) return;   // not in the copy: its first use reads the pool
+    const uint64_t serial = current_serial();
+    for (uint64_t p = first; p <= last; ++p) m.gpu_wr[p] = std::max(m.gpu_wr[p], serial);
     const uint64_t end_off = poff + size;
     visit_mirror_chunks(m, poff, end_off, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
         const uint64_t begin = std::max(poff, c_lo), end = std::min(end_off, c_hi);
@@ -1900,6 +1927,13 @@ void cap_put(CaptureUploads& uploads, Mirror& m, VkBuffer buf, uint64_t src, uin
     }
     if (a < hi) spans.emplace_back(a, hi);
     if (spans.empty()) return;
+    // A complete CPU refill supersedes any older GPU-only contents. Partial
+    // refills must retain the pages containing excluded GPU writes.
+    for (const auto& [begin, end] : spans) {
+        const auto first = (begin + kPageBytes - 1) / kPageBytes;
+        const auto past = end / kPageBytes;
+        if (first < past) std::fill(m.gpu_wr.begin() + first, m.gpu_wr.begin() + past, 0);
+    }
     visit_mirror_chunks(m, lo, hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
         for (const auto& sp : spans) {
             const uint64_t sub_lo = std::max(sp.first, c_lo), sub_hi = std::min(sp.second, c_hi);
@@ -1922,7 +1956,6 @@ void mirror_capture_begin(Frame& f) {
     NXFT_MIN("mirror.capture", 1000000);
     const auto t0 = std::chrono::steady_clock::now();
     g_cap_pc = VK_NULL_HANDLE;
-    cap_log();
     std::shared_ptr<MirrorCapture> cap = std::move(g_cap_next);
     g_cap_next.reset();
     const uint64_t done_now = poll_completed();
@@ -1939,12 +1972,18 @@ void mirror_capture_begin(Frame& f) {
         for (const CapRun& r : cap->runs) {
             if (r.m != last) { last = r.m; alive = mirror_alive(r.m, r.id) && mirror_has_any_chunk(*r.m); if (alive) excl_for(r.m, cap->done, excl); }
             if (!alive) continue;
-            if (track_cpu_wr) {
-                const uint64_t p0 = r.lo / kPageBytes, p1 = std::min<uint64_t>((r.hi + kPageBytes - 1) / kPageBytes, r.m->npages);
-                for (uint64_t p = p0; p < p1; ++p) r.m->cpu_wr_at[static_cast<size_t>(p)] = cpu_stamp;
+            const uint64_t p0 = r.lo / kPageBytes, p1 = std::min<uint64_t>((r.hi + kPageBytes - 1) / kPageBytes, r.m->npages);
+            if (track_cpu_wr) std::fill_n(r.m->cpu_wr_at.begin() + p0, p1 - p0, cpu_stamp);
+            // An earlier submission may have swept pages after this run was captured.
+            for (uint64_t p = p0; p < p1;) {
+                while (p < p1 && !r.m->copied_at[p]) ++p;
+                const uint64_t first = p;
+                while (p < p1 && r.m->copied_at[p]) ++p;
+                if (first == p) break;
+                const uint64_t lo = first * kPageBytes, hi = p * kPageBytes;
+                cap_put(uploads, *r.m, r.a->buf.buffer, r.src + (lo - r.lo), lo, hi, excl);
+                g_cap_poll += static_cast<int64_t>(hi - lo);
             }
-            cap_put(uploads, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
-            g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
         }
         for (const auto& l : cap->lost)
             if (mirror_alive(l.first, l.first->cap_id)) mem::ww::release_written(l.first->ww, l.second);
@@ -1974,6 +2013,8 @@ void mirror_capture_begin(Frame& f) {
             size_t count = 0;
             do {
                 const uint64_t page = pages[i++];
+                // release_written also reports intentional evictions. They stay cold until the next bind.
+                if (!m.copied_at[page]) break;
                 if (!vamm && !cap_arm_copy(m, page, 1, captured + count * kPageBytes)) break;
                 ++count;
             } while (i < pages.size() && pages[i] == first + count && (vamm || count < batch_pages));
@@ -2356,14 +2397,19 @@ void mirror_begin_submit(Frame& f, bool on) {
         return;
     }
     const uint32_t now = presents_now();
-    log_summary(now);
-    sweep_stale_pages(now);
     g_cur_frame = &f;
     g_snap_used = 0;
     g_snap_cache.clear();
     g_snap_blk.clear();
     g_snap_ubo_blk.clear();
-    if (mirror_capture_on()) { mirror_capture_begin(f); return; }
+    if (mirror_capture_on()) {
+        mirror_capture_begin(f);
+        log_summary(now); // count the validity bits after this submission has polled
+        cap_log();
+        sweep_stale_pages(now);
+        return;
+    }
+    sweep_stale_pages(now);
     {
         static uint32_t last = 0;
         if (now - last >= 1200 && cpu_snapshot_on()) {
@@ -2445,6 +2491,7 @@ void mirror_begin_submit(Frame& f, bool on) {
             i = j;
         }
     }
+    log_summary(now);
     if (!staged.empty()) {   // [nvn] mirror_cpu_snapshot: the runs read at replay
         if (!barrier_done) {
             memory_barrier(f.cb);
