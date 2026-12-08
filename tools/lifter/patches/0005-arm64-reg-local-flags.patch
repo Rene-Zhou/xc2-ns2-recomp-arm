@@ -56,7 +56,7 @@ index 0000000..ba00253
 +        if self.op == 'fcmp':
 +            # Unordered sets NZCV to 0011. Negated ordered comparisons include NaNs.
 +            return ('a == b', 'a != b', '!(a < b)', 'a < b', 'a < b', '!(a < b)',
-+                    'std::isunordered(a, b)', '!std::isunordered(a, b)', '!(a <= b)', 'a <= b',
++                    '__builtin_isunordered(a, b)', '!__builtin_isunordered(a, b)', '!(a <= b)', 'a <= b',
 +                    'a >= b', '!(a >= b)', 'a > b', '!(a > b)')[cc]
 +        s = 'int64_t' if self.sf else 'int32_t'
 +        n = f'({s}(r) < 0)'

@@ -1,5 +1,9 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Publish lock-free SDK function-offset and direct HLE handler tables to lifted Arm64 indirect call sites (`flat_dispatch.h`, `dispatch.cpp`), preserving frame tracing, named stubs, and hook replacements in the slow fallback.
+
+- 2026-12-08: Add native AArch64 NEON SIMD, hardware floating-point, reciprocal/rsqrt estimate, half-precision conversion, `RBIT`, and `CRC32` fast paths in `recomp/include/nxrecomp/` while preserving bit-exact NaN payload precedence and Tier-2 `FRSQRTS` NaN sign handling.
+
 - 2026-12-08: Include <algorithm> in test_nvn_scene_clear.cpp for std::none_of on libstdc++ (Linux Arm64).
 
 - 2026-12-07: Group compatible Apple GPU draws to a small cube array's faces and mip levels in one layered pass. Preserve each mip's loaded pixels and copy back the touched layers before the guest can read them.

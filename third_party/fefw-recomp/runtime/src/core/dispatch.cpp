@@ -401,7 +401,7 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
     // HLE thunks live in their own address range, away from every lifted function: direct flat-array dispatch with zero LOCK XADD.
     const bool in_hle_range = addr - mem::kHleBase < mem::kHleSize;
     bool trace_hle = false;
-    if (in_hle_range) {
+    if (in_hle_range && (addr & 15) == 0) {
         const size_t idx = thunk_index(addr);
         trace_hle = hle_trace_on() || ft::on();
         if (!trace_hle) {
@@ -410,7 +410,7 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
                 return;
             }
         }
-    } else {
+    } else if (!in_hle_range) {
         if (GuestFn fn = main_flat_function(addr)) {
             fn(c);
             return;
