@@ -45,6 +45,8 @@ From the extracted package, run `python3 "$kit/tools/setup/xc2_setup.py" --insta
 
 The native cache entry point is `python3 "$kit/tools/setup/xc2_setup.py" --prepare-cache --install "$XC2_INSTALL"`. The installation directory supplies `exefs/`, `romfs/bf2.ard` and the locally linked `xc2_boot`. The native runner captures runtime shader blocks, waits for the operator to exit, and translates captured blocks even after an incomplete run. For retail 3.0.1, setup requires a recorded game frame, at least 12,132 indexed archive translations and five translated programs observed in game requests outside that archive. Refreshing translations retains valid shaders stored only in the existing preload pack. In a terminal, Ctrl+C closes the foreground run. Setup records that result separately in `setup/status.json` and retains the archive shaders if prefill cannot finish.
 
+On macOS, installation and resumed preparation finish with a Metal cache step. The installed player opens its configured Vulkan pipeline cache (default `pipeline_cache.bin`) on a headless device. This lets Metal compile cached shader libraries during setup. A cold run can take about a minute on M5. The step also runs when the SPIR-V cache is already complete. It reads the saved pipeline cache without rewriting it and skips an absent or disabled cache. If preparation fails, setup records a note and the player can prepare graphics at launch. See `setup/metal-prepare.log` for the driver result.
+
 ## The seven Windows steps
 
 Each one is skipped when its artifact is already there, so a second run is nearly free.

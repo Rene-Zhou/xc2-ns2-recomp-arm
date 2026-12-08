@@ -266,12 +266,17 @@ void saver_main() {
     log_set_thread_name("nvn-cache-save");
     std::unique_lock<std::mutex> lk(g_mu);
     uint64_t logged = 0;
+    bool reported_restore = false;
     auto next_summary = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     auto next_cache_save = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!g_stop) {
         g_cv.wait_for(lk, std::chrono::seconds(2), [] { return g_stop; });
         if (g_stop) break;
         const auto now_tp = std::chrono::steady_clock::now();
+        if (!reported_restore && pipeline_cache_restore_is_slow()) {
+            reported_restore = true;
+            NXLOG_I(kTag, "Preparing graphics from the saved pipeline cache. Shader compilation may take a minute.");
+        }
         const uint64_t sig = g_stats.recorded + g_stats.queued * 3 + g_stats.built * 5 + g_stats.taken * 7 + g_stats.waited * 11 + g_stats.claimed * 13 +
                              g_stats.linked_meanwhile * 17 + g_stats.promoted * 19;
         if (sig != logged) {                       // the process may end without a shutdown: say what the prewarm did while it runs

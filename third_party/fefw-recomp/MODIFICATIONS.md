@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-08: Share the Vulkan pipeline cache reader with a read-only headless setup pass that warms Metal shader libraries before gameplay.
+
 - 2026-12-08: Publish lock-free SDK function-offset and direct HLE handler tables to lifted Arm64 indirect call sites (`flat_dispatch.h`, `dispatch.cpp`), preserving frame tracing, named stubs, and hook replacements in the slow fallback.
 
 - 2026-12-08: Add native AArch64 NEON SIMD, hardware floating-point, reciprocal/rsqrt estimate, half-precision conversion, `RBIT`, and `CRC32` fast paths in `recomp/include/nxrecomp/` while preserving bit-exact NaN payload precedence and Tier-2 `FRSQRTS` NaN sign handling.

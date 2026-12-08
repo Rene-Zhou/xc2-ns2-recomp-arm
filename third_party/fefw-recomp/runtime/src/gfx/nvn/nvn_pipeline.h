@@ -146,6 +146,7 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
 
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.
 bool pipeline_cache_dirty();
+bool pipeline_cache_restore_is_slow();
 void pipeline_cache_save();
 void pipeline_cache_flush();
 

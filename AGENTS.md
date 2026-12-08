@@ -47,7 +47,7 @@ cmake --build "$out/lift" --parallel
 ctest --test-dir "$out/lift" --output-on-failure
 ```
 
-On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the Vulkan/NVN rendering and pool tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`, `nvn_pool_import`, `nvn_staged_pool`, `nvn_refused_pool_import`, `nvn_disjoint_pool_copy`, `nvn_capture_frame_batch`, `nvn_bind_plan`, and `play_posix`) run with Khronos validation enabled (**74/74** tests with `NXRT_BUILD_GRAPHICS=ON`, or **34/34** media-only headless). See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
+On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the Vulkan/NVN rendering and pool tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`, `nvn_pool_import`, `nvn_staged_pool`, `nvn_refused_pool_import`, `nvn_disjoint_pool_copy`, `nvn_capture_frame_batch`, `nvn_bind_plan`, and `play_posix`) run with Khronos validation enabled (**78/78** tests with `NXRT_BUILD_GRAPHICS=ON`, or **34/34** media-only headless). See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
 ## Before committing or opening a PR
 

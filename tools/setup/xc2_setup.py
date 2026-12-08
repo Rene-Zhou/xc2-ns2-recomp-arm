@@ -2644,6 +2644,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
             # Record the game's actual requests so unrelated entries from another cache cannot count.
             env["NXRT_NVN_DUMP_ALL"] = "1"
         r.log("  prefill: starting the headless runtime; close the session with Ctrl+C when ready")
+        if sys.platform == "darwin":
+            r.note_progress("Preparing shader data and Metal libraries on this Mac")
     else:
         r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
     full = os.environ.copy()
@@ -3078,7 +3080,8 @@ def native_setup():
         cli.error("--exefs and --romfs apply to --install-arm64")
     import fcntl
     runner = Runner(args.install.resolve(), False)
-    runner.total_steps = 3 if args.install_arm64 else 1
+    prepare_metal = sys.platform == "darwin"
+    runner.total_steps = (3 if args.install_arm64 else 1) + int(prepare_metal)
     kit = args.repo.resolve()
     with (runner.state_dir / "prepare-cache.lock").open("a") as lock:
         try:
@@ -3091,6 +3094,15 @@ def native_setup():
             runner.write_status(state="failed")
             return 1
         ok = step_shaders_package(runner, kit, runner.install, Path(sys.executable), args.jobs, native=True)
+        if ok and prepare_metal:
+            started = runner.step("metal")
+            detail = "Preparing the saved graphics cache for Metal on this Mac"
+            runner.log(detail)
+            runner.note_progress(detail)
+            rc = runner.run([runner.install / "xc2_boot", "--warm-pipeline-cache",
+                             "--log", runner.state_dir / "metal-prepare.log"], cwd=runner.install)
+            note = "" if rc == 0 else "Metal prewarm unavailable; the player will prepare graphics at launch (see setup.log)"
+            runner.end_step("metal", started, True, note)
         runner.write_status(state="done" if ok else "failed")
     return 0 if ok else 1
 

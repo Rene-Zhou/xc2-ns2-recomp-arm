@@ -16,7 +16,7 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 | Target / Environment | CI / Synthetic Status | Retail 3.0.1 Status & Notes |
 |---|---|---|
-| **Apple Silicon (`macos-arm64` + MoltenVK)** | **77/77 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
+| **Apple Silicon (`macos-arm64` + MoltenVK)** | **78/78 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
 | **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | **Passing CI** on `ubuntu-24.04-arm` (74-target graphics-enabled CTest suite under Mesa `lavapipe` + Khronos validation; tests requiring a live display/import skip cleanly with exit 77) | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. **Hardware Arm64 GPU retail playtesting pending.** |
 
 ## What is verified on CI & local Arm64 harnesses
@@ -77,3 +77,9 @@ The 225-second route used a warm cache, native 1920×1080 scene and HDR10 swapch
 | Goldmouth Return Port | 212–222 | 600 | 60.08 | 17.42 | 18.09 |
 
 In the Goldmouth telemetry windows ending near 201 and 211 s, the presenting guest thread recorded 21,207 and 22,051 NVN records per frame in 5.28 and 5.47 ms/frame. The corresponding recording times were 7.18 and 8.25 ms/frame at `7439de5`, and 13.47 and 12.13 ms/frame at `169b125`. In the window ending near 221 s, recording took 4.21 ms/frame with 17,931 records per frame, compared with 6.62 and 12.17 ms/frame at about 19,550–19,580 records per frame in the earlier runs. All four Plan B timing windows exceeded the 16.67 ms budget at P99.
+
+### Preparing the Metal pipeline cache on M5
+
+The installed player took 53.040 s to restore a 34,034,115-byte pipeline cache on a headless M5 device. The pipeline cache and SPIR-V preload pack retained their SHA-256 hashes. On the next windowed launch, 55.4 ms elapsed from the start of prewarm to the cache-loaded message, and 7.54 ms separated the fourth and fifth present returns. This moves the cold library compilation into setup. Future launches still depend on the Metal system cache.
+
+An independent run through `--prepare-cache` used a test copy of the pipeline cache with whitespace changes to its Metal source to trigger cold compilation. Preparation took 53.334 s. The subsequent windowed launch restored the same test cache in 50.3 ms from the start of driver restoration to completion. During a separate cold launch, the SDL main thread handled a scripted close request in 6.5 ms while restoration was still running.
