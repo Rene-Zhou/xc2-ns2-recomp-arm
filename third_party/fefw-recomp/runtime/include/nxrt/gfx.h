@@ -180,6 +180,7 @@ public:
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
     const VkPhysicalDeviceProperties& properties() const { return props_; }
+    VkDriverId driver_id() const { return driver_id_; }
     const DeviceFeatures& features() const { return features_; }
     const DeviceLimitsExt& limits_ext() const { return limits_; }
     const std::vector<GpuInfo>& gpus() const { return gpus_; }
@@ -240,6 +241,7 @@ private:
     mutable std::mutex queue_mutex_;
     VmaAllocator vma_ = nullptr;
     VkPhysicalDeviceProperties props_ = {};
+    VkDriverId driver_id_{};
     DeviceFeatures features_;
     DeviceLimitsExt limits_;
     std::vector<GpuInfo> gpus_;

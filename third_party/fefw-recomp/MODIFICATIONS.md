@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Use the existing Vulkan output blit on Adreno 830 with Turnip when the native scene already matches the visible output. Compiling the retail spatial upscale on this path exhausted host memory.
+
 - 2026-12-08: Make `GraphicsKey` padding before `tess[]` explicit and zero-initialized so value-initialized keys match persisted prewarm records across stack frames.
 
 - 2026-12-08: Keep 3D color targets synchronous on first use and wait for device idle again after joining the NVN worker thread at backend shutdown.

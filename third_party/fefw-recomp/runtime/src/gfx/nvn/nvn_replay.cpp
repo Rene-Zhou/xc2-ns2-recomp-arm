@@ -6701,13 +6701,24 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     const float src_sc = tex_scale(src);
     const float out_sc = output_scale_live();
     const uint32_t q_out_h = quality_output_height_live();
-    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
-    const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
-                                             : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
-    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
-    const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-    if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+    if (se.width == 0 || se.height == 0) return false;
+    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) {
+        // Turnip on the Adreno 830 exhausts host memory compiling this spatial upscale.
+        // The native scene already matches the game's visible output inside its 4K window texture.
+        if (!known_hash || device().driver_id() != VK_DRIVER_ID_MESA_TURNIP || device().properties().deviceID != 0x44050000)
+            return false;
+        const auto viewport = game_viewport_info();
+        if (!viewport.apply_present_crop || viewport.base_w != se.width || viewport.base_h != se.height)
+            return false;
+    } else {
+        const float dst_h = static_cast<float>(dst->b.height);
+        const float dst_want_est = q_out_h > 0 ? static_cast<float>(q_out_h) / dst_h
+                                               : std::clamp(std::round(out_sc * 1080.0f) / dst_h, 1.0f, std::max(1.0f, out_sc));
+        if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
+        const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
+        if (se.width != est_w && src_sc < 1.99f) return false;
+    }
     out_texture_read(src);
     end_pass(true);
     tex_ensure_current(src, *F);
