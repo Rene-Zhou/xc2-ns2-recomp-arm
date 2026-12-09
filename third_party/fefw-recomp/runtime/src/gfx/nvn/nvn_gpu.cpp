@@ -1499,7 +1499,9 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     if (wait == SubmitWait::Captured && g->prepare_during_retirement.exchange(false, std::memory_order_acq_rel)) {
         bool inline_only = false;
         prepared = prepare_lists(lists, inline_only);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
         if (prepared) counters().prepared_lists.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (inline_only) wait = SubmitWait::None;
     }
     return queue_submit([lists, cap, prepared](Frame& f) {
@@ -1902,7 +1904,9 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
 
 const char* const kCounterGauges[] = {"nvn.cnt.draws", "nvn.cnt.passes", "nvn.cnt.pass_breaks", "nvn.cnt.dispatches", "nvn.cnt.clears", "nvn.cnt.copies",
                                       "nvn.cnt.submits", "nvn.cnt.descriptor_sets", "nvn.cnt.staged_snapshots", "nvn.cnt.staged_budget_waits",
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
                                       "nvn.cnt.prepared_lists", "nvn.cnt.prepared_input_bytes", "nvn.cnt.reused_input_bytes", "nvn.cnt.prefetched_chunks",
+#endif
                                       "nvn.cnt.staged_prefixes", "nvn.cnt.staged_async_writers", "nvn.cnt.whole_pipeline_draws_deferred"};
 
 void register_counter_gauges() {
@@ -1916,10 +1920,12 @@ void register_counter_gauges() {
     reg("nvn.cnt.clears", &Counters::clears);
     reg("nvn.cnt.copies", &Counters::copies);
     reg("nvn.cnt.submits", &Counters::submits);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
     reg("nvn.cnt.prepared_lists", &Counters::prepared_lists);
     reg("nvn.cnt.prepared_input_bytes", &Counters::prepared_input_bytes);
     reg("nvn.cnt.reused_input_bytes", &Counters::reused_input_bytes);
     reg("nvn.cnt.prefetched_chunks", &Counters::prefetched_chunks);
+#endif
     reg("nvn.cnt.staged_snapshots", &Counters::staged_snapshots);
     reg("nvn.cnt.staged_budget_waits", &Counters::staged_budget_waits);
     reg("nvn.cnt.staged_prefixes", &Counters::staged_prefixes);

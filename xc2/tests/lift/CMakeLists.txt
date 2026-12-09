@@ -13,6 +13,8 @@ add_custom_command(OUTPUT "${guest}"
 nxrecomp_add_module(lifted_guest INPUT "${guest}" NAME sample KIND static_elf SHARDS 1 JOBS 1)
 xc2_configure_lifted_target(lifted_guest)
 
+# The gated retirement fixtures inspect which capture and prefetch paths ran.
+set(NXRT_NVN_CAPTURE_COUNTERS ON)
 add_subdirectory("../../../third_party/fefw-recomp/runtime/platform/posix" nxrt-posix)
 add_executable(run_lifted_guest host.cpp)
 target_link_libraries(run_lifted_guest PRIVATE lifted_guest nxrt_loader)

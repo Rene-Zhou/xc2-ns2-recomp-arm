@@ -8962,7 +8962,9 @@ void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64
         }
         plan.inputs.resize(n);
         if (used) plan.bytes = std::move(bytes);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
         counters().prepared_input_bytes.fetch_add(used, std::memory_order_relaxed);
+#endif
     } catch (const std::bad_alloc&) {
         plan.bytes.reset();
     }

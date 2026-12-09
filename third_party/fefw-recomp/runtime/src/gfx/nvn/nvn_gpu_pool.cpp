@@ -404,7 +404,9 @@ bool prefetch_shadow(VkBufferCreateInfo info, PoolChunk* take = nullptr) {
         take->off = offset;
         take->size = info.size;
         take->tried = true;
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
         counters().prefetched_chunks.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
     g_refill_shadows = g_spare_count < g_spare_shadows.size();
     if (g_refill_shadows) {
@@ -969,7 +971,9 @@ void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb) {
         auto* original = reserve_input(f, r, prepared);
         if (prepared) {
             std::memcpy(mapped, prepared, size);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
             counters().reused_input_bytes.fetch_add(size, std::memory_order_relaxed);
+#endif
         } else {
             copy_range(r, original ? original : mapped, false);
         }

@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Compile staged preparation and pool-prefetch counters only in diagnostics and the graphics test build.
+
 - 2026-12-09: Seed the coherent chunk reserve at large-pool registration and prioritize the first buffer on its background worker.
 
 - 2026-12-09: Prepare one following staged submission during writer retirement, publish query reports and events after payload readback, and preallocate bounded coherent pool chunks on the import worker. Share Turnip device predicates and verify draw-selected fragment variants and compact RG views.
