@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Prepare one following staged submission during writer retirement, publish query reports and events after payload readback, and preallocate bounded coherent pool chunks on the import worker. Share Turnip device predicates and verify draw-selected fragment variants and compact RG views.
+
 - 2026-12-09: Allow Vulkan devices to opt into read-only early depth tests, explicit single-mip LOD and compact RG sampling. Add the `[nvn]` settings `defer_storage_usage` and `group_cube_mips`, both defaulting to `auto`. Enable compact RG sampling and cube-array grouping by default on the measured Turnip Adreno 830.
 
 - 2026-12-09: Require integral two-thirds extents for reduced effects and document graphics binding invalidation across passes.

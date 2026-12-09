@@ -40,6 +40,9 @@
 #include "nxrt/log.h"
 #include "api_dlss.h"
 #include "nvn_decoded.h"
+#ifndef _WIN32
+#include "../../../platform/posix/memory_copy.h"
+#endif
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
@@ -6926,7 +6929,7 @@ void flush_pending_reports() {
     }
     bool has_stamp_after = false;
     for (const PendingReport& r : g_pending_reports) {
-        gpu_wrote(r.address, 16, kWriteUpdate);
+        gpu_wrote(r.address, 16, kWriteReport);
         if (r.query < 0) {
             struct { uint64_t counter, timestamp; } rep = {0, r.timestamp};
             vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset, sizeof rep, &rep);
@@ -7110,7 +7113,7 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
             return;
         }
     }
-    do_write_memory(address, &rep, sizeof rep);
+    do_write_memory(address, &rep, sizeof rep, kWriteReport);
     if (query < 0) return;
     flush_write_mem_barrier();
     const BufRef b = resolve_buffer(address, sizeof rep);
@@ -7847,7 +7850,21 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
     return false;
 }
 
+}  // namespace
+
 enum class OcclusionWindow { Outer, SingleDraw, Overwritten };
+
+// A submitter owns immutable references to every prepared child, even if a
+// guest recycles its command memory while an earlier writer holds the GPU.
+struct PreparedLists {
+    struct Input { uint64_t begin, end; size_t offset = 0; bool validate = true; };
+    std::vector<Input> inputs;
+    std::unique_ptr<uint8_t[]> bytes;
+    std::unordered_map<uint64_t, Ref<CmdList>> children;
+    std::unordered_map<const P_Counter*, OcclusionWindow> occlusion;
+};
+
+namespace {
 
 // Only a report exposes this counter. A second reset in the same straight-line
 // list discards the count, including samples from load/store or clear operations.
@@ -7868,7 +7885,61 @@ OcclusionWindow occlusion_window(RecordReader look) {
     return OcclusionWindow::Outer;
 }
 
-void run_list(const CmdList& list, int depth) {
+// Only these records consume exclusively inline data. Each allowlisted opcode
+// sets local replay state. Syncs, conditional rendering and deferred push data
+// must be inspected in queue order before the submitting guest can continue.
+bool inline_state(const RecordReader& r) {
+    switch (r.op()) {
+    case Op::Nop: case Op::BindVertexAttribs: case Op::BindVertexStreams:
+    case Op::BindBlend: case Op::BindColor: case Op::BindChannelMask:
+    case Op::BindDepthStencil: case Op::BindPolygon: case Op::BindMultisample:
+    case Op::SetViewports: case Op::SetScissors: case Op::SetDepthRanges:
+    case Op::SetDepthBounds: case Op::SetBlendColor: case Op::SetStencil:
+        return true;
+    case Op::PushConstants: return r.payload<P_PushConstants>().address == 0;
+    default: return false;
+    }
+}
+
+// This pass uses only recorded bytes and the command handle registry. It can
+// run on the guest while GPU results are still being published by the renderer.
+void prepare_list(const CmdList& list, int depth, PreparedLists& plan, bool& inline_only, size_t& budget) {
+    if (depth > kMaxDepth || list.record_count > budget) { inline_only = false; return; }
+    budget -= list.record_count;
+    auto input = [&](uint64_t addr, uint64_t size) {
+        if (addr && size && size <= (1u << 20) && addr <= UINT64_MAX - size && plan.inputs.size() < 2048)
+            plan.inputs.push_back({addr, addr + size});
+    };
+    for (RecordReader r(list); r.next();) {
+        if (r.op() == Op::CopyBufferToBuffer) {
+            const auto& copy = r.payload<P_CopyBufferToBuffer>();
+            input(copy.src, copy.size);
+        } else if (r.op() == Op::BindBuffers) {
+            const auto& bind = r.payload<P_BindBuffers>();
+            if (bind.kind == kBufVertex || bind.kind == kBufUniform) {
+                const auto* ranges = reinterpret_cast<const NVNbufferRange*>(r.blob<P_BindBuffers>());
+                for (uint32_t i = 0; i < bind.count; ++i) input(ranges[i].address, ranges[i].size);
+            }
+        }
+        if (r.op() == Op::CallCommands) {
+            const auto& call = r.payload<P_CallCommands>();
+            const auto* handles = reinterpret_cast<const uint64_t*>(r.blob<P_CallCommands>());
+            for (uint32_t i = 0; i < call.count; ++i) {
+                if (!budget) { inline_only = false; return; }
+                --budget;
+                auto [entry, inserted] = plan.children.try_emplace(handles[i]);
+                if (inserted) entry->second = handle_lookup(handles[i]);
+                if (entry->second) prepare_list(*entry->second, depth + 1, plan, inline_only, budget);
+            }
+        } else {
+            if (!inline_state(r)) inline_only = false;
+            if (r.op() == Op::ResetCounter && r.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED)
+                plan.occlusion.try_emplace(&r.payload<P_Counter>(), occlusion_window(r));
+        }
+    }
+}
+
+void run_list(const CmdList& list, int depth, const PreparedLists* prepared) {
     if (depth > kMaxDepth) { log_once("depth", "CallCommands nesting too deep"); return; }
     ++g_sub_lists;
     const bool sb_on = same_binds_on();
@@ -8420,7 +8491,7 @@ void run_list(const CmdList& list, int depth) {
                     }
                     rep.counter = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? g_prims_generated : g_prims_xfb;
                     note_report(p.address, rep.counter);
-                    if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                    if (p.address) do_write_memory(p.address, &rep, sizeof rep, kWriteReport);
                     break;
                 }
                 // TIMESTAMP_TOP is a timestamp too (taken when the command reaches the top of the pipe): its counter word is 0 like TIMESTAMP's
@@ -8428,21 +8499,25 @@ void run_list(const CmdList& list, int depth) {
                 if (!stamp) note_unsupported("statistics counters other than samples passed, primitives generated and feedback primitives written are reported as non-zero");
                 if (stamp) rep.counter = 0;
                 note_report(p.address, rep.counter);
-                if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                if (p.address) do_write_memory(p.address, &rep, sizeof rep, kWriteReport);
                 break;
             }
             case Op::ReportValue: {
                 const auto& p = r.payload<P_ReportValue>();
                 struct { uint64_t counter, timestamp; } rep = {p.value, timestamp_ns()};
                 note_report(p.address, rep.counter);
-                if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                if (p.address) do_write_memory(p.address, &rep, sizeof rep, kWriteReport);
                 break;
             }
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
                     earlyz_init();
-                    const OcclusionWindow window = (g_docc_on || g_trace) ? OcclusionWindow::Outer : occlusion_window(r);
+                    OcclusionWindow window = OcclusionWindow::Outer;
+                    if (!g_docc_on && !g_trace) {
+                        if (prepared && prepared->occlusion.contains(&p)) window = prepared->occlusion.at(&p);
+                        else window = occlusion_window(r);
+                    }
                     const bool single = window == OcclusionWindow::SingleDraw && !g_earlyz_on && !g_xfb_active;
                     const bool overwritten = window == OcclusionWindow::Overwritten;
                     // Query resets and closing an outer query both require leaving rendering.
@@ -8556,8 +8631,9 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_CallCommands>();
                 const uint64_t* h = reinterpret_cast<const uint64_t*>(r.blob<P_CallCommands>());
                 for (uint32_t i = 0; i < p.count; ++i) {
-                    Ref<CmdList> l = handle_lookup(h[i]);
-                    if (l) run_list(*l, depth + 1);
+                    Ref<CmdList> l = prepared && prepared->children.contains(h[i])
+                        ? prepared->children.at(h[i]) : handle_lookup(h[i]);
+                    if (l) run_list(*l, depth + 1, prepared);
                     else log_once("missing-handle", "CallCommands of an unknown handle skipped");
                 }
                 break;
@@ -8847,8 +8923,84 @@ void replay_begin_submit(Frame& f) {
     }
 }
 
-void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists) {
+// This runs with queue order fixed. The previous writer is the only producer
+// that can precede us. Private fixed mappings cannot share an aliased heap
+// backing. Holes, possible overlaps and entries beyond the byte budget keep
+// their ordinary render-thread capture.
+void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs) {
+#ifndef _WIN32
+    constexpr size_t limit = 2u << 20;
+    if (out_any() || plan.inputs.empty()) return;
+    try {
+        std::sort(plan.inputs.begin(), plan.inputs.end(), [](auto a, auto b) { return a.begin < b.begin; });
+        size_t n = 0;
+        for (const auto r : plan.inputs) {
+            if (r.begin < writer_end && writer_begin < r.end) continue;
+            if (n && plan.inputs[n - 1].end >= r.begin)
+                plan.inputs[n - 1].end = std::max(plan.inputs[n - 1].end, r.end);
+            else plan.inputs[n++] = r;
+        }
+        plan.inputs.resize(n);
+        size_t capacity = 0;
+        for (const auto& r : plan.inputs) {
+            const size_t size = r.end - r.begin;
+            if (size <= limit - capacity) capacity += size;
+        }
+        if (!capacity) return;
+        auto bytes = std::make_unique_for_overwrite<uint8_t[]>(capacity);
+        n = 0;
+        size_t used = 0;
+        for (auto r : plan.inputs) {
+            const size_t size = r.end - r.begin;
+            if (size > capacity - used) continue;
+            bool private_fixed = false;
+            if (!mem::capture_guest_input(bytes.get() + used, r.begin, size, &private_fixed)) continue;
+            r.offset = used;
+            r.validate = queued_jobs || !private_fixed;
+            used += size;
+            plan.inputs[n++] = r;
+        }
+        plan.inputs.resize(n);
+        if (used) plan.bytes = std::move(bytes);
+        counters().prepared_input_bytes.fetch_add(used, std::memory_order_relaxed);
+    } catch (const std::bad_alloc&) {
+        plan.bytes.reset();
+    }
+#endif
+}
+
+const uint8_t* prepared_source(const PreparedLists& plan, uint64_t addr, size_t size) {
+    auto it = std::lower_bound(plan.inputs.begin(), plan.inputs.end(), addr,
+        [](const auto& r, uint64_t key) { return r.end <= key; });
+    if (it == plan.inputs.end() || addr < it->begin || size > it->end - addr) return nullptr;
+    const uint8_t* source = plan.bytes.get() + it->offset + (addr - it->begin);
+#ifndef _WIN32
+    // A preceding present may run movie/cheat callbacks, and a heap mapping
+    // can alias a writer at a different VA. Recheck both at the point at which
+    // ordinary replay would have copied these bytes.
+    if (it->validate && !mem::guest_input_matches(addr, source, size)) return nullptr;
+#endif
+    return source;
+}
+
+std::shared_ptr<PreparedLists> prepare_lists(const std::vector<Ref<CmdList>>& lists, bool& inline_only) {
+    inline_only = false;
+    try {
+        auto plan = std::make_shared<PreparedLists>();
+        bool complete = true;
+        size_t budget = 65536;
+        for (const auto& list : lists)
+            if (list) prepare_list(*list, 0, *plan, complete, budget);
+        inline_only = complete;
+        return plan;
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
+void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists, const PreparedLists* prepared) {
     F = &f;
+    if (prepared && prepared->bytes) f.prepared_inputs = prepared;
     {   // [nvn] spv_hot: a .spv edited while the game runs is read again here, between frames, and the modules and pipelines made from the old
         // words are dropped; the next draw that needs the shader builds them from the new file (ShaderCache::hot_poll).
         static std::vector<const ShaderInfo*> reloaded;
@@ -8858,8 +9010,10 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists) {
     }
     RsScope rs(kRsAll);
     for (const Ref<CmdList>& l : lists)
-        if (l) run_list(*l, 0);
+        if (l) run_list(*l, 0, prepared);
 }
+
+const GraphicsKey& last_draw_key_for_test() { return g_pipe_key; }
 
 void replay_request_trace() { g_trace_req.store(true); }
 void replay_sample_view_changed() { g_dirty |= kDesc; ++g_bind_gen; }

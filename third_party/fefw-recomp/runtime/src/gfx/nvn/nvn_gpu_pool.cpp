@@ -103,9 +103,9 @@ struct PoolRange {
 struct StagedPools {
     std::vector<PoolRange> uploads, readbacks, aliases;
     std::vector<PoolRange> prefix_uploads;
-    std::vector<PoolRange> events;          // guest-pollable words in NVN signal order
-    std::vector<uint64_t> event_addresses;  // sorted at publication to exclude them from bulk copies
-    size_t prefix_writes = 0, prefix_events = 0;
+    std::vector<PoolRange> signals;         // query reports and event words in NVN order
+    std::vector<std::pair<uint64_t, uint64_t>> signal_ranges;  // guest address intervals excluded from bulk copies
+    size_t prefix_writes = 0, prefix_signals = 0;
     bool publish_changes = false;
 };
 
@@ -131,6 +131,7 @@ struct InputSpan {
     const PoolChunk* chunk;
     uint64_t lo, hi;
     size_t offset;
+    const uint8_t* prepared;  // stable until this render job has published its writer
 };
 struct InputCapture {
     std::vector<InputSpan> spans;
@@ -139,13 +140,14 @@ struct InputCapture {
 };
 thread_local InputCapture g_inputs;
 
-uint8_t* reserve_input(Frame& f, const PoolRange& r) {
+uint8_t* reserve_input(Frame& f, const PoolRange& r, const uint8_t* prepared) {
     if (!f.capture_staged_inputs) return nullptr;
     constexpr size_t limit = 32u << 20;
     const size_t size = r.hi - r.lo, off = g_inputs.used;
     if (size <= limit - off && g_inputs.spans.size() < 32768) {
         try {
-            g_inputs.spans.push_back({r.chunk, r.lo, r.hi, off});
+            g_inputs.spans.push_back({r.chunk, r.lo, r.hi, off, prepared});
+            if (prepared) return nullptr;
             if (g_inputs.bytes.size() < off + size) g_inputs.bytes.resize(off + size);
             g_inputs.used += size;
             return g_inputs.bytes.data() + off;
@@ -165,7 +167,8 @@ bool visit_input(PoolRange r, Fn fn) {
     while (r.lo < r.hi) {
         if (it == g_inputs.spans.end() || it->chunk != r.chunk || it->lo > r.lo) return false;
         const uint64_t end = std::min(it->hi, r.hi);
-        fn(r.lo, end, g_inputs.bytes.data() + it->offset + (r.lo - it->lo));
+        const uint8_t* version = it->prepared ? it->prepared : g_inputs.bytes.data() + it->offset;
+        fn(r.lo, end, version + (r.lo - it->lo));
         r.lo = end;
         ++it;
     }
@@ -192,14 +195,15 @@ void each_alias(PoolGpu* pool, const PoolChunk& target, uint64_t lo, uint64_t hi
     for (const PoolChunk& span : pool->spans) visit(span);
 }
 
-void staged_note_write(Frame& f, PoolGpu* pg, const PoolChunk* c, uint64_t lo, uint64_t hi, bool event = false) {
+void staged_note_write(Frame& f, PoolGpu* pg, const PoolChunk* c, uint64_t lo, uint64_t hi, bool signal = false) {
     const PoolRange write{pg, c, lo, hi};
     if (c->staged) {
         auto& st = staged_pools(f);
         st.readbacks.push_back(write);
-        if (event) {
-            st.events.push_back(write);
-            st.event_addresses.push_back(reinterpret_cast<uint64_t>(pg->base) + lo);
+        if (signal) {
+            st.signals.push_back(write);
+            const uint64_t base = reinterpret_cast<uint64_t>(pg->base);
+            st.signal_ranges.emplace_back(base + lo, base + hi);
         }
     }
     if (pg->chunks.size() > 1) {
@@ -366,6 +370,47 @@ VkResult create_shadow(PoolChunk& c, VkBufferCreateInfo ci) {
     return VK_SUCCESS;
 }
 
+// On shadow-only devices the expensive chunk allocation has no guest address
+// or contents until the first upload. Keep at most two equal-sized buffers
+// ready, shared by all chunked pools. A miss still uses the normal allocator.
+std::mutex g_pf_mu;
+std::condition_variable g_pf_cv;
+std::deque<Ref<MemoryPool>> g_pf_queue;
+std::thread g_pf_thread;
+bool g_pf_stop = false;
+std::vector<PoolChunk> g_spare_shadows;
+VkBufferCreateInfo g_spare_info{};
+bool g_refill_shadows = false;
+
+void prefetch_loop();
+
+bool take_spare_shadow(PoolChunk& c, VkBufferCreateInfo info) {
+    static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);
+    if (!enabled || info.size > (64ull << 20)) return false;
+    std::lock_guard lk(g_pf_mu);
+    if (g_pf_stop) return false;
+    if (!g_spare_info.size) {
+        g_spare_info = info;
+        g_spare_info.pNext = nullptr;
+        g_spare_shadows.reserve(2);
+    }
+    if (info.size != g_spare_info.size || info.usage != g_spare_info.usage) return false;
+    const bool ready = !g_spare_shadows.empty();
+    if (ready) {
+        const auto offset = c.off;
+        counters().prefetched_chunks.fetch_add(1, std::memory_order_relaxed);
+        c = g_spare_shadows.back();
+        g_spare_shadows.pop_back();
+        c.off = offset;
+        c.size = info.size;
+        c.tried = true;
+    }
+    g_refill_shadows = true;
+    if (!g_pf_thread.joinable()) g_pf_thread = std::thread(prefetch_loop);
+    g_pf_cv.notify_all();
+    return ready;
+}
+
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
 bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
     c.tried = true;
@@ -391,7 +436,9 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.off = off;
         c.size = size;
         c.tried = true;
-        const VkResult r = create_shadow(c, bci);
+        const bool ready = !dev.features().external_memory_host && g->chunks.size() > 1 &&
+                           size == g->clen && take_spare_shadow(c, bci);
+        const VkResult r = ready ? VK_SUCCESS : create_shadow(c, bci);
         if (r == VK_SUCCESS) {
             if (!g->has_shadow)
                 NXLOG_I(kTag, "pool %p uses a host-visible shadow buffer (VK_EXT_external_memory_host: %s, result %d)",
@@ -649,22 +696,30 @@ PoolChunk* pool_range(PoolGpu* g, uint64_t off, uint64_t size) {
 // ---- background import --------------------------------------------------------------------------------------------------
 // One worker thread imports pools as they are created. The pool is kept alive by a reference while it is queued or running; the render
 // thread, when it needs a pool that is still in flight, waits for it instead of importing a second time.
-std::mutex g_pf_mu;
-std::condition_variable g_pf_cv;
-std::deque<Ref<MemoryPool>> g_pf_queue;
-std::thread g_pf_thread;
-bool g_pf_stop = false;
-
 void prefetch_loop() {
     log_set_thread_name("nvn-pool-import");
     for (;;) {
         Ref<MemoryPool> p;
+        VkBufferCreateInfo spare{};
         {
             std::unique_lock<std::mutex> lk(g_pf_mu);
-            g_pf_cv.wait(lk, [] { return g_pf_stop || !g_pf_queue.empty(); });
+            g_pf_cv.wait(lk, [] { return g_pf_stop || !g_pf_queue.empty() || g_refill_shadows; });
             if (g_pf_stop) return;
-            p = std::move(g_pf_queue.front());
-            g_pf_queue.pop_front();
+            if (!g_pf_queue.empty()) {
+                p = std::move(g_pf_queue.front());
+                g_pf_queue.pop_front();
+            } else {
+                spare = g_spare_info;
+            }
+        }
+        if (spare.size) {
+            PoolChunk chunk;
+            const VkResult result = create_shadow(chunk, spare);
+            if (result != VK_SUCCESS) destroy_chunk(chunk, false);
+            std::lock_guard lk(g_pf_mu);
+            if (result == VK_SUCCESS) g_spare_shadows.push_back(chunk);
+            g_refill_shadows = result == VK_SUCCESS && g_spare_shadows.size() < 2;
+            continue;
         }
         int expect = 1;
         if (!p->prefetch.compare_exchange_strong(expect, 3)) continue;   // the render thread needed it first and imports it itself
@@ -844,6 +899,9 @@ bool finish_staged_input_capture(Frame& f) {
     }
     size_t external_bytes = 0;
     for (const auto& r : f.staged->readbacks) {
+        const uint64_t base = reinterpret_cast<uint64_t>(r.pool->base);
+        f.writer_begin = std::min(f.writer_begin, base + r.lo);
+        f.writer_end = std::max(f.writer_end, base + r.hi);
         // Sparse or external mappings need OS-mediated writes. Bound the
         // worst-case number of disjoint byte runs before releasing the caller.
 #ifndef _WIN32
@@ -880,12 +938,17 @@ void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb) {
     each_new_pool_range(f.staged->uploads, f.staged->prefix_uploads, [&](const PoolRange& r) {
         const VkDeviceSize dst_offset = r.lo - r.chunk->off;
         auto* mapped = snapshot ? static_cast<uint8_t*>(snapshot->mapped) + offset : r.chunk->mapped + dst_offset;
-        if (auto* original = reserve_input(f, r)) {
-            copy_range(r, original, false);
-            std::memcpy(mapped, original, r.hi - r.lo);
+        const size_t size = r.hi - r.lo;
+        const uint64_t address = reinterpret_cast<uint64_t>(r.pool->base) + r.lo;
+        const auto* prepared = f.prepared_inputs ? prepared_source(*f.prepared_inputs, address, size) : nullptr;
+        auto* original = reserve_input(f, r, prepared);
+        if (prepared) {
+            std::memcpy(mapped, prepared, size);
+            counters().reused_input_bytes.fetch_add(size, std::memory_order_relaxed);
         } else {
-            copy_range(r, mapped, false);
+            copy_range(r, original ? original : mapped, false);
         }
+        if (original) std::memcpy(mapped, original, size);
         if (!snapshot) return;
         if (r.chunk->buffer != dst || count == copies.size()) {
             flush();
@@ -917,19 +980,18 @@ void staged_begin_tail(Frame& f) {
 
 void staged_commit_prefix(Frame& f) {
     f.staged->prefix_writes = f.staged->readbacks.size();
-    f.staged->prefix_events = f.staged->events.size();
+    f.staged->prefix_signals = f.staged->signals.size();
 }
 
 void staged_readback(Frame& f, bool prefix_only) {
     auto& st = *f.staged;
     if (prefix_only) {
         st.readbacks.resize(st.prefix_writes);
-        st.events.resize(st.prefix_events);
-        st.event_addresses.resize(st.prefix_events);
+        st.signals.resize(st.prefix_signals);
+        st.signal_ranges.resize(st.prefix_signals);
     }
-    // Alias copies executed in NVN command order. All chunks now agree on
-    // overlapping bytes. Withhold event words even within a larger SSBO copy:
-    // another guest thread can poll the mapped word without waiting on a sync.
+    // Withhold reports and event words even within a larger storage write.
+    // A guest thread can poll them through a second mapping without a fence.
     auto publish = [&](PoolRange r) {
         auto* mapped = r.chunk->mapped + (r.lo - r.chunk->off);
         if (!st.publish_changes) {
@@ -959,28 +1021,40 @@ void staged_readback(Frame& f, bool prefix_only) {
         });
     };
     coalesce_pool_ranges(st.readbacks);
-    std::sort(st.event_addresses.begin(), st.event_addresses.end());
+    std::sort(st.signal_ranges.begin(), st.signal_ranges.end());
+    // A report can overlap another report or an event. Merge these intervals
+    // before binary search so their end addresses also increase monotonically.
+    size_t n = 0;
+    for (const auto range : st.signal_ranges) {
+        if (n && range.first <= st.signal_ranges[n - 1].second)
+            st.signal_ranges[n - 1].second = std::max(st.signal_ranges[n - 1].second, range.second);
+        else st.signal_ranges[n++] = range;
+    }
+    st.signal_ranges.resize(n);
     for (auto r : st.readbacks) {
-        if (!st.event_addresses.empty()) {
-            const uint64_t base = reinterpret_cast<uint64_t>(r.pool->base);
-            auto e = std::lower_bound(st.event_addresses.begin(), st.event_addresses.end(), base + r.lo - 3);
-            for (; e != st.event_addresses.end() && *e < base + r.hi; ++e) {
-                if (*e > base + r.lo) publish({r.pool, r.chunk, r.lo, *e - base});
-                r.lo = std::max(r.lo, *e + 4 - base);
-            }
+        const uint64_t base = reinterpret_cast<uint64_t>(r.pool->base);
+        auto it = std::lower_bound(st.signal_ranges.begin(), st.signal_ranges.end(), base + r.lo,
+            [](const auto& range, uint64_t address) { return range.second <= address; });
+        for (; it != st.signal_ranges.end() && it->first < base + r.hi; ++it) {
+            if (it->first > base + r.lo) publish({r.pool, r.chunk, r.lo, it->first - base});
+            r.lo = std::max(r.lo, it->second - base);
         }
         if (r.lo < r.hi) publish(r);
     }
-    for (const auto& e : st.events) {
-        const uint64_t addr = reinterpret_cast<uint64_t>(e.pool->base) + e.lo;
-        uint32_t value;
-        std::memcpy(&value, e.chunk->mapped + (e.lo - e.chunk->off), sizeof(value));
+    for (const auto& signal : st.signals) {
+        const uint64_t addr = reinterpret_cast<uint64_t>(signal.pool->base) + signal.lo;
+        uint8_t* src = signal.chunk->mapped + (signal.lo - signal.chunk->off);
+        const size_t size = signal.hi - signal.lo;
 #ifndef _WIN32
-        if (mem::store_guest_word_release(addr, value)) continue;
+        if (size == 4) {
+            uint32_t value;
+            std::memcpy(&value, src, sizeof(value));
+            if (mem::store_guest_word_release(addr, value)) continue;
+        }
+        if (size == 16 && mem::store_guest_report_release(addr, src)) continue;
 #endif
-        // Unregistered host allocations and revoked mappings use the OS copy.
         std::atomic_thread_fence(std::memory_order_release);
-        copy_range(e, e.chunk->mapped + (e.lo - e.chunk->off), true);
+        copy_range(signal, src, true);
     }
 }
 
@@ -994,6 +1068,10 @@ void pool_shutdown() {
     if (g_pf_thread.joinable()) g_pf_thread.join();
     {
         std::lock_guard<std::mutex> lk(g_pf_mu);
+        for (auto& chunk : g_spare_shadows) destroy_chunk(chunk, false);
+        g_spare_shadows.clear();
+        g_spare_info = {};
+        g_refill_shadows = false;
         g_pf_stop = false;           // a later back end (tests bring it up and down) starts clean
     }
     std::vector<PoolGpu*> left;
@@ -2527,11 +2605,11 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
         if (pg && pg->has_shadow) {
             const uint64_t lo = gpu_address - reinterpret_cast<uint64_t>(pg->base);
             const PoolChunk* c = pool_range(pg, lo, size);
-            if (c && size <= c->off + c->size - lo) staged_note_write(*frame, pg, c, lo, lo + size, use == kWriteEvent);
+            if (c && size <= c->off + c->size - lo) staged_note_write(*frame, pg, c, lo, lo + size, use == kWriteEvent || use == kWriteReport);
         }
     }
     if (g_mirrors.empty() || !size) return false;
-    if (use == kWriteEvent) use = kWriteUpdate;
+    if (use == kWriteEvent || use == kWriteReport) use = kWriteUpdate;
     if (mirror_capture_on()) {
         if (use == kWriteUpdate) return false;   // do_write_memory writes the copy too (mirror_capture_update)
         g_cap_pool_writes++;

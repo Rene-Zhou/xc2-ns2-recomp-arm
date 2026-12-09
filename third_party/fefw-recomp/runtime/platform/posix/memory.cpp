@@ -451,6 +451,20 @@ bool is_mapped(uint64_t addr, uint64_t size) {
 
 uint64_t fixed_mapping_epoch() { return fixed_epoch.load(std::memory_order_acquire); }
 
+bool capture_guest_input(void* dst, uint64_t addr, size_t size, bool* private_fixed) {
+    std::shared_lock guard(lock);
+    const auto it = containing(addr, size);
+    if (it == regions.end() || !accessible(addr, size, PROT_READ)) return false;
+    *private_fixed = it->second.kind == Kind::Fixed;
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
+    return true;
+}
+
+bool guest_input_matches(uint64_t addr, const void* bytes, size_t size) {
+    std::shared_lock guard(lock);
+    return accessible(addr, size, PROT_READ) && !std::memcmp(reinterpret_cast<const void*>(addr), bytes, size);
+}
+
 bool copy_from_guest(void* dst, uint64_t addr, size_t size) {
     std::shared_lock guard(lock);
     if (!accessible(addr, size, PROT_READ)) return false;
@@ -499,6 +513,18 @@ bool copy_changed_to_guest(uint64_t addr, const uint8_t* before, const uint8_t* 
             if (before[off + i] != block[i]) dst[off + i] = block[i];
         }
     }
+    return true;
+}
+
+bool store_guest_report_release(uint64_t addr, const uint8_t* report) {
+    std::lock_guard guard(lock);
+    if (addr % alignof(uint64_t) || !writable_regions(addr, 16)) return false;
+    uint64_t words[2];
+    std::memcpy(words, report, sizeof(words));
+    auto* dst = reinterpret_cast<uint64_t*>(addr);
+    // The report timestamp is the guest's completion marker.
+    std::atomic_ref<uint64_t>(dst[0]).store(words[0], std::memory_order_release);
+    std::atomic_ref<uint64_t>(dst[1]).store(words[1], std::memory_order_release);
     return true;
 }
 

@@ -985,19 +985,19 @@ NXTEST(loop_samples_preserve_rg_discard_and_readonly_depth) {
     }
     CHECK_EQ(bad, 0u);
     gpu::run_on_render_thread([&] {
-        const bool apple = app.dev->properties().vendorID == 0x106b;
-        gpu::GraphicsKey key;
-        key.stage[0] = &vs;
-        key.stage[1] = &fs;
-        gpu::StageModules base{}, early{}, lod{};
-        CHECK(resolve_stage_modules(key, &base));
-        key.readonly_depth_test = 1;
-        CHECK(resolve_stage_modules(key, &early));
-        key.readonly_depth_test = 0;
-        key.single_mip_lod = 1;
-        CHECK(resolve_stage_modules(key, &lod));
-        CHECK_EQ(early.m[1] != base.m[1], nxrt::config_get_bool("nvn", "readonly_depth_early", apple));
-        CHECK_EQ(lod.m[1] != base.m[1], nxrt::config_get_bool("nvn", "single_mip_lod", apple));
+        const auto& key = gpu::last_draw_key_for_test();
+        const auto& opts = gpu::pass_optimizations();
+        if (std::getenv("NXRT_TEST_EXPECT_FRAGMENT_VARIANTS")) {
+            CHECK(opts.readonly_depth_early);
+            CHECK(opts.single_mip_lod);
+            CHECK(opts.compact_rg_textures);
+        }
+        CHECK(key.stage[1] == &fs);
+        CHECK_EQ(bool(key.readonly_depth_test), opts.readonly_depth_early);
+        CHECK_EQ(bool(key.single_mip_lod), opts.single_mip_lod);
+        gpu::ViewRequest sampled_view;
+        sampled_view.component = 1;
+        CHECK_EQ(bool(gpu::tex_rg_copy_view(texture, sampled_view)), opts.compact_rg_textures);
     });
     CHECK_EQ(app.validation().errors, 0ull);
     unbind_guest(&guest);

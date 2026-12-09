@@ -48,6 +48,7 @@ struct Counters {
     std::atomic<uint64_t> whole_pipeline_draws_deferred{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
+    std::atomic<uint64_t> prepared_lists{0}, prepared_input_bytes{0}, reused_input_bytes{0}, prefetched_chunks{0};
     std::atomic<uint64_t> staged_snapshots{0}, staged_budget_waits{0}, staged_prefixes{0}, staged_async_writers{0};
     std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
@@ -86,11 +87,14 @@ struct UploadAlloc {
 
 inline constexpr uint32_t kMaxStagedParts = 3; // early parts per guest submission
 struct StagedPools;
+struct PreparedLists;
 struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
     bool capture_staged_inputs = false;
+    const PreparedLists* prepared_inputs = nullptr;  // owned by the submitting job
+    uint64_t writer_begin = UINT64_MAX, writer_end = 0;
     uint32_t staged_parts = 0;    // parts already handed to the GPU
     uint64_t staged_prefix = 0;   // private timeline value of the last part
     std::shared_ptr<StagedPools> staged;  // allocated only if this recording touches a shadow
@@ -186,7 +190,7 @@ void pool_shutdown();             // destroys every imported pool still alive an
 // read copies).
 bool mirror_enabled();
 enum ReadUse { kReadVertex = 0, kReadIndex = 1, kReadUniform = 2, kReadVertexInst = 3 };
-enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5, kWriteEvent = 6 };
+enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5, kWriteEvent = 6, kWriteReport = 7 };
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use);
 // The device-local copy of [gpu_address, +size) for the compute shadows (nvn_replay.cpp): its chunk and offset (buf null: no copy for it, or the
 // range spans two chunks), and whether the copy holds the pool's bytes right now. Call it before note_gpu_write invalidates the range.
@@ -404,9 +408,14 @@ TexStats tex_stats();
 // Called by nvn_gpu.cpp inside a submission: begin_submit resets per-submit tracking, replay_lists interprets the lists in
 // order (state persists across lists and submissions), end_submit ends the open render pass and emits the closing barrier.
 void replay_begin_submit(Frame& f);
-void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
+void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs);
+const uint8_t* prepared_source(const PreparedLists& plan, uint64_t addr, size_t size);
+std::shared_ptr<PreparedLists> prepare_lists(const std::vector<Ref<CmdList>>& lists, bool& inline_only);
+void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists, const PreparedLists* prepared = nullptr);
 void replay_end_submit(Frame& f);
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)
+struct GraphicsKey;
+const GraphicsKey& last_draw_key_for_test();  // render thread, after a draw
 void replay_request_trace();      // trace the next whole presented frame (any thread)
 void replay_request_trace_span(int count);   // trace the next `count` presented frames (any thread)
 void replay_shutdown();           // destroys pipelines and layouts (render thread, device idle)
