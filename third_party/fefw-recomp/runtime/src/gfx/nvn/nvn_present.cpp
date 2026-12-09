@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 // The shell's FrameLimiter, when given, paces the frame (begin_frame before the image is acquired).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_spatial_output.h"
 
 namespace nxrt::nvn::be::gpu {
 
@@ -236,21 +238,23 @@ void present_on_render_thread(Window* w, int index, bool again) {
     }
     NXFT("present.record");
     const VkExtent3D e = tex_image_extent(t, 0);     // a scaled target is presented whole (its crop in image texels)
-    int32_t crop[4] = {w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
-    if (const float sc = tex_scale(t); sc != 1.0f)
-        for (int32_t& c : crop) c = static_cast<int32_t>(std::lround(static_cast<float>(c) * sc));
+    int32_t crop[4];
     {
-        const GameViewportInfo gvi = game_viewport_info();
-        const bool crop_is_whole = (crop[2] <= 0 || crop[3] <= 0 ||
-                                    (crop[0] == 0 && crop[1] == 0 &&
-                                     static_cast<uint32_t>(crop[2]) >= e.width && static_cast<uint32_t>(crop[3]) >= e.height));
-        if (gvi.apply_present_crop && crop_is_whole && gvi.base_w > 0 && gvi.base_h > 0 &&
-            (gvi.base_w < e.width || gvi.base_h < e.height)) {
-            crop[0] = 0;
-            crop[1] = 0;
-            crop[2] = static_cast<int32_t>(gvi.base_w);
-            crop[3] = static_cast<int32_t>(gvi.base_h);
-        }
+        std::lock_guard lock(w->lock);
+        std::copy_n(w->crop, 4, crop);
+    }
+    const float scale = tex_scale(t);
+    if (scale != 1.0f)
+        for (int32_t& c : crop) c = static_cast<int32_t>(std::lround(static_cast<float>(c) * scale));
+    const GameViewportInfo vp = game_viewport_info();
+    const bool turnip = turnip_a8xx(device().driver_id(), device().properties().deviceID);
+    const int32_t requested_w = crop[2], requested_h = crop[3];
+    apply_window_base_crop(crop, vp, e, scale, turnip);
+    static bool reported_crop = false;
+    if (turnip && vp.apply_present_crop && !reported_crop) {
+        reported_crop = true;
+        NXLOG_I("nvn", "present: window %ux%u, scale %.3f, base %ux%u, requested crop %dx%d, effective crop %d,%d %dx%d",
+                e.width, e.height, scale, vp.base_w, vp.base_h, requested_w, requested_h, crop[0], crop[1], crop[2], crop[3]);
     }
     pp->set_flip_y(window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);   // the game runs with the lower-left origin (mode 0)
     // HDR scene / HDR swapchain / FSR 1 or NIS / picture controls go through the output pass (S14); everything else is the plain present pass of the SDR path

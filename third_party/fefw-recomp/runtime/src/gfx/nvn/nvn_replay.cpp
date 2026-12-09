@@ -56,6 +56,7 @@
 #include "nvn_pipeline.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_shaders.h"
+#include "nvn_spatial_output.h"
 #include "nvn_texprep.h"
 
 #include "../../media/film_state.h"
@@ -6669,11 +6670,9 @@ void trace_snap_after_dispatch(const ShaderInfo& cs, const ProgLayout& pl) {
     }
 }
 
-// XC2 NS2 dispatches its spatial upscale compute variants (0794aaf86ae7fd58, 6139946183e76e3d, 9d2efe26d94e3ac0;
-// cp_t_cb0_20 -> cp_i_cb0_24_) to scale 1080p/1440p colour targets up to the 3840x2160 output buffer (t1/t2).
-// When attachment scaling is active, `src` is already at the target resolution (or output size). Running the translated
-// compute shader would force `dst` back to 1x 3840x2160 via `tex_rescale` and point-subsample `src` at `render_scale`
-// multiples, throwing away 4K detail and causing 4K HUD overhead at 1080p/1440p (#55, #56).
+// The retail spatial kernels have one sampled input and one storage output.
+// Turnip A8xx needs a transfer even without attachment scaling. Other devices
+// use the existing transfer when scaling already produced the output resolution.
 bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& pl, uint64_t indirect) {
     if (indirect) return false;
     Texture* src = nullptr;
@@ -6692,26 +6691,38 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
             dst = resolve_image(d).tex;
         }
     }
-    if (sampler_count != 1 || storage_count != 1 || !src || !dst || !tex_gpu(src)) return false;
-    const bool known_hash = (cs.hash == "0794aaf86ae7fd58" || cs.hash == "6139946183e76e3d" || cs.hash == "9d2efe26d94e3ac0");
+    if (sampler_count != 1 || storage_count != 1 || !src || !dst || src == dst) return false;
+    const bool known_hash = spatial_output_shader(cs.hash);
     const bool known_names = (src_b && dst_b && src_b->name == "cp_t_cb0_20" && dst_b->name == "cp_i_cb0_24_");
     if (!known_hash && !known_names) return false;
-    if (src->b.width < 1920 || src->b.height < 1080 || src->b.width >= dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
-        return false;
-    const float src_sc = tex_scale(src);
-    const float out_sc = output_scale_live();
-    const uint32_t q_out_h = quality_output_height_live();
+    const bool turnip = bypass_turnip_spatial_output(device().driver_id(), device().properties().deviceID, known_hash,
+                                                     {uint32_t(dst->b.width), uint32_t(dst->b.height)});
+    const GameViewportInfo viewport = turnip ? game_viewport_info() : GameViewportInfo{};
+    if (turnip && viewport.dlss_bypassed && g_pl && g_pass_draws && P.ncolor == 1 && S.ncolor == 1) {
+        Texture* scene = S.color_tex[0].get();
+        if (scene && scene != dst && scene == P.color[0].tex && P.color[0].level == 0 && P.color[0].layer == 0) {
+            // g_pl describes the preceding graphics draw even if BindProgram
+            // cleared its fragment stage for the compute dispatch.
+            for (const BindingDesc& binding : g_pl->bindings) {
+                if (binding.nvn_stage != kFragment) continue;
+                if (native_spatial_scene(viewport, cs.hash, binding.shader->hash, {uint32_t(scene->b.width), uint32_t(scene->b.height)}))
+                    src = scene;
+                break;
+            }
+        }
+    }
+    if (!tex_gpu(src)) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
-    if (se.width == 0 || se.height == 0) return false;
-    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) {
-        // Turnip on the Adreno 830 exhausts host memory compiling this spatial upscale.
-        // The native scene already matches the game's visible output inside its 4K window texture.
-        if (!known_hash || device().driver_id() != VK_DRIVER_ID_MESA_TURNIP || device().properties().deviceID != 0x44050000)
+    if (!se.width || !se.height) return false;
+    // On A8xx compiling these kernels exhausts host memory even for the retail
+    // 720p input. Other drivers retain the attachment-scaling optimization.
+    if (!turnip) {
+        if (src->b.width < 1920 || src->b.height < 1080 || src->b.width >= dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
             return false;
-        const auto viewport = game_viewport_info();
-        if (!viewport.apply_present_crop || viewport.base_w != se.width || viewport.base_h != se.height)
-            return false;
-    } else {
+        const float src_sc = tex_scale(src);
+        const float out_sc = output_scale_live();
+        const uint32_t q_out_h = quality_output_height_live();
+        if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
         const float dst_h = static_cast<float>(dst->b.height);
         const float dst_want_est = q_out_h > 0 ? static_cast<float>(q_out_h) / dst_h
                                                : std::clamp(std::round(out_sc * 1080.0f) / dst_h, 1.0f, std::max(1.0f, out_sc));
@@ -6729,29 +6740,18 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);
     const VkExtent3D de = tex_image_extent(dst, 0);
-    if (se.width == de.width && se.height == de.height && tex_vk_format(src) == tex_vk_format(dst)) {
-        VkImageCopy c = {};
-        c.srcSubresource = {tex_aspect(src), 0, 0, 1};
-        c.dstSubresource = {tex_aspect(dst), 0, 0, 1};
-        c.extent = {se.width, se.height, 1};
-        vkCmdCopyImage(F->cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-    } else {
-        VkImageBlit b = {};
-        b.srcSubresource = {tex_aspect(src), 0, 0, 1};
-        b.dstSubresource = {tex_aspect(dst), 0, 0, 1};
-        b.srcOffsets[1] = {static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), 1};
-        b.dstOffsets[1] = {static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), 1};
-        const VkFilter filter = (!tex_is_depth(src) && !vk_format_is_integer(tex_vk_format(src))) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-        vkCmdBlitImage(F->cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                       filter);
-    }
+    const VkExtent2D visible = turnip ? window_base_extent(viewport, de, tex_scale(dst)) : VkExtent2D{de.width, de.height};
+    const VkFilter filter = (!tex_is_depth(src) && !vk_format_is_integer(tex_vk_format(src))) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    record_spatial_transfer(F->cb, tex_image(src), tex_image(dst), se, visible, tex_aspect(src), tex_aspect(dst),
+                            tex_vk_format(src) == tex_vk_format(dst), filter);
     memory_barrier(F->cb);
     if (gpass_on()) gstamp("cs 0794->copy");
     counters().copies.fetch_add(1, std::memory_order_relaxed);
-    TRACE("    cs %s bypassed -> direct copy %ux%u to t%u (%ux%u)", cs.hash.c_str(), se.width, se.height, dst->id, de.width, de.height);
+    TRACE("    cs %s spatial transfer %ux%u -> %ux%u in t%u (%ux%u)", cs.hash.c_str(), se.width, se.height,
+          visible.width, visible.height, dst->id, de.width, de.height);
     if (first_time_key("cs-upscale-bypass-" + cs.hash)) {
-        NXLOG_I(kTag, "cs %s: bypassed 1080p->4K upscale (t%u %ux%u -> t%u %ux%u)",
-                cs.hash.c_str(), src->id, se.width, se.height, dst->id, de.width, de.height);
+        NXLOG_I(kTag, "cs %s: bypassed spatial upscale (t%u %ux%u -> %ux%u in t%u %ux%u)",
+                cs.hash.c_str(), src->id, se.width, se.height, visible.width, visible.height, dst->id, de.width, de.height);
     }
     return true;
 }

@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Bypass recognized retail spatial kernels across Turnip A8xx render sizes using the native tone-map target when DLSS is disabled. Align window transfers and presentation with the physical base rectangle. Publish viewport updates as one snapshot.
+
 - 2026-12-09: Use the existing Vulkan output blit on Adreno 830 with Turnip when the native scene already matches the visible output. Compiling the retail spatial upscale on this path exhausted host memory.
 
 - 2026-12-08: Make `GraphicsKey` padding before `tess[]` explicit and zero-initialized so value-initialized keys match persisted prewarm records across stack frames.

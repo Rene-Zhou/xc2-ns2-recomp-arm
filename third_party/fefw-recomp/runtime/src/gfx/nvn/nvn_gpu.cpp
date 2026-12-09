@@ -1790,29 +1790,19 @@ void set_keep_aspect(bool on) {
 }
 
 namespace {
-std::atomic<uint32_t> g_vp_rw{0}, g_vp_rh{0}, g_vp_bw{0}, g_vp_bh{0};
-std::atomic<bool> g_vp_crop{false}, g_vp_bypass{false};
+std::mutex g_viewport_mutex;
+GameViewportInfo g_viewport;
 }  // namespace
 
 void set_game_viewport_info(uint32_t render_w, uint32_t render_h, uint32_t base_w, uint32_t base_h,
                             bool apply_present_crop, bool dlss_bypassed) {
-    g_vp_rw.store(render_w, std::memory_order_relaxed);
-    g_vp_rh.store(render_h, std::memory_order_relaxed);
-    g_vp_bw.store(base_w, std::memory_order_relaxed);
-    g_vp_bh.store(base_h, std::memory_order_relaxed);
-    g_vp_crop.store(apply_present_crop, std::memory_order_relaxed);
-    g_vp_bypass.store(dlss_bypassed, std::memory_order_relaxed);
+    std::lock_guard lock(g_viewport_mutex);
+    g_viewport = {render_w, render_h, base_w, base_h, apply_present_crop, dlss_bypassed};
 }
 
 GameViewportInfo game_viewport_info() {
-    GameViewportInfo info;
-    info.render_w = g_vp_rw.load(std::memory_order_relaxed);
-    info.render_h = g_vp_rh.load(std::memory_order_relaxed);
-    info.base_w = g_vp_bw.load(std::memory_order_relaxed);
-    info.base_h = g_vp_bh.load(std::memory_order_relaxed);
-    info.apply_present_crop = g_vp_crop.load(std::memory_order_relaxed);
-    info.dlss_bypassed = g_vp_bypass.load(std::memory_order_relaxed);
-    return info;
+    std::lock_guard lock(g_viewport_mutex);
+    return g_viewport;
 }
 
 GameViewportInfo scale_viewport_info(const GameViewportInfo& gvi, float scene_scale, float out_scale, uint32_t quality_out_h,
