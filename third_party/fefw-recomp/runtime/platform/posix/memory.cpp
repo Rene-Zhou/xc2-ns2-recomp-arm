@@ -465,6 +465,13 @@ bool copy_to_guest(uint64_t addr, const void* src, size_t size) {
     return true;
 }
 
+bool store_guest_word_release(uint64_t addr, uint32_t value) {
+    std::lock_guard guard(lock);
+    if (addr % alignof(uint32_t) || !accessible(addr, sizeof(value), PROT_WRITE)) return false;
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(addr)).store(value, std::memory_order_release);
+    return true;
+}
+
 bool init(const Config& cfg) {
     std::lock_guard guard(lock);
     if (ready) return true;

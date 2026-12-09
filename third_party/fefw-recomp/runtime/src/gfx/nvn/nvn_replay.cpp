@@ -1033,12 +1033,16 @@ bool end_fragment_ordered_pass(uint32_t bits) {
 // split_flush) and the recording continues in a new command buffer, so the GPU works on the frame's early passes while the replay records
 // the rest (NS1's split_draws; the present and the game's fences still see one submission, signalled by its last part).
 uint64_t g_split_since = 0;
+int g_staged_split_draws = 128;
 std::chrono::steady_clock::time_point g_split_t0{};
 void split_maybe() {
-    static const int64_t n = nxrt::config_get_int("nvn", "split_draws", 0);
+    static const int64_t configured = nxrt::config_get_int("nvn", "split_draws", -1);
+    const bool staged = F && F->staged && !device().features().external_memory_host;
+    const int64_t n = configured < 0 ? (staged ? g_staged_split_draws : 0) : configured;
     static const bool force_split = nxrt::config_get_bool("nvn", "force_split_draws", false);
     static const int64_t min_us = std::max<int64_t>(0, nxrt::config_get_int("nvn", "split_us", 0));
-    if (n <= 0 || (!force_split && mirror_capture_on()) || !F || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
+    if (!F || F->staged_parts >= kMaxStagedParts || g_occ_active >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return;
+    if (n <= 0 || (!force_split && mirror_capture_on()) || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
     if (min_us > 0) {
         const auto now = std::chrono::steady_clock::now();
         if (g_split_t0.time_since_epoch().count() != 0 &&
@@ -1049,6 +1053,10 @@ void split_maybe() {
     flush_pending_reports();
     if (!split_flush(*F)) return;
     g_split_since = 0;
+    g_bound_pipeline = VK_NULL_HANDLE;
+    g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    g_restart_valid = false;
+    g_vb_bound_in_cb = false;
     invalidate_bound_state();
     g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
     g_vb_dirty_mask = 0xFFFF;
@@ -6869,7 +6877,7 @@ bool report_counter(uint64_t address, uint64_t* out) {
     return true;
 }
 
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size);
+void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, int use = kWriteUpdate);
 
 // A counter report whose counter word is a query's result: the placeholder (counter 0, the timestamp), the result over the counter word
 // (query < 0: none), and with stamp_after the timestamp again (the feedback query's second result lands on it).
@@ -7510,7 +7518,7 @@ void do_downsample(const P_Downsample& p) {
     gstamp("downsample");
 }
 
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
+void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, int use) {
     // a GPU-ordered write of up to 64 KiB into pool memory (UpdateUniformBuffer, counters, events).
     // Narrow coalesced transfer barriers: avoids TWO full ALL_COMMANDS->ALL_COMMANDS GPU stalls per write.
     flush_pending_reports_if_overlaps(gpu_addr, size);
@@ -7524,7 +7532,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     tsr_cache_clear();
     BufRef b = resolve_buffer(gpu_addr, size);
     if (b.ok) {
-        gpu_wrote(gpu_addr, size, kWriteUpdate);
+        gpu_wrote(gpu_addr, size, use);
         vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
         mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
     } else {
@@ -7538,7 +7546,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
             const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(rem, s.avail)) & ~3u;
             if (!s.buffer || s.buffer == dummy || !take) break;
             vkCmdUpdateBuffer(F->cb, s.buffer, s.offset, take, bytes + done);
-            gpu_wrote(gpu_addr + done, take, kWriteUpdate);
+            gpu_wrote(gpu_addr + done, take, use);
             done += take;
         }
         if (!done) return;
@@ -8482,7 +8490,7 @@ void run_list(const CmdList& list, int depth) {
                     }
                     ev->shadow.store(v);
                     ev->shadow_valid.store(true);
-                    do_write_memory(ev->pool->gpu_base + static_cast<uint64_t>(ev->offset), &v, 4);
+                    do_write_memory(ev->pool->gpu_base + static_cast<uint64_t>(ev->offset), &v, 4, kWriteEvent);
                 }
                 break;
             }
@@ -8917,6 +8925,8 @@ void replay_end_submit(Frame& f) {
     }
     flush_pending_reports();
     end_pass();
+    // Feed large submissions to the GPU in quarters of the preceding workload.
+    if (f.staged) g_staged_split_draws = std::clamp(g_draw_idx / 4, 128, 1024);
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
     if ((f.serial & 127) == 0 && !g_fb_clone.empty()) fb_sweep(f.serial);

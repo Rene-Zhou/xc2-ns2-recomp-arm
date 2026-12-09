@@ -48,7 +48,8 @@ Game-specific hook addresses (`xc2/sites/`), POSIX startup/HLE glue ([`xc2/src/x
 * **Media & Audio**: `dav1d` AV1 + `libvorbis`/`libogg` audio decoding for cutscenes ([MEDIA.md](MEDIA.md)) and software Opus + `nn::audio` over SDL3 stereo/6-channel streams.
 * **NVN / NVN2 → Vulkan 1.3 / MoltenVK Replay**:
   * The POSIX write watch hashes 4 KiB pages with XXH3-128 in sparse 64-page chunks. Mirror capture polls at replay start. Binds reuse captured pages until the next poll, explicit invalidation or unmap.
-  * Pools use coherent mapped Vulkan shadow buffers when the driver cannot import guest memory with `VK_EXT_external_memory_host`.
+  * On devices without `VK_EXT_external_memory_host`, `QueueSubmitCommands` waits for the render thread to capture guest inputs. This includes descriptor-handle words, CPU-converted indices, texture source data and referenced buffer ranges. XC2 can then queue one present ahead. An idle pool shadow takes a direct copy. When an earlier submission still uses it, up to three 32 MiB transfer buffers hold immutable versions until their serials retire. A full ring or oversized transfer waits for the prior shadow user.
+  * Large staged submissions can start up to three parts at render-pass boundaries. Later parts upload only newly referenced bytes and preserve GPU writes through overlapping chunks. A private timeline tracks those parts. For a submission with writable staged ranges, the render thread waits for its fence and copies those ranges back before signaling the guest timeline or releasing the submitting thread. Read-only submissions can return with GPU work in flight.
   * ASTC textures pass through natively where supported or transcode via NEON `astcenc` + C++ `bc7e`.
   * Apple GPUs batch recorded command buffers into the present submission. A fence wait or synchronous readback flushes pending work earlier.
 

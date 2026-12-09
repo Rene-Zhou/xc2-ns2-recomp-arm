@@ -2192,8 +2192,7 @@ GAME_ENV = {
     # a storage image but is not in earlyz_fs, so the mask is not rebuilt"). auto = every shader, gated by the format
     # test inside the rebuild.
     "NXRT_NVN_EARLYZ_FS": "auto",
-    # NXRT_NVN_PRESENT_AHEAD is deliberately not here: an env value wins over everything, and whether the guest may run a
-    # frame ahead depends on the GPU ([nvn] present_ahead = auto, xc2_boot.cpp: only while [nvn] mirror_capture is on).
+    # The runtime selects present lead from the GPU's capture path (pool mirrors or staged submit snapshots).
     "NXRT_NVN_EARLYZ_MASK": "1",
     # The deferred lighting pass is one full-screen triangle with cull BACK; with the wrong front face it is culled and
     # the whole frame stays at the G-buffer's albedo (flat, untextured, black-looking). tools/run/play-301.cmd uses 2;

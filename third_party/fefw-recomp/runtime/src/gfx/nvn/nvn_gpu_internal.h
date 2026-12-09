@@ -42,6 +42,7 @@ struct Counters {
     std::atomic<uint64_t> whole_pipeline_draws_deferred{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
+    std::atomic<uint64_t> staged_snapshots{0}, staged_budget_waits{0}, staged_prefixes{0};
     std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
 Counters& counters();
@@ -77,11 +78,14 @@ struct UploadAlloc {
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 
+inline constexpr uint32_t kMaxStagedParts = 3; // early parts per guest submission
 struct StagedPools;
 struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
+    uint32_t staged_parts = 0;    // parts already handed to the GPU
+    uint64_t staged_prefix = 0;   // private timeline value of the last part
     std::shared_ptr<StagedPools> staged;  // allocated only if this recording touches a shadow
     // Host-visible memory valid until the submission has completed: small per-draw data (support buffer, driver constants,
     // inline uniform data). align is a power of two.
@@ -159,8 +163,12 @@ void pool_gpu_destroy(PoolGpu* p);
 Frame* recording_frame();  // null outside the render thread's recording callback
 bool staged_publish_aliases(Frame& f);  // after the replay operation which recorded a write
 void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region);
-void staged_upload(Frame& f);
-void staged_readback(Frame& f);
+bool staged_writes(const Frame& f);
+VkDeviceSize staged_upload_size(Frame& f);  // coalesces upload ranges
+void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb);
+void staged_begin_tail(Frame& f);
+void staged_commit_prefix(Frame& f);
+void staged_readback(Frame& f, bool prefix_only = false);
 void pool_shutdown();             // destroys every imported pool still alive and the dummy buffer (device idle)
 // Device-local copies of pool pages (S38, [nvn] pool_mirror). resolve_read is resolve_buffer for data draws only read (vertex and index
 // buffers, uniform blocks): it gives the device-local copy when every page of the range is current there, else the pool. The replay calls
@@ -169,7 +177,7 @@ void pool_shutdown();             // destroys every imported pool still alive an
 // read copies).
 bool mirror_enabled();
 enum ReadUse { kReadVertex = 0, kReadIndex = 1, kReadUniform = 2, kReadVertexInst = 3 };
-enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5 };
+enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5, kWriteEvent = 6 };
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use);
 // The device-local copy of [gpu_address, +size) for the compute shadows (nvn_replay.cpp): its chunk and offset (buf null: no copy for it, or the
 // range spans two chunks), and whether the copy holds the pool's bytes right now. Call it before note_gpu_write invalidates the range.

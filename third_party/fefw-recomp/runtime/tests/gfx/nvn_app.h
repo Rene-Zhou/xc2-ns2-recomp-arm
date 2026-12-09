@@ -132,6 +132,7 @@ struct AppOpts {
     bool depth_zero = true;     // nvnDeviceSetDepthMode NEAR_IS_ZERO
     int window_textures = 2;
     bool register_entry_points = true;
+    bool allow_external_memory_host = true;
 };
 
 class App {
@@ -164,6 +165,7 @@ public:
         nxrt::gfx::DeviceDesc dd;
         dd.validation = 1;
         dd.headless = 1;
+        dd.allow_external_memory_host = o.allow_external_memory_host;
         std::string err;
         dev = nxrt::gfx::Device::create(dd, &err);
         if (!dev) { error = "device: " + err; return false; }

@@ -28,7 +28,6 @@ media	movie_trace
 media	player_trace	
 media	video_decoder_log	
 memory	heap_commit_mb	
-nvn	async_submit	
 nvn	barrier_keeps_pass	
 nvn	compute_direct	
 nvn	compute_shadows	
@@ -69,7 +68,6 @@ nvn	out_memo
 nvn	pad_dbg	
 nvn	pool_cache	
 nvn	pool_import_granule_mb	
-nvn	present_ahead	
 nvn	prewarm_boot	
 nvn	push_uniforms	
 nvn	quad_split	
@@ -92,7 +90,6 @@ nvn	sparse_image_max_mb
 nvn	sparse_residency	
 nvn	sparse_tiles_per_frame	
 nvn	sparse_upload_mb	
-nvn	split_draws	
 nvn	spv_hot	
 nvn	standin_full_px	
 nvn	stencil_off	

@@ -21,4 +21,6 @@ private:
 
 bool copy_from_guest(void* dst, uint64_t addr, std::size_t size);
 bool copy_to_guest(uint64_t addr, const void* src, std::size_t size);
+// Publish a mapped NVN event word after its GPU readbacks.
+bool store_guest_word_release(uint64_t addr, uint32_t value);
 }

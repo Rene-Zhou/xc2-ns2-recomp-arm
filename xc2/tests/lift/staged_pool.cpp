@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 #include "nvn_gpu_internal.h"
 #include "nvn_texture_layout.h"
@@ -379,6 +380,62 @@ bool capture_sweep() {
     return ok;
 }
 
+// The tail must preserve the prefix's writes both through a neighbouring
+// chunk and through a large alias first allocated after the prefix was queued.
+bool split_alias() {
+    constexpr size_t stride = 4ull << 20, bytes = 3 * stride;
+    if (!mem::heap_create(bytes) || !mem::heap_commit(0, bytes)) return false;
+    MemoryPool pool;
+    pool.base = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    pool.gpu_base = mem::kHeapBase;
+    pool.size = bytes;
+    pool_register(&pool);
+    const uint64_t addr = pool.gpu_base + stride - 8;
+    std::memset(pool.base + stride - 12, 0x5a, 24);
+    bool ok = true;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        auto src = gpu::resolve_buffer(addr, 16);
+        if (!src.ok) { ok = false; return; }
+        vkCmdFillBuffer(f.cb, src.buffer, src.offset, 16, 0x11223344);
+        gpu::note_gpu_write(addr, 16, gpu::kWriteFill);
+        gpu::staged_publish_aliases(f);
+        if (!gpu::split_flush(f)) { ok = false; return; }
+        auto peer = gpu::resolve_buffer(addr + 8, 4);
+        if (!peer.ok) { ok = false; return; }
+        vkCmdFillBuffer(f.cb, peer.buffer, peer.offset, 4, 0x55667788);
+        gpu::note_gpu_write(addr + 8, 4, gpu::kWriteFill);
+        gpu::staged_publish_aliases(f);
+        auto span = gpu::resolve_buffer(addr, stride / 4 + 16);
+        auto dst = gpu::resolve_buffer(pool.gpu_base, 16);
+        if (!span.ok || !dst.ok) { ok = false; return; }
+        gpu::memory_barrier(f.cb);
+        VkBufferCopy copy{span.offset, dst.offset, 16};
+        vkCmdCopyBuffer(f.cb, span.buffer, dst.buffer, 1, &copy);
+        gpu::note_gpu_write(pool.gpu_base, 16, gpu::kWriteCopy);
+    });
+    const std::array<uint32_t, 4> expected{0x11223344, 0x11223344, 0x55667788, 0x11223344};
+    ok &= !std::memcmp(pool.base, expected.data(), 16) && !std::memcmp(pool.base + stride - 8, expected.data(), 16);
+    ok &= pool.base[stride - 9] == 0x5a && pool.base[stride + 8] == 0x5a;
+    // Drop the tail after the prefix has reached the queue. Its write must
+    // still reach guest memory and the abandoned tail must leave no trace.
+    std::memset(pool.base + 64, 0x5a, 8);
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        auto dst = gpu::resolve_buffer(pool.gpu_base + 64, 8);
+        if (!dst.ok) { ok = false; return; }
+        vkCmdFillBuffer(f.cb, dst.buffer, dst.offset, 4, 0x12345678);
+        gpu::note_gpu_write(pool.gpu_base + 64, 4, gpu::kWriteFill);
+        gpu::staged_publish_aliases(f);
+        if (!gpu::split_flush(f)) { ok = false; return; }
+        vkCmdFillBuffer(f.cb, dst.buffer, dst.offset + 4, 4, 0xaabbccdd);
+        gpu::note_gpu_write(pool.gpu_base + 68, 4, gpu::kWriteFill);
+        throw std::runtime_error("test abandoned staged tail");
+    });
+    const std::array<uint32_t, 2> partial{0x12345678, 0x5a5a5a5a};
+    ok &= !std::memcmp(pool.base + 64, partial.data(), sizeof(partial));
+    pool_unregister(&pool);
+    return ok;
+}
+
 bool exercise_pool(bool refuse_import, bool disjoint) {
     constexpr uint64_t stride = 4ull << 20;
     constexpr uint64_t size = 3 * stride;
@@ -468,7 +525,8 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool refuse_import = argc > 1;
+    const bool split = argc > 1 && !std::strcmp(argv[1], "split_alias");
+    const bool refuse_import = argc > 1 && !split;
     const bool sweep = refuse_import && !std::strcmp(argv[1], "sweep");
     const bool capture = sweep || (refuse_import && !std::strcmp(argv[1], "capture"));
     const bool disjoint = refuse_import && !std::strcmp(argv[1], "disjoint");
@@ -500,10 +558,11 @@ int main(int argc, char** argv) {
         std::puts("Device has no host-pointer import to refuse");
         return 77;
     }
-    auto gauges = [] { return std::array{vk_gauge_buffers().get(), vk_gauge_memory_allocs().get(), vk_gauge_memory_bytes().get()}; };
+    auto gauges = [] { return std::array{vk_gauge_buffers().get(), vk_gauge_memory_allocs().get(), vk_gauge_memory_bytes().get(),
+                                         vk_gauge_fences().get(), vk_gauge_command_buffers().get(), vk_gauge_semaphores().get()}; };
     const auto before = gauges();
     if (dev->features().external_memory_host != refuse_import || !gpu::init_for_test(*dev)) return 1;
-    const bool ok = sweep ? capture_sweep() : capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
+    const bool ok = split ? split_alias() : sweep ? capture_sweep() : capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
     gpu::shutdown_for_test();
     mem::shutdown();
     const auto validation = dev->validation_stats();
