@@ -44,6 +44,7 @@
 #include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
 #include "nvn_pool_policy.h"
+#include "nvn_staged_ranges.h"
 
 namespace nxrt::nvn::be {
 
@@ -101,6 +102,11 @@ struct PoolRange {
 };
 struct StagedPools {
     std::vector<PoolRange> uploads, readbacks, aliases;
+    std::vector<PoolRange> prefix_uploads;
+    std::vector<PoolRange> events;          // guest-pollable words in NVN signal order
+    std::vector<uint64_t> event_addresses;  // sorted at publication to exclude them from bulk copies
+    size_t prefix_writes = 0, prefix_events = 0;
+    bool publish_changes = false;
 };
 
 namespace {
@@ -118,6 +124,53 @@ std::unordered_set<PoolGpu*> g_live;
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
 bool g_has_shadow_chunks = false;  // render thread only
+
+// Only a queued guest submission leases this scratch. Its render job retires
+// all writes before the next job can lease it. Nested jobs use the blocking path.
+struct InputSpan {
+    const PoolChunk* chunk;
+    uint64_t lo, hi;
+    size_t offset;
+};
+struct InputCapture {
+    std::vector<InputSpan> spans;
+    std::vector<uint8_t> bytes;
+    size_t used = 0;
+};
+thread_local InputCapture g_inputs;
+
+uint8_t* reserve_input(Frame& f, const PoolRange& r) {
+    if (!f.capture_staged_inputs) return nullptr;
+    constexpr size_t limit = 32u << 20;
+    const size_t size = r.hi - r.lo, off = g_inputs.used;
+    if (size <= limit - off && g_inputs.spans.size() < 32768) {
+        try {
+            g_inputs.spans.push_back({r.chunk, r.lo, r.hi, off});
+            if (g_inputs.bytes.size() < off + size) g_inputs.bytes.resize(off + size);
+            g_inputs.used += size;
+            return g_inputs.bytes.data() + off;
+        } catch (const std::bad_alloc&) {}
+    }
+    f.capture_staged_inputs = false;
+    return nullptr;
+}
+
+// Each chunk byte is uploaded once across the parts of a submission. A
+// missing version (for example a newly created alias) requires blocking retirement.
+template<class Fn>
+bool visit_input(PoolRange r, Fn fn) {
+    auto it = std::lower_bound(g_inputs.spans.begin(), g_inputs.spans.end(), r, [](const InputSpan& s, const PoolRange& key) {
+        return s.chunk == key.chunk ? s.hi <= key.lo : std::less<>{}(s.chunk, key.chunk);
+    });
+    while (r.lo < r.hi) {
+        if (it == g_inputs.spans.end() || it->chunk != r.chunk || it->lo > r.lo) return false;
+        const uint64_t end = std::min(it->hi, r.hi);
+        fn(r.lo, end, g_inputs.bytes.data() + it->offset + (r.lo - it->lo));
+        r.lo = end;
+        ++it;
+    }
+    return true;
+}
 
 StagedPools& staged_pools(Frame& f) {
     if (!f.staged) f.staged = std::make_shared<StagedPools>();
@@ -139,9 +192,16 @@ void each_alias(PoolGpu* pool, const PoolChunk& target, uint64_t lo, uint64_t hi
     for (const PoolChunk& span : pool->spans) visit(span);
 }
 
-void staged_note_write(Frame& f, PoolGpu* pg, const PoolChunk* c, uint64_t lo, uint64_t hi) {
+void staged_note_write(Frame& f, PoolGpu* pg, const PoolChunk* c, uint64_t lo, uint64_t hi, bool event = false) {
     const PoolRange write{pg, c, lo, hi};
-    if (c->staged) staged_pools(f).readbacks.push_back(write);
+    if (c->staged) {
+        auto& st = staged_pools(f);
+        st.readbacks.push_back(write);
+        if (event) {
+            st.events.push_back(write);
+            st.event_addresses.push_back(reinterpret_cast<uint64_t>(pg->base) + lo);
+        }
+    }
     if (pg->chunks.size() > 1) {
         g_has_shadow_chunks = true;
         staged_pools(f).aliases.push_back(write);
@@ -149,6 +209,7 @@ void staged_note_write(Frame& f, PoolGpu* pg, const PoolChunk* c, uint64_t lo, u
 }
 
 void copy_alias(const PoolChunk& from, const PoolChunk& to, uint64_t lo, uint64_t hi) {
+    recording_frame()->capture_staged_inputs = false;
     replay_copy_alias(*recording_frame(), from.buffer, to.buffer, {lo - from.off, lo - to.off, hi - lo});
 }
 
@@ -194,27 +255,17 @@ bool copy_shadow_bytes(uint8_t* guest, uint8_t* shadow, size_t size, bool readba
 #endif
 }
 
-void copy_shadow_ranges(std::vector<PoolRange>& ranges, bool readback) {
-    std::sort(ranges.begin(), ranges.end(), [](const PoolRange& a, const PoolRange& b) {
-        if (a.chunk != b.chunk) return std::less<const PoolChunk*>{}(a.chunk, b.chunk);
-        return a.lo < b.lo;
-    });
-    for (size_t i = 0; i < ranges.size();) {
-        PoolRange r = ranges[i++];
-        while (i < ranges.size() && ranges[i].chunk == r.chunk && ranges[i].lo <= r.hi)
-            r.hi = std::max(r.hi, ranges[i++].hi);
-        auto* guest = r.pool->base + r.lo;
-        auto* shadow = r.chunk->mapped + (r.lo - r.chunk->off);
-        const size_t bytes = static_cast<size_t>(r.hi - r.lo);
-        if (copy_shadow_bytes(guest, shadow, bytes, readback)) continue;
-        // Keep accessible pages of a sparse binding, including both partial end pages.
-        for (size_t off = 0; off < bytes;) {
-            const size_t page_left = mem::kPage - (reinterpret_cast<uintptr_t>(guest + off) % mem::kPage);
-            const size_t n = std::min(page_left, bytes - off);
-            if (!copy_shadow_bytes(guest + off, shadow + off, n, readback) && !readback)
-                std::memset(shadow + off, 0, n);
-            off += n;
-        }
+void copy_range(const PoolRange& r, uint8_t* mapped, bool readback) {
+    auto* guest = r.pool->base + r.lo;
+    const size_t bytes = static_cast<size_t>(r.hi - r.lo);
+    if (copy_shadow_bytes(guest, mapped, bytes, readback)) return;
+    // Keep accessible pages of a sparse binding, including both partial end pages.
+    for (size_t off = 0; off < bytes;) {
+        const size_t page_left = mem::kPage - (reinterpret_cast<uintptr_t>(guest + off) % mem::kPage);
+        const size_t n = std::min(page_left, bytes - off);
+        if (!copy_shadow_bytes(guest + off, mapped + off, n, readback) && !readback)
+            std::memset(mapped + off, 0, n);
+        off += n;
     }
 }
 
@@ -743,7 +794,7 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
             out.avail = std::min(out.avail, hit.pool->size - hit.offset);
             out.ok = size <= out.avail;
             const uint64_t bytes = std::min(size ? size : out.avail, out.avail);
-            if (frame && bytes) staged_pools(*frame).uploads.push_back({pg, c, off, off + bytes});
+            if (frame && bytes) append_pool_range(staged_pools(*frame).uploads, PoolRange{pg, c, off, off + bytes});
         }
         if (frame && pg->chunks.size() > 1) {
             g_has_shadow_chunks = true;
@@ -771,8 +822,167 @@ bool staged_publish_aliases(Frame& f) {
     return written;
 }
 
-void staged_upload(Frame& f) { copy_shadow_ranges(f.staged->uploads, false); }
-void staged_readback(Frame& f) { copy_shadow_ranges(f.staged->readbacks, true); }
+bool staged_writes(const Frame& f) {
+    return f.staged && !f.staged->readbacks.empty();
+}
+
+void begin_staged_input_capture(Frame& f) {
+    g_inputs.spans.clear();
+    g_inputs.used = 0;
+    f.capture_staged_inputs = true;
+}
+
+bool finish_staged_input_capture(Frame& f) {
+    if (!f.capture_staged_inputs || !staged_writes(f)) return false;
+    std::sort(g_inputs.spans.begin(), g_inputs.spans.end(), [](const InputSpan& a, const InputSpan& b) {
+        return a.chunk == b.chunk ? a.lo < b.lo : std::less<>{}(a.chunk, b.chunk);
+    });
+    for (size_t i = 1; i < g_inputs.spans.size(); ++i) {
+        const auto& prev = g_inputs.spans[i - 1];
+        const auto& cur = g_inputs.spans[i];
+        if (prev.chunk == cur.chunk && prev.hi > cur.lo) return false;
+    }
+    size_t external_bytes = 0;
+    for (const auto& r : f.staged->readbacks) {
+        // Sparse or external mappings need OS-mediated writes. Bound the
+        // worst-case number of disjoint byte runs before releasing the caller.
+#ifndef _WIN32
+        if (!mem::guest_range_writable(reinterpret_cast<uint64_t>(r.pool->base) + r.lo, r.hi - r.lo))
+#endif
+        {
+            external_bytes += r.hi - r.lo;
+            if (external_bytes > mem::kPage) return false;
+        }
+        if (!visit_input(r, [](uint64_t, uint64_t, const uint8_t*) {})) return false;
+    }
+    f.staged->publish_changes = true;
+    return true;
+}
+
+VkDeviceSize staged_upload_size(Frame& f) {
+    auto& ranges = f.staged->uploads;
+    coalesce_pool_ranges(ranges);
+    VkDeviceSize bytes = 0;
+    each_new_pool_range(ranges, f.staged->prefix_uploads, [&](const PoolRange& r) { bytes += r.hi - r.lo; });
+    return bytes;
+}
+
+void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb) {
+    VkDeviceSize offset = 0;
+    std::array<VkBufferCopy, 128> copies;
+    uint32_t count = 0;
+    VkBuffer dst = VK_NULL_HANDLE;
+    auto flush = [&] {
+        if (count) vkCmdCopyBuffer(cb, snapshot->buffer, dst, count, copies.data());
+        count = 0;
+    };
+    if (snapshot) memory_barrier(cb);  // previous uses of the shared shadows before this version
+    each_new_pool_range(f.staged->uploads, f.staged->prefix_uploads, [&](const PoolRange& r) {
+        const VkDeviceSize dst_offset = r.lo - r.chunk->off;
+        auto* mapped = snapshot ? static_cast<uint8_t*>(snapshot->mapped) + offset : r.chunk->mapped + dst_offset;
+        if (auto* original = reserve_input(f, r)) {
+            copy_range(r, original, false);
+            std::memcpy(mapped, original, r.hi - r.lo);
+        } else {
+            copy_range(r, mapped, false);
+        }
+        if (!snapshot) return;
+        if (r.chunk->buffer != dst || count == copies.size()) {
+            flush();
+            dst = r.chunk->buffer;
+        }
+        copies[count++] = {offset, dst_offset, r.hi - r.lo};
+        offset += r.hi - r.lo;
+    });
+    if (snapshot) {
+        flush();
+        device().flush_buffer(*snapshot);
+        memory_barrier(cb);  // includes texture prologue, graphics, compute and transfer consumers
+    }
+}
+
+void staged_begin_tail(Frame& f) {
+    auto& st = *f.staged;
+    st.prefix_uploads.insert(st.prefix_uploads.end(), st.uploads.begin(), st.uploads.end());
+    st.uploads.clear();
+    // A newly resolved alias can now contain writes from any earlier part.
+    for (const auto& w : st.readbacks) {
+        st.prefix_uploads.push_back(w);
+        each_alias(w.pool, *w.chunk, w.lo, w.hi, [&](const PoolChunk& peer, uint64_t lo, uint64_t hi) {
+            st.prefix_uploads.push_back({w.pool, &peer, lo, hi});
+        });
+    }
+    coalesce_pool_ranges(st.prefix_uploads);
+}
+
+void staged_commit_prefix(Frame& f) {
+    f.staged->prefix_writes = f.staged->readbacks.size();
+    f.staged->prefix_events = f.staged->events.size();
+}
+
+void staged_readback(Frame& f, bool prefix_only) {
+    auto& st = *f.staged;
+    if (prefix_only) {
+        st.readbacks.resize(st.prefix_writes);
+        st.events.resize(st.prefix_events);
+        st.event_addresses.resize(st.prefix_events);
+    }
+    // Alias copies executed in NVN command order. All chunks now agree on
+    // overlapping bytes. Withhold event words even within a larger SSBO copy:
+    // another guest thread can poll the mapped word without waiting on a sync.
+    auto publish = [&](PoolRange r) {
+        auto* mapped = r.chunk->mapped + (r.lo - r.chunk->off);
+        if (!st.publish_changes) {
+            copy_range(r, mapped, true);
+            return;
+        }
+        // A shader may write only a few bytes of a large storage binding.
+        // Once the submitter resumes, unrelated guest stores inside that
+        // binding must survive. Compare against the exact version sent to the GPU.
+        visit_input(r, [&](uint64_t lo, uint64_t hi, const uint8_t* before) {
+            auto* after = mapped + (lo - r.lo);
+            const size_t size = hi - lo;
+#ifndef _WIN32
+            if (mem::copy_changed_to_guest(reinterpret_cast<uint64_t>(r.pool->base) + lo, before, after, size)) return;
+#endif
+            for (size_t i = 0; i < size;) {
+                const size_t block = std::min<size_t>(256, size - i);
+                if (std::memcmp(before + i, after + i, block) == 0) {
+                    i += block;
+                    continue;
+                }
+                while (i < size && before[i] == after[i]) ++i;
+                const size_t first = i;
+                while (i < size && before[i] != after[i]) ++i;
+                if (first < i) copy_range({r.pool, r.chunk, lo + first, lo + i}, after + first, true);
+            }
+        });
+    };
+    coalesce_pool_ranges(st.readbacks);
+    std::sort(st.event_addresses.begin(), st.event_addresses.end());
+    for (auto r : st.readbacks) {
+        if (!st.event_addresses.empty()) {
+            const uint64_t base = reinterpret_cast<uint64_t>(r.pool->base);
+            auto e = std::lower_bound(st.event_addresses.begin(), st.event_addresses.end(), base + r.lo - 3);
+            for (; e != st.event_addresses.end() && *e < base + r.hi; ++e) {
+                if (*e > base + r.lo) publish({r.pool, r.chunk, r.lo, *e - base});
+                r.lo = std::max(r.lo, *e + 4 - base);
+            }
+        }
+        if (r.lo < r.hi) publish(r);
+    }
+    for (const auto& e : st.events) {
+        const uint64_t addr = reinterpret_cast<uint64_t>(e.pool->base) + e.lo;
+        uint32_t value;
+        std::memcpy(&value, e.chunk->mapped + (e.lo - e.chunk->off), sizeof(value));
+#ifndef _WIN32
+        if (mem::store_guest_word_release(addr, value)) continue;
+#endif
+        // Unregistered host allocations and revoked mappings use the OS copy.
+        std::atomic_thread_fence(std::memory_order_release);
+        copy_range(e, e.chunk->mapped + (e.lo - e.chunk->off), true);
+    }
+}
 
 void pool_shutdown() {
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
@@ -2317,10 +2527,11 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
         if (pg && pg->has_shadow) {
             const uint64_t lo = gpu_address - reinterpret_cast<uint64_t>(pg->base);
             const PoolChunk* c = pool_range(pg, lo, size);
-            if (c && size <= c->off + c->size - lo) staged_note_write(*frame, pg, c, lo, lo + size);
+            if (c && size <= c->off + c->size - lo) staged_note_write(*frame, pg, c, lo, lo + size, use == kWriteEvent);
         }
     }
     if (g_mirrors.empty() || !size) return false;
+    if (use == kWriteEvent) use = kWriteUpdate;
     if (mirror_capture_on()) {
         if (use == kWriteUpdate) return false;   // do_write_memory writes the copy too (mirror_capture_update)
         g_cap_pool_writes++;

@@ -56,6 +56,7 @@
 #include "nvn_pipeline.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_shaders.h"
+#include "nvn_spatial_output.h"
 #include "nvn_texprep.h"
 
 #include "../../media/film_state.h"
@@ -222,6 +223,7 @@ struct SetCache {
     void clear() { ++gen; used = 0; }
 };
 SetCache g_set_cache;
+// end_pass preserves bindings. Helpers that bind their own graphics state must reset g_bound_pipeline.
 VkPipeline g_bound_pipeline = VK_NULL_HANDLE;
 VkCommandBuffer g_bound_ds_cb = VK_NULL_HANDLE;
 VkPipelineLayout g_bound_ds_layout = VK_NULL_HANDLE;
@@ -917,7 +919,7 @@ bool g_vp_centered = false;
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
-bool end_pass(bool to_pass = false) {
+bool end_pass(bool to_pass = false, bool allow_split = true) {
     if (!P.open) {
         if (!to_pass) {
             if (!g_pending.empty()) {
@@ -991,11 +993,11 @@ bool end_pass(bool to_pass = false) {
         barrier_emitted = true;
     }
     g_pass_unsafe = false;
-    g_bound_pipeline = VK_NULL_HANDLE;
-    invalidate_bound_state();
+    // Rendering boundaries do not disturb Vulkan bindings. Re-evaluate the
+    // guest state for the next target, retaining the actual command-buffer state.
     g_dirty = kAllDirty;
     g_vb_dirty_mask = 0xFFFF;
-    split_maybe();
+    if (allow_split) split_maybe();
     return barrier_emitted;
 }
 
@@ -1032,12 +1034,18 @@ bool end_fragment_ordered_pass(uint32_t bits) {
 // split_flush) and the recording continues in a new command buffer, so the GPU works on the frame's early passes while the replay records
 // the rest (NS1's split_draws; the present and the game's fences still see one submission, signalled by its last part).
 uint64_t g_split_since = 0;
+int g_staged_split_draws = 128;
 std::chrono::steady_clock::time_point g_split_t0{};
 void split_maybe() {
-    static const int64_t n = nxrt::config_get_int("nvn", "split_draws", 0);
+    static const int64_t configured = nxrt::config_get_int("nvn", "split_draws", -1);
+    const bool staged = F && F->staged && !device().features().external_memory_host;
+    const int64_t n = configured < 0 ? (staged ? g_staged_split_draws : 0) : configured;
     static const bool force_split = nxrt::config_get_bool("nvn", "force_split_draws", false);
     static const int64_t min_us = std::max<int64_t>(0, nxrt::config_get_int("nvn", "split_us", 0));
-    if (n <= 0 || (!force_split && mirror_capture_on()) || !F || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
+    // A traced frame can run a nested texture dump against the same staged shadows.
+    if (g_trace) return;
+    if (!F || F->staged_parts >= kMaxStagedParts || g_occ_active >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return;
+    if (n <= 0 || (!force_split && mirror_capture_on()) || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
     if (min_us > 0) {
         const auto now = std::chrono::steady_clock::now();
         if (g_split_t0.time_since_epoch().count() != 0 &&
@@ -1048,6 +1056,10 @@ void split_maybe() {
     flush_pending_reports();
     if (!split_flush(*F)) return;
     g_split_since = 0;
+    g_bound_pipeline = VK_NULL_HANDLE;
+    g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    g_restart_valid = false;
+    g_vb_bound_in_cb = false;
     invalidate_bound_state();
     g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
     g_vb_dirty_mask = 0xFFFF;
@@ -1401,7 +1413,7 @@ bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = 
         ri.layerCount = g_cube_mips.layers();
     }
     gstamp("pass setup");
-    {
+    if (device().features().device_diagnostic_checkpoints) {
         char cp[96];
         std::snprintf(cp, sizeof cp, "pass %ux%u c%u:%u d:%u", extent.width, extent.height,
                       S.ncolor, S.ncolor ? static_cast<unsigned>(P.color_fmt[0]) : 0u,
@@ -1413,7 +1425,6 @@ bool ensure_pass(VkClearAttachment* initial_clear, VkImageLayout depth_layout = 
     P.targets_clean = true;
     P.int_outputs = want_int_out;
     counters().passes.fetch_add(1, std::memory_order_relaxed);
-    g_bound_pipeline = VK_NULL_HANDLE;
     return true;
 }
 
@@ -2393,7 +2404,7 @@ void prepare_textures(const ProgLayout& pl) {
             // (spirv_scale_frag_image_atomic, issue #94) also keep their scale when matched 1:1 with the pass's render target.
             // Other written images and compute bindings still go back to 1.
             bool keep = d.nvn_stage == kFragment && !d.shader->refl.bindings[d.index].written;
-            if (!keep && d.nvn_stage == kFragment && render_scale() != 1.0f) {
+            if (!keep && d.nvn_stage == kFragment && attachment_scaling_enabled()) {
                 static std::unordered_map<const ShaderInfo*, bool> s_atomic_scaled;
                 auto it = s_atomic_scaled.find(d.shader);
                 if (it == s_atomic_scaled.end())
@@ -2489,7 +2500,7 @@ void prepare_textures(const ProgLayout& pl) {
     // so its render targets go back to 1 as well and the two stay texel for texel. XC2 NS2's light list: the list (RG32UI, a colour
     // target) and the registration mask (R32UI, a storage image) are rebuilt into each other (earlyz_mask) and read together; a list at
     // 2x beside a mask at 1x put every other tile's lights in the wrong place (a dot grid over the shadows).
-    if (written_gfx && render_scale() != 1.0f) {
+    if (written_gfx && attachment_scaling_enabled()) {
         Texture* ts[9];
         uint32_t n = 0;
         for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) if (S.color_tex[i]) ts[n++] = S.color_tex[i].get();
@@ -3631,6 +3642,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             const TexResolved& r = resolve_image_ref(d, tmp_img);
             if (r.tex && tex_gpu(r.tex) && tex_has_storage(r.tex)) {
                 ViewRequest q = make_request(b, r);
+                q.storage = true;
                 q.swizzle = {};
                 if (shader_fmt != VK_FORMAT_UNDEFINED) q.format = shader_fmt;
                 q.format = tex_storage_format(r.tex, q.format);
@@ -3765,7 +3777,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
 // read their scales after the fragment shader's (frag_scale_count). Storage images are never scaled (tex_rescale), so images read 1.
 void support_for_draw(const ProgLayout& pl, bool compute) {
     g_draw_support = UploadAlloc();
-    if (render_scale() == 1.0f) return;
+    if (!attachment_scaling_enabled()) return;
     float sc[73];
     for (float& v : sc) v = 1.0f;
     int frag_count = 0;
@@ -4813,6 +4825,8 @@ void temporal_for_draw(const ProgLayout& pl) {
     if (!src || !dv) return;
     VkImageView out = extras::temporal_evaluate(&device(), F->cb, src, dv, tex_sampled_layout(depth), render, VkExtent2D{te.width, te.height},
                                                 S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
+    g_bound_pipeline = VK_NULL_HANDLE;
+    invalidate_bound_state();
     g_dirty = kAllDirty;                                                  // the SDKs bind their own compute state
     if (out) {
         g_su_tex = best_r.tex;
@@ -6669,11 +6683,9 @@ void trace_snap_after_dispatch(const ShaderInfo& cs, const ProgLayout& pl) {
     }
 }
 
-// XC2 NS2 dispatches its spatial upscale compute variants (0794aaf86ae7fd58, 6139946183e76e3d, 9d2efe26d94e3ac0;
-// cp_t_cb0_20 -> cp_i_cb0_24_) to scale 1080p/1440p colour targets up to the 3840x2160 output buffer (t1/t2).
-// When attachment scaling is active, `src` is already at the target resolution (or output size). Running the translated
-// compute shader would force `dst` back to 1x 3840x2160 via `tex_rescale` and point-subsample `src` at `render_scale`
-// multiples, throwing away 4K detail and causing 4K HUD overhead at 1080p/1440p (#55, #56).
+// The retail spatial kernels have one sampled input and one storage output.
+// Turnip A8xx needs a transfer even without attachment scaling. Other devices
+// use the existing transfer when scaling already produced the output resolution.
 bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& pl, uint64_t indirect) {
     if (indirect) return false;
     Texture* src = nullptr;
@@ -6692,22 +6704,51 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
             dst = resolve_image(d).tex;
         }
     }
-    if (sampler_count != 1 || storage_count != 1 || !src || !dst || !tex_gpu(src)) return false;
-    const bool known_hash = (cs.hash == "0794aaf86ae7fd58" || cs.hash == "6139946183e76e3d" || cs.hash == "9d2efe26d94e3ac0");
+    if (sampler_count != 1 || storage_count != 1 || !src || !dst || src == dst) return false;
+    const bool known_hash = spatial_output_shader(cs.hash);
     const bool known_names = (src_b && dst_b && src_b->name == "cp_t_cb0_20" && dst_b->name == "cp_i_cb0_24_");
     if (!known_hash && !known_names) return false;
-    if (src->b.width < 1920 || src->b.height < 1080 || src->b.width >= dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
-        return false;
-    const float src_sc = tex_scale(src);
-    const float out_sc = output_scale_live();
-    const uint32_t q_out_h = quality_output_height_live();
-    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
+    const bool turnip = bypass_turnip_spatial_output(device().driver_id(), device().properties().deviceID, known_hash,
+                                                     {uint32_t(dst->b.width), uint32_t(dst->b.height)});
+    const GameViewportInfo viewport = turnip ? game_viewport_info() : GameViewportInfo{};
+    bool matched_scene = false;
+    if (turnip && viewport.dlss_bypassed && g_pl && g_pass_draws && P.ncolor == 1 && S.ncolor == 1) {
+        Texture* scene = S.color_tex[0].get();
+        if (scene && scene != dst && scene == P.color[0].tex && P.color[0].level == 0 && P.color[0].layer == 0) {
+            // g_pl describes the preceding graphics draw even if BindProgram
+            // cleared its fragment stage for the compute dispatch.
+            for (const BindingDesc& binding : g_pl->bindings) {
+                if (binding.nvn_stage != kFragment) continue;
+                if (native_spatial_scene(viewport, cs.hash, binding.shader->hash, {uint32_t(scene->b.width), uint32_t(scene->b.height)})) {
+                    src = scene;
+                    matched_scene = true;
+                }
+                break;
+            }
+        }
+    }
+    if (viewport.dlss_bypassed && cs.hash == "9d2efe26d94e3ac0" && !matched_scene && first_time_key("native-spatial-scene-missing"))
+        NXLOG_W(kTag, "native_res=1: tone-map target unavailable for spatial transfer; using bound input t%u (%dx%d)",
+                src->id, src->b.width, src->b.height);
+    if (!tex_gpu(src)) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
-    const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
-                                             : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
-    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
-    const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-    if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+    if (!se.width || !se.height) return false;
+    // On A8xx compiling these kernels exhausts host memory even for the retail
+    // 720p input. Other drivers retain the attachment-scaling optimization.
+    if (!turnip) {
+        if (src->b.width < 1920 || src->b.height < 1080 || src->b.width >= dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
+            return false;
+        const float src_sc = tex_scale(src);
+        const float out_sc = output_scale_live();
+        const uint32_t q_out_h = quality_output_height_live();
+        if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
+        const float dst_h = static_cast<float>(dst->b.height);
+        const float dst_want_est = q_out_h > 0 ? static_cast<float>(q_out_h) / dst_h
+                                               : std::clamp(std::round(out_sc * 1080.0f) / dst_h, 1.0f, std::max(1.0f, out_sc));
+        if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
+        const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
+        if (se.width != est_w && src_sc < 1.99f) return false;
+    }
     out_texture_read(src);
     end_pass(true);
     tex_ensure_current(src, *F);
@@ -6718,29 +6759,18 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);
     const VkExtent3D de = tex_image_extent(dst, 0);
-    if (se.width == de.width && se.height == de.height && tex_vk_format(src) == tex_vk_format(dst)) {
-        VkImageCopy c = {};
-        c.srcSubresource = {tex_aspect(src), 0, 0, 1};
-        c.dstSubresource = {tex_aspect(dst), 0, 0, 1};
-        c.extent = {se.width, se.height, 1};
-        vkCmdCopyImage(F->cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-    } else {
-        VkImageBlit b = {};
-        b.srcSubresource = {tex_aspect(src), 0, 0, 1};
-        b.dstSubresource = {tex_aspect(dst), 0, 0, 1};
-        b.srcOffsets[1] = {static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), 1};
-        b.dstOffsets[1] = {static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), 1};
-        const VkFilter filter = (!tex_is_depth(src) && !vk_format_is_integer(tex_vk_format(src))) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-        vkCmdBlitImage(F->cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                       filter);
-    }
+    const VkExtent2D visible = turnip ? window_base_extent(viewport, de, tex_scale(dst)) : VkExtent2D{de.width, de.height};
+    const VkFilter filter = (!tex_is_depth(src) && !vk_format_is_integer(tex_vk_format(src))) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    record_spatial_transfer(F->cb, tex_image(src), tex_image(dst), se, visible, tex_aspect(src), tex_aspect(dst),
+                            tex_vk_format(src) == tex_vk_format(dst), filter);
     memory_barrier(F->cb);
     if (gpass_on()) gstamp("cs 0794->copy");
     counters().copies.fetch_add(1, std::memory_order_relaxed);
-    TRACE("    cs %s bypassed -> direct copy %ux%u to t%u (%ux%u)", cs.hash.c_str(), se.width, se.height, dst->id, de.width, de.height);
+    TRACE("    cs %s spatial transfer %ux%u -> %ux%u in t%u (%ux%u)", cs.hash.c_str(), se.width, se.height,
+          visible.width, visible.height, dst->id, de.width, de.height);
     if (first_time_key("cs-upscale-bypass-" + cs.hash)) {
-        NXLOG_I(kTag, "cs %s: bypassed 1080p->4K upscale (t%u %ux%u -> t%u %ux%u)",
-                cs.hash.c_str(), src->id, se.width, se.height, dst->id, de.width, de.height);
+        NXLOG_I(kTag, "cs %s: bypassed spatial upscale (t%u %ux%u -> %ux%u in t%u %ux%u)",
+                cs.hash.c_str(), src->id, se.width, se.height, visible.width, visible.height, dst->id, de.width, de.height);
     }
     return true;
 }
@@ -6858,7 +6888,7 @@ bool report_counter(uint64_t address, uint64_t* out) {
     return true;
 }
 
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size);
+void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, int use = kWriteUpdate);
 
 // A counter report whose counter word is a query's result: the placeholder (counter 0, the timestamp), the result over the counter word
 // (query < 0: none), and with stamp_after the timestamp again (the feedback query's second result lands on it).
@@ -6893,8 +6923,14 @@ bool pending_report_overlaps(uint64_t addr, uint64_t size) {
 void flush_pending_reports() {
     if (g_pending_reports.empty() || !F) return;
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
-    end_pass();
-    transfer_pre_barrier(F->cb);
+    const bool direct = g_pending_reports.front().copy.buffer == g_pending_reports.front().pool.buffer;
+    if (direct) {
+        if (!end_pass(true, false)) transfer_pre_barrier(F->cb);
+        tsr_cache_clear();
+    } else {
+        end_pass(false, false);
+        transfer_pre_barrier(F->cb);
+    }
     bool has_stamp_after = false;
     for (const PendingReport& r : g_pending_reports) {
         gpu_wrote(r.address, 16, kWriteUpdate);
@@ -6918,11 +6954,17 @@ void flush_pending_reports() {
         }
     }
     transfer_post_barrier(F->cb);
-    for (const PendingReport& r : g_pending_reports) {
-        const VkBufferCopy c{r.copy.offset, r.pool.offset, 16};
-        vkCmdCopyBuffer(F->cb, r.copy.buffer, r.pool.buffer, 1, &c);
+    if (!direct) {
+        for (const PendingReport& r : g_pending_reports) {
+            const VkBufferCopy c{r.copy.offset, r.pool.offset, 16};
+            vkCmdCopyBuffer(F->cb, r.copy.buffer, r.pool.buffer, 1, &c);
+        }
+        transfer_post_barrier(F->cb);
     }
-    transfer_post_barrier(F->cb);
+    if (direct && F->staged && staged_publish_aliases(*F)) {
+        g_dirty |= kDesc;
+        ++g_bind_gen;
+    }
     gstamp("report");
     g_pending_reports.clear();
     g_pending_rep_lo = UINT64_MAX;
@@ -6953,12 +6995,38 @@ uint32_t acquire_query(VkQueryPool pool, QueryRing& ring, uint32_t capacity) {
     return slot;
 }
 
+// A direct query result may stay pending across another isolated visibility
+// draw. Such a draw can only consume named vertex/index/uniform ranges.
+// Unknown-size bindings, sampled images, storage, stream-out and all other
+// work flush the report before execution.
+bool isolated_report_draw(const RecordReader& r) {
+    if (g_occ_single_draw < 0 || g_xfb_active || (r.op() != Op::DrawArrays && r.op() != Op::DrawElements)) return false;
+    for (uint32_t bits = g_bm_vtx; bits; bits &= bits - 1)
+        if (!S.vtx[std::countr_zero(bits)].size) return false;
+    for (int st = 0; st < kCompute; ++st) {
+        if (!S.stage[st]) continue;
+        for (const auto& b : S.stage[st]->refl.bindings)
+            if (b.type != DescriptorType::UniformBuffer || b.nvn.source == NvnSource::Unknown) return false;
+        for (uint32_t bits = g_bm_ubo[st]; bits; bits &= bits - 1)
+            if (!S.ubo[st][std::countr_zero(bits)].size) return false;
+    }
+    return true;
+}
+
 void pending_reports_before_op(const RecordReader& r) {
     if (g_pending_reports.empty()) return;
+    if (g_pending_reports.front().copy.buffer == g_pending_reports.front().pool.buffer) {
+        if ((r.op() == Op::ResetCounter || r.op() == Op::ReportCounter) &&
+            r.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED) return;
+        if (!isolated_report_draw(r)) {
+            flush_pending_reports();
+            return;
+        }
+    }
     auto check_stage = [](int st) {
         for (uint32_t bm = g_bm_ubo[st]; bm; bm &= bm - 1) {
             const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
-            if (pending_report_overlaps(S.ubo[st][k].addr, S.ubo[st][k].size ? S.ubo[st][k].size : 65536)) return true;
+            if (pending_report_overlaps(S.ubo[st][k].addr, std::max(S.ubo[st][k].size, uniform_binding_bytes(S.ubo[st][k].size)))) return true;
         }
         for (uint32_t bm = g_bm_ssbo[st]; bm; bm &= bm - 1) {
             const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
@@ -7026,14 +7094,26 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
     struct { uint64_t counter, timestamp; } rep = {0, timestamp};
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
     g_reports[address] = kReportUnknown;   // the query result lands on the GPU
-    if (mirror_capture_on()) {
+    const bool mirror = mirror_capture_on();
+    const bool staged = !mirror && !device().features().external_memory_host && !g_trace &&
+                        P.open && !g_pass_unsafe && query >= 0 && !stamp_after;
+    if (mirror || staged) {
         const BufRef pool = resolve_buffer(address, sizeof rep);
-        const BufRef copy = pool.ok ? mirror_capture_bind(address, sizeof rep, true) : BufRef{};
-        if (copy.ok && copy.buffer != pool.buffer) {
+        const BufRef copy = mirror && pool.ok ? mirror_capture_bind(address, sizeof rep, true) : pool;
+        // Rendering to an alias of the report would itself observe its contents.
+        auto disjoint = [&](const Target& target) {
+            const Texture* tex = target.tex;
+            if (!tex) return true;
+            const auto lo = reinterpret_cast<uint64_t>(tex->mem);
+            return lo && !tex->vpool && tex->storage_size && (address + 16 <= lo || (address >= lo && address - lo >= tex->storage_size));
+        };
+        const bool direct = staged && pool.ok && pool.offset % 8 == 0 && disjoint(P.depth) &&
+                            std::all_of(P.color, P.color + P.ncolor, disjoint);
+        if (copy.ok && (copy.buffer != pool.buffer || direct)) {
             flush_pending_reports_if_overlaps(address, sizeof rep);
             g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, pool, copy});
-            if (address < g_pending_rep_lo) g_pending_rep_lo = address;
-            if (address + sizeof rep > g_pending_rep_hi) g_pending_rep_hi = address + sizeof rep;
+            g_pending_rep_lo = std::min(g_pending_rep_lo, address);
+            g_pending_rep_hi = std::max(g_pending_rep_hi, address + sizeof rep);
             return;
         }
     }
@@ -7499,7 +7579,7 @@ void do_downsample(const P_Downsample& p) {
     gstamp("downsample");
 }
 
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
+void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, int use) {
     // a GPU-ordered write of up to 64 KiB into pool memory (UpdateUniformBuffer, counters, events).
     // Narrow coalesced transfer barriers: avoids TWO full ALL_COMMANDS->ALL_COMMANDS GPU stalls per write.
     flush_pending_reports_if_overlaps(gpu_addr, size);
@@ -7513,7 +7593,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     tsr_cache_clear();
     BufRef b = resolve_buffer(gpu_addr, size);
     if (b.ok) {
-        gpu_wrote(gpu_addr, size, kWriteUpdate);
+        gpu_wrote(gpu_addr, size, use);
         vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
         mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
     } else {
@@ -7527,7 +7607,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
             const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(rem, s.avail)) & ~3u;
             if (!s.buffer || s.buffer == dummy || !take) break;
             vkCmdUpdateBuffer(F->cb, s.buffer, s.offset, take, bytes + done);
-            gpu_wrote(gpu_addr + done, take, kWriteUpdate);
+            gpu_wrote(gpu_addr + done, take, use);
             done += take;
         }
         if (!done) return;
@@ -7804,6 +7884,9 @@ void run_list(const CmdList& list, int depth) {
     for (RecordReader r(list); r.next();) {
         const Op op = r.op();
         if (g_cube_mips.active() && op >= Op::DrawArrays && op != Op::DrawElements) end_pass(true);
+        if ((op == Op::SetRenderTargets || op == Op::SetRenderEnable) && !g_pending_reports.empty() &&
+            g_pending_reports.front().copy.buffer == g_pending_reports.front().pool.buffer)
+            flush_pending_reports();
         if (op >= Op::DrawArrays) {
             if (!g_pending_reports.empty()) pending_reports_before_op(r);
             if (out_any()) {
@@ -8471,7 +8554,7 @@ void run_list(const CmdList& list, int depth) {
                     }
                     ev->shadow.store(v);
                     ev->shadow_valid.store(true);
-                    do_write_memory(ev->pool->gpu_base + static_cast<uint64_t>(ev->offset), &v, 4);
+                    do_write_memory(ev->pool->gpu_base + static_cast<uint64_t>(ev->offset), &v, 4, kWriteEvent);
                 }
                 break;
             }
@@ -8491,6 +8574,8 @@ void run_list(const CmdList& list, int depth) {
             case Op::EvaluateDlss:                                                    // the host upscaler (api_dlss_replay.cpp) binds its own compute state
                 end_pass();
                 dlss_replay(*F, r.payload<P_EvaluateDlss>().eval);
+                g_bound_pipeline = VK_NULL_HANDLE;
+                invalidate_bound_state();
                 g_dirty = kAllDirty;
                 gstamp("dlss");
                 break;
@@ -8906,6 +8991,12 @@ void replay_end_submit(Frame& f) {
     }
     flush_pending_reports();
     end_pass();
+    // Track the large submissions we want to split. Short interleaved jobs
+    // carry no estimate of the next scene's draw count.
+    if (f.staged && g_draw_idx >= 4 * 128) {
+        const int quarter = std::min(g_draw_idx / 4, 1024);
+        g_staged_split_draws = (3 * g_staged_split_draws + quarter + 2) / 4;
+    }
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
     if ((f.serial & 127) == 0 && !g_fb_clone.empty()) fb_sweep(f.serial);

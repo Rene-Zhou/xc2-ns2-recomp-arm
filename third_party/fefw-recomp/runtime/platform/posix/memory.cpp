@@ -465,6 +465,50 @@ bool copy_to_guest(uint64_t addr, const void* src, size_t size) {
     return true;
 }
 
+// Pool bindings can span consecutive fixed mappings. Keep the address-space
+// lock from the permission check through the final write.
+static bool writable_regions(uint64_t addr, size_t size) {
+    if (size > UINT64_MAX - addr) return false;
+    for (size_t checked = 0; checked < size;) {
+        const auto it = containing(addr + checked, 1);
+        if (it == regions.end()) return false;
+        const size_t part = std::min<uint64_t>(size - checked, it->second.size - (addr + checked - it->first));
+        if (!accessible(addr + checked, part, PROT_WRITE)) return false;
+        checked += part;
+    }
+    return true;
+}
+
+bool guest_range_writable(uint64_t addr, size_t size) {
+    std::shared_lock guard(lock);
+    return writable_regions(addr, size);
+}
+
+bool copy_changed_to_guest(uint64_t addr, const uint8_t* before, const uint8_t* after, size_t size) {
+    std::lock_guard guard(lock);
+    if (!writable_regions(addr, size)) return false;
+    auto* dst = reinterpret_cast<uint8_t*>(addr);
+    // A coherent Vulkan allocation can be uncached on a mobile GPU. Read each
+    // result once in bulk, then compare cached memory without rereading the mapping.
+    alignas(64) uint8_t block[4096];
+    for (size_t off = 0; off < size; off += sizeof block) {
+        const size_t n = std::min(sizeof block, size - off);
+        std::memcpy(block, after + off, n);
+        if (std::memcmp(before + off, block, n) == 0) continue;
+        for (size_t i = 0; i < n; ++i) {
+            if (before[off + i] != block[i]) dst[off + i] = block[i];
+        }
+    }
+    return true;
+}
+
+bool store_guest_word_release(uint64_t addr, uint32_t value) {
+    std::lock_guard guard(lock);
+    if (addr % alignof(uint32_t) || !accessible(addr, sizeof(value), PROT_WRITE)) return false;
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(addr)).store(value, std::memory_order_release);
+    return true;
+}
+
 bool init(const Config& cfg) {
     std::lock_guard guard(lock);
     if (ready) return true;

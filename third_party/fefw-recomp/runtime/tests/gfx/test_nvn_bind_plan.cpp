@@ -5,6 +5,7 @@
 
 #include "nvn_bind_plan.h"
 #include "nvn_pool_policy.h"
+#include "nvn_staged_ranges.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(gfx_nvn_bind_plan)
@@ -146,4 +147,38 @@ NXTEST(four_k_nv12_ssbo_crossing_32mib_fits_with_12mib_overlap) {
     CHECK_EQ(fit.chunk, static_cast<size_t>(0));
     CHECK_EQ(fit.offset, off);
     CHECK_EQ(fit.size, sz);
+}
+
+NXTEST(staged_prefix_uploads_only_uncovered_bytes_of_each_chunk) {
+    struct Range { unsigned chunk, lo, hi; };
+    using namespace nxrt::nvn::be::gpu;
+    // Exhaustively compare the interval operations with a byte mask, including
+    // holes, end points, duplicates and equal offsets in different buffers.
+    for (unsigned reads = 0; reads < 64; ++reads) {
+        for (unsigned writes = 0; writes < 64; ++writes) {
+            std::vector<Range> ranges, prefix;
+            for (int bit = 5; bit >= 0; --bit) {
+                const unsigned i = static_cast<unsigned>(bit);
+                if (reads & (1u << i)) {
+                    append_pool_range(ranges, Range{0, i, i + 1});
+                    append_pool_range(ranges, Range{0, i, i + 1});
+                    // Reverse-order adjacent slices must join as well.
+                    if (i && (reads & (1u << (i - 1)))) append_pool_range(ranges, Range{0, i - 1, i});
+                    append_pool_range(ranges, Range{1, i, i + 1});
+                }
+                if (writes & (1u << i)) prefix.push_back({0, i, i + 1});
+            }
+            coalesce_pool_ranges(ranges);
+            coalesce_pool_ranges(prefix);
+            unsigned seen[2]{};
+            each_new_pool_range(ranges, prefix, [&](Range r) {
+                for (unsigned i = r.lo; i < r.hi; ++i) {
+                    CHECK(!(seen[r.chunk] & (1u << i)));
+                    seen[r.chunk] |= 1u << i;
+                }
+            });
+            CHECK_EQ(seen[0], reads & ~writes);
+            CHECK_EQ(seen[1], reads);
+        }
+    }
 }

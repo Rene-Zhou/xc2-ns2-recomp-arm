@@ -1,5 +1,17 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Require integral two-thirds extents for reduced effects and document graphics binding invalidation across passes.
+
+- 2026-12-09: Overlap staged writer retirement with guest execution using bounded input versions and ordered sparse readback. Retain Vulkan bindings across rendering boundaries, batch independent visibility reports, coalesce adjacent uploads and add opt-in reduced-resolution effects. Read lavapipe timestamps from slot-local buffers after retirement.
+
+- 2026-12-09: Enable supported Vulkan 2D slice descriptors for 3D NVN images. Poll staged waits for device loss, release capture ordering at enqueue, suppress traced-frame splits, smooth split sizing, and report a missed native tone-map source once.
+
+- 2026-12-09: Capture staged pool inputs before guest reuse, overlap bounded Vulkan transfers and replay, and publish aliased GPU writes before guest fences. Enable one queued present on devices without host-memory import.
+
+- 2026-12-09: Bypass recognized retail spatial kernels across Turnip A8xx render sizes using the native tone-map target when DLSS is disabled. Align window transfers and presentation with the physical base rectangle. Publish viewport updates as one snapshot.
+
+- 2026-12-09: Use the existing Vulkan output blit on Adreno 830 with Turnip when the native scene already matches the visible output. Compiling the retail spatial upscale on this path exhausted host memory.
+
 - 2026-12-08: Make `GraphicsKey` padding before `tess[]` explicit and zero-initialized so value-initialized keys match persisted prewarm records across stack frames.
 
 - 2026-12-08: Keep 3D color targets synchronous on first use and wait for device idle again after joining the NVN worker thread at backend shutdown.

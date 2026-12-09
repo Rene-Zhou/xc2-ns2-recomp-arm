@@ -42,6 +42,7 @@ struct Counters {
     std::atomic<uint64_t> whole_pipeline_draws_deferred{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
+    std::atomic<uint64_t> staged_snapshots{0}, staged_budget_waits{0}, staged_prefixes{0}, staged_async_writers{0};
     std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
 Counters& counters();
@@ -77,11 +78,15 @@ struct UploadAlloc {
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 
+inline constexpr uint32_t kMaxStagedParts = 3; // early parts per guest submission
 struct StagedPools;
 struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
+    bool capture_staged_inputs = false;
+    uint32_t staged_parts = 0;    // parts already handed to the GPU
+    uint64_t staged_prefix = 0;   // private timeline value of the last part
     std::shared_ptr<StagedPools> staged;  // allocated only if this recording touches a shadow
     // Host-visible memory valid until the submission has completed: small per-draw data (support buffer, driver constants,
     // inline uniform data). align is a power of two.
@@ -159,8 +164,14 @@ void pool_gpu_destroy(PoolGpu* p);
 Frame* recording_frame();  // null outside the render thread's recording callback
 bool staged_publish_aliases(Frame& f);  // after the replay operation which recorded a write
 void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region);
-void staged_upload(Frame& f);
-void staged_readback(Frame& f);
+bool staged_writes(const Frame& f);
+void begin_staged_input_capture(Frame& f);
+bool finish_staged_input_capture(Frame& f);
+VkDeviceSize staged_upload_size(Frame& f);  // coalesces upload ranges
+void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb);
+void staged_begin_tail(Frame& f);
+void staged_commit_prefix(Frame& f);
+void staged_readback(Frame& f, bool prefix_only = false);
 void pool_shutdown();             // destroys every imported pool still alive and the dummy buffer (device idle)
 // Device-local copies of pool pages (S38, [nvn] pool_mirror). resolve_read is resolve_buffer for data draws only read (vertex and index
 // buffers, uniform blocks): it gives the device-local copy when every page of the range is current there, else the pool. The replay calls
@@ -169,7 +180,7 @@ void pool_shutdown();             // destroys every imported pool still alive an
 // read copies).
 bool mirror_enabled();
 enum ReadUse { kReadVertex = 0, kReadIndex = 1, kReadUniform = 2, kReadVertexInst = 3 };
-enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5 };
+enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5, kWriteEvent = 6 };
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use);
 // The device-local copy of [gpu_address, +size) for the compute shadows (nvn_replay.cpp): its chunk and offset (buf null: no copy for it, or the
 // range spans two chunks), and whether the copy holds the pool's bytes right now. Call it before note_gpu_write invalidates the range.
@@ -254,6 +265,7 @@ void out_reset();                                                  // replay shu
 struct ViewRequest {
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;     // the shader's image dimension (from the SPIR-V binding)
     bool depth_compare = false;
+    bool storage = false;
     uint32_t base_level = 0, level_count = 0;         // 0 = all levels from base
     uint32_t base_layer = 0, layer_count = 0;         // 0 = all layers from base
     VkFormat format = VK_FORMAT_UNDEFINED;            // UNDEFINED: the image's own format
@@ -271,13 +283,13 @@ bool tex_gpu_rendered(Texture* t);
 // render_scale). tex_gpu_scaled makes the image at a given scale (a copy of a scaled target). Both return the existing image if there is one.
 TexGpu* tex_gpu_attachment(Texture* t);
 TexGpu* tex_gpu_scaled(Texture* t, float scale);
-float render_scale();                                   // [gfx] render_scale (1 until known)
+bool attachment_scaling_enabled();
 float render_scale_live();                              // active scene-side scale (1 until known)
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h);
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h, bool reduce_effect = false);
 float tex_scale(Texture* t);                            // the image size over the NVN size (1 for most textures)
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.

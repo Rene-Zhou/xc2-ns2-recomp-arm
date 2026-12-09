@@ -8,7 +8,7 @@ jobs:
   arm64-abi:
     name: Lift and host ABI on ${{ matrix.target }}
     env:
-      VULKAN_TESTS: '^(play_posix|nvn_(mask_clear|present_pass|scene_clear|quad_visibility|pool_import|staged_pool|refused_pool_import|disjoint_pool_copy|taau_output_region|taau_inputs))$'
+      VULKAN_TESTS: '^(play_posix|nvn_(mask_clear|present_pass|spatial_readback|slice_sampling|scene_clear|quad_visibility|pass_bindings|reduced_effects|pool_import|staged_pool|staged_overlap|staged_split_alias|refused_pool_import|disjoint_pool_copy|taau_output_region|taau_inputs))$'
     strategy:
       fail-fast: false
       matrix:

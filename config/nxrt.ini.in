@@ -37,6 +37,8 @@ frame_gen = 0
 
 [upscale]
 render_quality = native
+; Set to reduced for smaller effects targets at the same output resolution.
+effects_quality = full
 lock_render_size = 1
 
 [hdr]

@@ -28,6 +28,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/render_quality.h"
+#include "nxrt/nvn_backend.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/gauge.h"
@@ -374,7 +375,11 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
 VkImageCreateFlags base_flags(const Shape& s, VkFormat fmt) {
     VkImageCreateFlags f = 0;
     if (s.cube) f |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    if (s.type == VK_IMAGE_TYPE_3D) f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // 2D views of the slices
+    if (s.type == VK_IMAGE_TYPE_3D) {
+        f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // slice attachments
+        if (device().features().image_2d_view_of_3d || device().features().sampler_2d_view_of_3d)
+            f |= VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;   // slice descriptors
+    }
     if (srgb_partner(fmt) != VK_FORMAT_UNDEFINED || bit_alias_class(fmt)) f |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     // A combined depth-stencil image is read per aspect: a stencil-only view is VK_FORMAT_S8_UINT, which is not the
     // image's own format, so the image has to be created mutable or every such view is invalid
@@ -855,8 +860,8 @@ float output_scale_now() {
 }  // namespace
 
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h) {
-    if (scene == 1.0f && out == 1.0f && !quality_set) return 1.0f;
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h, bool reduce_effect) {
+    if (scene == 1.0f && out == 1.0f && !quality_set && !reduce_effect) return 1.0f;
     float sc = w >= out_min ? out : scene;
     // Output-side derivative targets (e.g. XC2's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
@@ -872,6 +877,7 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
             sc = std::max(1.0f, std::min(sc, std::round(out * 1080.0f) / hf));
         if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
     }
+    if (reduce_effect && w % 3 == 0 && h % 3 == 0) sc *= 2.0f / 3.0f;
     if (sc == 1.0f) return 1.0f;
     if (compressed || block_w != 1 || block_h != 1) return 1.0f;
     if (target != NVN_TEXTURE_TARGET_2D && target != NVN_TEXTURE_TARGET_2D_ARRAY && target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE &&
@@ -891,6 +897,11 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
 
 namespace {
 
+bool reduced_effects() {
+    static const bool reduced = config_get_str("upscale", "effects_quality", "full") == "reduced";
+    return reduced;
+}
+
 float attachment_scale(const Texture& t) {
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
@@ -900,8 +911,14 @@ float attachment_scale(const Texture& t) {
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
+    bool reduce = false;
+    if (reduced_effects() && !t.is_display && b.width < out_min) {
+        const GameViewportInfo vp = game_viewport_info();
+        reduce = uint32_t(b.width) < std::min(vp.render_w, vp.base_w) &&
+                 uint32_t(b.height) < std::min(vp.render_h, vp.base_h);
+    }
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h);
+                                    scene, out, out_min, min_w, qs.set, qs.out_h, reduce);
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1606,10 +1623,8 @@ TexGpu* tex_gpu_attachment(Texture* t) {
 
 TexGpu* tex_gpu_scaled(Texture* t, float scale) { return tex_or_null(t, scale); }
 
-// Not 1 while any target scales (the scene set or, with [gfx] output_scale, only the output side): the callers ask "is scaling on".
-float render_scale() {
-    const float s = render_scale_now();
-    return s != 1.0f ? s : output_scale_now();
+bool attachment_scaling_enabled() {
+    return reduced_effects() || render_scale_now() != 1.0f || output_scale_now() != 1.0f;
 }
 
 float render_scale_live() { return render_scale_now(); }
@@ -2281,6 +2296,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     if (g->last_req_valid &&
         g->last_req.type == req.type &&
         g->last_req.depth_compare == req.depth_compare &&
+        g->last_req.storage == req.storage &&
         g->last_req.base_level == req.base_level &&
         g->last_req.level_count == req.level_count &&
         g->last_req.base_layer == req.base_layer &&
@@ -2295,10 +2311,14 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
         return g->last_req_view;
     }
     const bool is3d = g->type == VK_IMAGE_TYPE_3D;
-    const uint32_t total_layers = is3d ? g->base.depth : g->layers;   // 3D images: the slices are the layers of 2D views
     const uint32_t bl = req.base_level;
     if (bl >= g->levels) return bad_view(*t, "base level out of range");
-    const uint32_t nl = req.level_count ? req.level_count : g->levels - bl;
+    const uint32_t total_layers = is3d ? level_extent(g->base, bl).depth : g->layers;
+    const bool slice = is3d && req.type == VK_IMAGE_VIEW_TYPE_2D;
+    if (slice && !(req.storage ? device().features().image_2d_view_of_3d : device().features().sampler_2d_view_of_3d))
+        return bad_view(*t, "device does not support this 2D slice descriptor");
+    // A descriptor can expose only one mip of a 3D slice.
+    const uint32_t nl = slice ? 1 : (req.level_count ? req.level_count : g->levels - bl);
     if (nl == 0 || bl + nl > g->levels) return bad_view(*t, "level range out of range");
     const uint32_t bly = req.base_layer;
     uint32_t nly = 1;
@@ -2309,6 +2329,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
             if (bly >= total_layers) return bad_view(*t, "2D view of a layer out of range");
             break;
         case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+            if (is3d) return bad_view(*t, "a descriptor cannot use a 2D array view of a 3D image");
             nly = req.layer_count ? req.layer_count : total_layers - bly;
             if (nly == 0 || bly + nly > total_layers) return bad_view(*t, "2D array layer range out of range");
             break;

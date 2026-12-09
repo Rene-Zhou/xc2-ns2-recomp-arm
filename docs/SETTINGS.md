@@ -10,6 +10,13 @@ There are two settings systems in this build, and they are read by different cod
 `nxrt.ini` is documented key by key in `third_party/fefw-recomp/runtime/docs/CONFIG.md`. `controls.ini` is written by
 the settings page and read back at start; it is not documented per key, which is why the symmetry check exists.
 
+## Reduced effects at native output
+
+In the installed `nxrt.ini`, set `effects_quality = reduced` under `[upscale]` and restart the game.
+At native 1080p an eligible 960×540 effect renders at 640×360, while the scene and output keep their configured
+resolution. The lower resolution can soften particles and other effects. Set `effects_quality = full` to restore
+their normal resolution.
+
 ## Who maintains what
 
 The settings page came in from a community pull request (PR #27). It is ours to maintain now; the author stays a

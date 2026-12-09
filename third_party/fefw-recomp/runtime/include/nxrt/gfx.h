@@ -127,6 +127,8 @@ struct DeviceFeatures {
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;
+    bool image_2d_view_of_3d = false;
+    bool sampler_2d_view_of_3d = false;
     bool extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
     bool graphics_pipeline_library = false;   // VK_EXT_graphics_pipeline_library (pipelines linked from separately compiled parts, S24)
     bool external_memory_host = false, push_descriptor = false;
@@ -180,6 +182,7 @@ public:
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
     const VkPhysicalDeviceProperties& properties() const { return props_; }
+    VkDriverId driver_id() const { return driver_id_; }
     const DeviceFeatures& features() const { return features_; }
     const DeviceLimitsExt& limits_ext() const { return limits_; }
     const std::vector<GpuInfo>& gpus() const { return gpus_; }
@@ -240,6 +243,7 @@ private:
     mutable std::mutex queue_mutex_;
     VmaAllocator vma_ = nullptr;
     VkPhysicalDeviceProperties props_ = {};
+    VkDriverId driver_id_{};
     DeviceFeatures features_;
     DeviceLimitsExt limits_;
     std::vector<GpuInfo> gpus_;

@@ -77,6 +77,8 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
         draw();
         api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, reports.address + report * 16);
     };
+    const auto saved_report = app.make_buffer(16);
+    REQUIRE(saved_report.ptr);
     auto query_box = [&](unsigned report, bool write_depth, float clear_depth) {
         api.nvnDepthStencilStateSetDepthWriteEnable(&state, write_depth);
         api.nvnCommandBufferBindDepthStencilState(c, &state);
@@ -86,6 +88,7 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
         });
     };
     query_box(0, true, 1.0f);
+    api.nvnCommandBufferCopyBufferToBuffer(c, reports.address, saved_report.address, 16, 0);
     query_box(1, false, 1.0f);
     query_box(2, false, 0.0f);
     query_box(3, true, 1.0f);  // reuse the immutable grid
@@ -112,6 +115,8 @@ NXTEST(subdivided_boxes_respect_vertex_stride_and_depth) {
     app.finish();
     const auto* words = reinterpret_cast<const uint64_t*>(reports.ptr);
     CHECK(words[0] > 0 && words[0] != UINT64_MAX);
+    CHECK(words[1] != 0 && words[1] != UINT64_MAX);
+    CHECK(std::memcmp(saved_report.ptr, reports.ptr, 16) == 0);
     CHECK(words[2] > 0 && words[2] != UINT64_MAX);
     if (app.dev->features().occlusion_query_precise) CHECK_EQ(words[2], 2u * 8u * 8u);
     CHECK_EQ(words[4], 0ull);
