@@ -2361,18 +2361,13 @@ void vol3d_prepare(const ProgLayout& pl) {
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
 static bool uses_sampled_rg(const BindingDesc& d, const TexResolved& r) {
-#ifdef __APPLE__
-    static const bool enabled = config_get_bool("nvn", "compact_rg_textures", true);
-    if (!enabled || d.stages != VK_SHADER_STAGE_FRAGMENT_BIT || d.index < 0 || d.index >= 64 ||
+    if (!pass_optimizations().compact_rg_textures || d.stages != VK_SHADER_STAGE_FRAGMENT_BIT || d.index < 0 || d.index >= 64 ||
         !(d.shader->rg_sample_bindings & (uint64_t{1} << d.index)) || !r.has_sampler || !r.smp_ptr || !r.vk_sampler ||
         (r.has_view && r.view.has_format && r.view.format != NVN_FORMAT_RGBA8))
         return false;
     const SamplerInfo& s = *r.smp_ptr;
     return (s.min_filter == NVN_MIN_FILTER_NEAREST || s.min_filter == NVN_MIN_FILTER_LINEAR) &&
            s.max_anisotropy <= 1 && s.compare_mode == NVN_COMPARE_MODE_NONE && s.reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
-#else
-    return false;
-#endif
 }
 
 void prepare_textures(const ProgLayout& pl) {
@@ -2386,7 +2381,7 @@ void prepare_textures(const ProgLayout& pl) {
     bool written_gfx = false;   // a draw (not a dispatch) writes a storage image, which stays unscaled
     uint64_t uint_samplers = 0;
     const ShaderInfo* fs = S.stage[kFragment];
-    const uint64_t wanted_mips = fs && fs->single_mip_bindings && single_mip_lod_enabled() ? fs->single_mip_bindings : 0;
+    const uint64_t wanted_mips = fs && fs->single_mip_bindings && pass_optimizations().single_mip_lod ? fs->single_mip_bindings : 0;
     uint64_t matched_mips = 0;
     static const bool uint_tex_patch = nxrt::config_get_bool("nvn", "uint_tex_patch", true);
     static const bool ui_probe = nxrt::config_get_bool("fs", "tag_textures", false);
@@ -4997,7 +4992,7 @@ uint32_t volume_draw_layers(const ProgLayout& pl) {
 // when the mip dimensions differ. Keep the first draw on its original image.
 bool cube_mip_draw(const ProgLayout& pl) {
     if (!P.open || S.ncolor != 1 || P.ncolor != 1 || !S.color_tex[0] ||
-        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY || device().properties().vendorID != 0x106b ||
+        S.color_tex[0]->b.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY || !pass_optimizations().group_cube_mips ||
         !device().features().vertex_layer_ext || !can_route_layers(pl)) return false;
     Texture* t = S.color_tex[0].get();
     if (t != P.color[0].tex || !t->gpu || !t->mem || !t->storage_size || t->vpool || t->b.samples > 1 ||
@@ -5256,16 +5251,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
     bool readonly_depth_test = false;
-#ifdef __APPLE__
     if (P.ncolor && P.samples == 1 && S.stage[kFragment] && S.stage[kFragment]->readonly_depth_mode &&
         S.ds.depth_test && !S.ds.stencil_test && !S.ms.alpha_to_coverage && !g_prog_writes && !g_xfb_active &&
-        g_occ_active < 0 && g_occ_single_draw < 0 && !g_docc_on && g_cw[0].active < 0 && g_cw[1].active < 0 && readonly_depth_early_enabled()) {
+        g_occ_active < 0 && g_occ_single_draw < 0 && !g_docc_on && g_cw[0].active < 0 && g_cw[1].active < 0 && pass_optimizations().readonly_depth_early) {
         // A writable attachment can still be read-only for this draw. Use the
         // depth state actually submitted, including any per-shader overrides.
         const EffectiveDepth depth = effective_depth(P);
         readonly_depth_test = depth.test && !depth.write && depth.func != NVN_DEPTH_FUNC_ALWAYS;
     }
-#endif
     if (g_pipe_key_valid && readonly_depth_test != g_pipe_key.readonly_depth_test) g_dirty |= kPipe;
     const bool layered_geometry = volume_layers != 0 || g_cube_mips.active();
     if (g_pipe_key_valid && layered_geometry != bool(g_pipe_key.volume_layer)) g_dirty |= kPipe;

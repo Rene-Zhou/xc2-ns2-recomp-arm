@@ -715,7 +715,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale, FirstUse use) {
     // target can gain storage usage later with one same-format image copy. Keep
     // the eager allocation for declared storage, mutable views and complex images.
     constexpr VkImageUsageFlags upgrade_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-    if (use != FirstUse::Storage && device().properties().vendorID == 0x106b && flags == 0 && (usage & upgrade_usage) == upgrade_usage &&
+    if (use != FirstUse::Storage && pass_optimizations().defer_storage_usage && flags == 0 && (usage & upgrade_usage) == upgrade_usage &&
         t->b.target == NVN_TEXTURE_TARGET_2D && !t->is_display && !t->vpool && !(t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) &&
         s.levels == 1 && s.layers == 1 && s.samples == 1 && !g->promoted && !g->transcoded) {
         g->storage_deferred = true;

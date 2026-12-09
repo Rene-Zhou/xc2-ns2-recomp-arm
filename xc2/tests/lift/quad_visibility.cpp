@@ -346,7 +346,7 @@ NXTEST(cube_mip_draws_preserve_loads_faces_and_levels) {
     }
     app.end_and_submit(*cmd);
     app.finish();
-    if (app.dev->properties().vendorID == 0x106b && app.dev->features().vertex_layer_ext)
+    if (nxrt::config_get_bool("nvn", "group_cube_mips", gpu::pass_optimizations().group_cube_mips) && app.dev->features().vertex_layer_ext)
         CHECK_EQ(gpu::counters().passes.load() - before, 2ull);
     pos = 0;
     unsigned wrong = 0;

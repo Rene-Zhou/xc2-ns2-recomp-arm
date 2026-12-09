@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Allow Vulkan devices to opt into read-only early depth tests, explicit single-mip LOD and compact RG sampling. Add the `[nvn]` settings `defer_storage_usage` and `group_cube_mips`, both defaulting to `auto`. Enable compact RG sampling and cube-array grouping by default on the measured Turnip Adreno 830.
+
 - 2026-12-09: Require integral two-thirds extents for reduced effects and document graphics binding invalidation across passes.
 
 - 2026-12-09: Overlap staged writer retirement with guest execution using bounded input versions and ordered sparse readback. Retain Vulkan bindings across rendering boundaries, batch independent visibility reports, coalesce adjacent uploads and add opt-in reduced-resolution effects. Read lavapipe timestamps from slot-local buffers after retirement.

@@ -91,7 +91,7 @@ bool storage_binding_roundtrip(MemoryPool& pool) {
         const VkImage first = gpu::tex_image(&storage_first);
         if (!gpu::tex_require_storage(&storage_first, f) || gpu::tex_image(&storage_first) != first) { ok = false; return; }
         const bool deferred = gpu::tex_storage_usage(&target) == gpu::StorageImageUsage::NeedsUpgrade;
-        if (deferred != (dev.properties().vendorID == 0x106b)) { ok = false; return; }
+        if (deferred != config_get_bool("nvn", "defer_storage_usage", dev.properties().vendorID == 0x106b)) { ok = false; return; }
         gpu::tex_transition(&target, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         const VkClearColorValue value{{1.0f, 0.5f, -0.25f, 0.0f}};

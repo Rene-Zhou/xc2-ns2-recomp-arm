@@ -105,6 +105,7 @@ struct Deferred {
 };
 
 struct Gpu {
+    PassOptimizations pass_opts{};
     gfx::Device* dev = nullptr;
     gfx::Renderer* rend = nullptr;
     FrameLimiter* limiter = nullptr;
@@ -701,6 +702,7 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 Frame* recording_frame() { return g_recording_frame; }
 bool on_render_thread() { return g && std::this_thread::get_id() == g->tid; }
 gfx::Device& device() { return *g->dev; }
+const PassOptimizations& pass_optimizations() { return g->pass_opts; }
 VkDevice vkdev() { return g->dev->device(); }
 Counters& counters() { return g->ctr; }
 Counters* counters_if() { return g ? &g->ctr : nullptr; }
@@ -1770,6 +1772,18 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     frame_csv_begin_session();
     auto* gp = new Gpu();
     gp->dev = &dev;
+    const bool apple_gpu = dev.properties().vendorID == 0x106b;
+    const bool turnip_a830 = dev.driver_id() == VK_DRIVER_ID_MESA_TURNIP && dev.properties().deviceID == 0x44050000;
+#ifdef __APPLE__
+    constexpr bool apple_build = true;
+#else
+    constexpr bool apple_build = false;
+#endif
+    gp->pass_opts.readonly_depth_early = config_get_bool("nvn", "readonly_depth_early", apple_build && apple_gpu);
+    gp->pass_opts.single_mip_lod = config_get_bool("nvn", "single_mip_lod", apple_build && apple_gpu);
+    gp->pass_opts.compact_rg_textures = config_get_bool("nvn", "compact_rg_textures", apple_build || turnip_a830);
+    gp->pass_opts.defer_storage_usage = config_get_bool("nvn", "defer_storage_usage", apple_gpu);
+    gp->pass_opts.group_cube_mips = config_get_bool("nvn", "group_cube_mips", apple_gpu || turnip_a830);
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect.store(keep_aspect, std::memory_order_relaxed);

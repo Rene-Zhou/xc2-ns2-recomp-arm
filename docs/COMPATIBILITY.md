@@ -49,6 +49,16 @@ The AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Mesa Turnip 26.2.8) booted all s
 
 Batch 3 (revision `d2d07b1`) averaged about 60 FPS at the title, opening flyover and King Crustip at handheld 720p. Goldmouth averaged 52.68–53.39 FPS across handheld runs. At 1080p, Goldmouth averaged 33.72 FPS with default effects and 40.96 FPS with `effects_quality=reduced`. The reduced-effects run averaged 59.81 FPS at King Crustip and 54.42 FPS at the title.
 
+Batch 4 compared fresh controls from `af4018b` with compact RG sampling and cube-array mip grouping enabled on the Turnip Adreno 830 (device ID `0x44050000`). In separate timestamped title runs, the 960×544 read-only-depth cloud pass fell from 11.95 to 11.73 ms and the whole GPU submission from 24.04 to 23.62 ms. Read-only early fragment tests, explicit single-mip LOD and deferred storage usage remain opt-in on Turnip.
+
+| Goldmouth, 212–222 s | Control FPS | Candidate FPS | Candidate P95 / P99 ms | Candidate GPU / render CPU ms |
+|---|---:|---:|---:|---:|
+| 1080p default | 33.44 | 34.00 | 30.35 / 31.04 | 20.54 / 15.63 |
+| 1080p reduced effects | 40.38 | 39.41 | 27.66 / 36.70 | 16.19 / 15.24 |
+| 720p handheld | 52.31 | 53.50 | 21.23 / 22.73 | 10.78 / 12.67 |
+
+The six stationary seconds before the first stick input measured 31.30 versus 31.31 FPS at full 1080p, 35.67 versus 36.78 with reduced effects, and 45.22 versus 45.25 at handheld 720p. The reduced-effects repeat stayed in the tutorial view and averaged 31.35 FPS at 2,815 draws/frame, compared with 39.41 FPS at 2,441 draws/frame in the moving-camera run. Title FPS was 41.04 and 41.06 respectively. In a separate calibrated 1080p trace, 9.06 of 9.43 GPU-uncovered ms/frame coincided with replay outside the writer-fence wait. Swapchain acquire and queue-present calls each took about 0.02 ms/frame. A 60-second retail smoke run with the new defaults presented 1,743 frames with Khronos validation enabled and recorded zero Vulkan errors, guest traps or audio underruns.
+
 Turnip A8xx uses a transfer for recognized spatial upscale dispatches. On this GPU, replay captures guest inputs before submit returns and overlaps staged uploads with earlier GPU work. A separate 45-second run with `native_res=1` and Khronos validation recorded zero Vulkan errors, down from ten reports each of VUID 06714 and 07796. The native tone-map transfer also logged one fallback to the bound 720p input.
 
 ## Native 1080p on Apple M5

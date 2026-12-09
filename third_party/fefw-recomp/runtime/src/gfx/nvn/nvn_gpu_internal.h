@@ -35,6 +35,12 @@ void flush_caches();              // writes the pipeline cache to disk now (the 
 gfx::Device& device();
 VkDevice vkdev();
 
+// Resolved once per back end, before the render and pipeline workers start.
+struct PassOptimizations {
+    bool readonly_depth_early, single_mip_lod, compact_rg_textures, defer_storage_usage, group_cube_mips;
+};
+const PassOptimizations& pass_optimizations();
+
 struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
     std::atomic<uint64_t> merged_indexed_draws{0};   // guest draw calls eliminated by joining adjacent index ranges
