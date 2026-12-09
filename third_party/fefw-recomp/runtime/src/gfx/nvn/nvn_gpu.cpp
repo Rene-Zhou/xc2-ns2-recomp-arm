@@ -76,6 +76,7 @@ struct Slot {
     VkDeviceSize overflow_off = 0;
     std::vector<gfx::Buffer> extra;       // one-off staging buffers (> 16 MiB) / adopted texprep buffers of the submission
     uint64_t serial = 0;                  // last submission that used the slot
+    gfx::Buffer query_results;            // optional slot-local host readback of completed timestamps
     bool timed = false;                   // frame trace: the submission wrote GPU timestamps (query pair index = slot index * 2)
     uint64_t cpu_t0 = 0;
     uint64_t sets_live = 0;               // descriptor sets allocated from this slot's pools since the last reset (vk.descriptor_sets)
@@ -142,6 +143,7 @@ struct Gpu {
     VkSemaphore prefix_timeline = VK_NULL_HANDLE;
     uint64_t prefix_value = 0;
     std::vector<gfx::Buffer> upload_pool;   // render-thread pool of reusable kUploadBytes chunks (eliminates per-frame vkAllocateMemory/vkFreeMemory)
+    bool buffered_queries = false;
     VkQueryPool qpool = VK_NULL_HANDLE;   // frame trace: two timestamps per slot
     std::atomic<bool> profile_passes{false};
     VkQueryPool gp_pools[(kSlots + kGpSlotsPerPool - 1) / kGpSlotsPerPool] = {};
@@ -461,11 +463,19 @@ Slot& acquire_slot() {
         nxrt::HitchTimer ht(nxrt::kHpRenderGpuWait);
         wait_serial_blocking(s.serial);
     }
+    if (s.query_results) g->dev->invalidate_buffer(s.query_results);
+    auto timestamps = [&](VkQueryPool pool, uint32_t first, uint32_t count, uint64_t* dest, size_t offset) {
+        if (s.query_results) {
+            std::memcpy(dest, static_cast<const uint64_t*>(s.query_results.mapped) + offset, sizeof(uint64_t) * count);
+            return VK_SUCCESS;
+        }
+        return vkGetQueryPoolResults(vkdev(), pool, first, count, sizeof(uint64_t) * count, dest, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    };
     if (s.timed) {
         s.timed = false;
         uint64_t ts[2] = {0, 0};
         const uint32_t idx = static_cast<uint32_t>(&s - g->slots) * 2;
-        if (vkGetQueryPoolResults(g->dev->device(), g->qpool, idx, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0]) {
+        if (timestamps(g->qpool, idx, 2, ts, 0) == VK_SUCCESS && ts[1] >= ts[0]) {
             const double ns = static_cast<double>(ts[1] - ts[0]) * g->dev->properties().limits.timestampPeriod;
             g->ctr.gpu_busy_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
             if (ft::on()) {
@@ -477,7 +487,7 @@ Slot& acquire_slot() {
     if (s.gp_n >= 2 && s.gp_pool) {     // GPU pass profiler: one event per interval between two timestamps, named gp:<label>, arg = draws
         uint64_t ts[kGpMax];
         const uint32_t n = std::min(s.gp_n, kGpMax);
-        if (vkGetQueryPoolResults(g->dev->device(), s.gp_pool, s.gp_base, n, sizeof(uint64_t) * n, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        if (timestamps(s.gp_pool, s.gp_base, n, ts, 2) == VK_SUCCESS) {
             static std::map<std::string, uint16_t> zones;
             const double period = g->dev->properties().limits.timestampPeriod;
             uint64_t t = s.cpu_t0;
@@ -998,6 +1008,7 @@ VkResult wait_staged_prefix(uint64_t value) {
 VkCommandBuffer prepare_staged_upload(Frame& f) {
     const VkDeviceSize bytes = staged_upload_size(f);
     if (!bytes) return VK_NULL_HANDLE;
+    if (!staged_writes(f)) f.capture_staged_inputs = false;
     if (g->dev->features().external_memory_host || f.serial <= g->submitted) {
         // A refused import can alias an ordinary GPU writer. A nested render
         // job can also lack its own public serial to lease a snapshot against.
@@ -1059,7 +1070,8 @@ void staged_host_barrier(VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &dep);
 }
 
-uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0) {
+uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0,
+                                 const std::function<void()>& captured = {}) {
     if (g->dev->device_lost()) {
         if (!serial) {
             std::lock_guard<std::mutex> lk(g->qmu);
@@ -1098,23 +1110,26 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     // acquire_slot waited for the slot's serial and consumed its previous timestamps.
     // A host reset here saves a GPU blit encoder on MoltenVK.
     auto reset_timestamps = [&](VkQueryPool pool, uint32_t first, uint32_t count) {
-        if (g->dev->features().host_query_reset)
+        if (!g->buffered_queries && g->dev->features().host_query_reset)
             vkResetQueryPool(g->dev->device(), pool, first, count);
         else
             vkCmdResetQueryPool(s.cb, pool, first, count);
     };
     const uint32_t qi = static_cast<uint32_t>(&s - g->slots) * 2;
-    if (gpass_on() && ensure_pass_query_pool(s)) {
+    const bool time_slot = !g->buffered_queries || s.query_results;
+    if (time_slot && gpass_on() && ensure_pass_query_pool(s)) {
         reset_timestamps(s.gp_pool, s.gp_base, kGpMax);
         gpass_stamp(f, "(start)", 0);
     }
-    if (g->qpool) {
+    if (time_slot && g->qpool) {
         reset_timestamps(g->qpool, qi, 2);
         vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->qpool, qi);
         s.timed = true;
         s.cpu_t0 = ft::now_ns();
     }
     Frame* previous = g_recording_frame;
+    if (previous) previous->capture_staged_inputs = false;
+    if (captured && !previous && !unsignalled) begin_staged_input_capture(f);
     g_recording_frame = &f;
     auto clear_frame = on_exit([previous] { g_recording_frame = previous; });
     bool aborted = false;
@@ -1142,7 +1157,13 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     const bool readback = staged_writes(f);
     if (readback) staged_host_barrier(s.cb);
     if (!aborted && s.gp_n) gpass_stamp(f, "tail", 0);
-    if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
+    if (s.timed && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
+    if (s.query_results && !aborted && (s.timed || s.gp_n)) {
+        constexpr auto flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+        if (s.timed) vkCmdCopyQueryPoolResults(s.cb, g->qpool, qi, 2, s.query_results.buffer, 0, 8, flags);
+        if (s.gp_n) vkCmdCopyQueryPoolResults(s.cb, s.gp_pool, s.gp_base, s.gp_n, s.query_results.buffer, 16, 8, flags);
+        staged_host_barrier(s.cb);
+    }
     vkEndCommandBuffer(s.cb);
     s.pro_final = end_prologue(s);
     if (!unsignalled && !f.staged) {
@@ -1171,6 +1192,10 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     const VkFence fence = synchronous ? g->readback_fence : VK_NULL_HANDLE;
     VkResult r = submit_staged_commands(upload, s.pro_final, s.cb, synchronous ? nullptr : &signal, fence);
     const bool submitted = r == VK_SUCCESS;
+    if (submitted && readback && captured && finish_staged_input_capture(f)) {
+        counters().staged_async_writers.fetch_add(1, std::memory_order_relaxed);
+        captured();
+    }
     bool host_signal = synchronous;
     if (r == VK_SUCCESS && synchronous && !fence) r = drain_staged_queue();
     if (r == VK_SUCCESS && fence) {
@@ -1366,30 +1391,32 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
     g->ctr.submits.fetch_add(1);
 }
 
-// Queues a submission with the next serial (in queue order). wait: until the render thread has run it (and, with gpu_done, the GPU too).
-uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_done,
-                      std::unique_lock<std::mutex> capture_order = {}) {
+enum class SubmitWait { None, Captured, Recorded, Complete };
+
+uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::unique_lock<std::mutex> capture_order = {}) {
     if (on_render_thread()) {
         if (capture_order.owns_lock()) capture_order.unlock();
         const uint64_t serial = submit_on_render_thread(record);
-        if (gpu_done) { wait_serial_blocking(serial); retire(); }
+        if (wait == SubmitWait::Complete) { wait_serial_blocking(serial); retire(); }
         return serial;
     }
     struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
-    auto done = wait ? std::make_shared<Done>() : nullptr;
+    auto done = wait == SubmitWait::None ? nullptr : std::make_shared<Done>();
     uint64_t serial = 0;
     {
         std::lock_guard<std::mutex> lk(g->qmu);
         serial = g->reserved.fetch_add(1) + 1;
-        g->queue.push_back([record = std::move(record), serial, done, gpu_done] {
-            auto signal = on_exit([&] {
+        g->queue.push_back([record = std::move(record), serial, done, wait] {
+            auto wake = [&] {
                 if (!done) return;
                 std::lock_guard<std::mutex> l2(done->m);
+                if (done->done) return;
                 done->done = true;
                 done->cv.notify_all();
-            });
-            submit_on_render_thread(record, serial);
-            if (gpu_done) { wait_serial_blocking(serial); retire(); }
+            };
+            auto signal = on_exit(wake);
+            submit_on_render_thread(record, serial, wait == SubmitWait::Captured ? std::function<void()>(wake) : nullptr);
+            if (wait == SubmitWait::Complete) { wait_serial_blocking(serial); retire(); }
         });
         g_gauge_render_queue.add(1);
     }
@@ -1404,7 +1431,7 @@ uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_do
 }
 
 uint64_t run_frame_sync(const std::function<void(Frame&)>& fn) {
-    return queue_submit(fn, true, true);
+    return queue_submit(fn, SubmitWait::Complete);
 }
 
 // ---- gpu.h ---------------------------------------------------------------------------------------------------------------
@@ -1438,14 +1465,16 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     if (mirror_capture_on()) { cap_lk.lock(); cap = mirror_capture_take(); }
     // Replay also dereferences guest data for descriptor handles, CPU index
     // conversion and texture preparation. Hold the submitter through capture
-    // on shadow-only devices. Writable ranges additionally require retirement.
-    const bool wait_for_capture = !async_submit() || !g->dev->features().external_memory_host;
+    // on shadow-only devices. Their public serial also waits for writer retirement.
+    SubmitWait wait = SubmitWait::None;
+    if (!async_submit()) wait = SubmitWait::Recorded;
+    else if (!g->dev->features().external_memory_host) wait = SubmitWait::Captured;
     return queue_submit([lists, cap](Frame& f) {
         mirror_capture_set(cap);
         replay_begin_submit(f);
         replay_lists(f, lists);
         replay_end_submit(f);
-    }, wait_for_capture, false, std::move(cap_lk));
+    }, wait, std::move(cap_lk));
 }
 
 uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }
@@ -1791,7 +1820,16 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
         if (vkCreateQueryPool(dev.device(), &qi, nullptr, &gp->qpool) != VK_SUCCESS) gp->qpool = VK_NULL_HANDLE;
         else vk_gauge_query_pools().add(1);
     }
+    gp->buffered_queries = dev.driver_id() == VK_DRIVER_ID_MESA_LLVMPIPE;
     gp->profile_passes.store(dev.timestamps_supported() && config_get_bool("prof", "gpu_passes", false), std::memory_order_relaxed);
+    // Lavapipe can drain its queue even for a host read of a retired query.
+    // Copy results in submission order so a future guest gate cannot stall
+    // slot reuse. Separate allocations also isolate noncoherent invalidation.
+    if (gp->buffered_queries && (gp->qpool || gpass_on())) {
+        const auto size = sizeof(uint64_t) * (2 + (gpass_on() ? kGpMax : 0));
+        for (Slot& s : gp->slots)
+            dev.create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &s.query_results, "NVN timestamps");
+    }
     if (ft::on()) extras::lowlat_set_backlog_fn([]() -> uint64_t {      // latency probe: submissions the GPU has not finished
         if (!g || !g->timeline) return 0;
         uint64_t v = 0;
@@ -1819,7 +1857,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
 
 const char* const kCounterGauges[] = {"nvn.cnt.draws", "nvn.cnt.passes", "nvn.cnt.pass_breaks", "nvn.cnt.dispatches", "nvn.cnt.clears", "nvn.cnt.copies",
                                       "nvn.cnt.submits", "nvn.cnt.descriptor_sets", "nvn.cnt.staged_snapshots", "nvn.cnt.staged_budget_waits",
-                                      "nvn.cnt.staged_prefixes", "nvn.cnt.whole_pipeline_draws_deferred"};
+                                      "nvn.cnt.staged_prefixes", "nvn.cnt.staged_async_writers", "nvn.cnt.whole_pipeline_draws_deferred"};
 
 void register_counter_gauges() {
     auto reg = [](const char* name, std::atomic<uint64_t> Counters::*m) {
@@ -1835,6 +1873,7 @@ void register_counter_gauges() {
     reg("nvn.cnt.staged_snapshots", &Counters::staged_snapshots);
     reg("nvn.cnt.staged_budget_waits", &Counters::staged_budget_waits);
     reg("nvn.cnt.staged_prefixes", &Counters::staged_prefixes);
+    reg("nvn.cnt.staged_async_writers", &Counters::staged_async_writers);
     reg("nvn.cnt.descriptor_sets", &Counters::descriptor_sets);
     reg("nvn.cnt.whole_pipeline_draws_deferred", &Counters::whole_pipeline_draws_deferred);
     // What the hitch log (nxrt/gauge.h) shows for a slow frame: growth of these during the frame, read lock-free on the presenting thread.
@@ -1888,6 +1927,7 @@ void tear_down() {
     gfx::Device& d = *gp->dev;
     d.wait_idle();
     for (Slot& s : gp->slots) {
+        d.destroy_buffer(s.query_results);
         for (auto& b : s.upload_overflow) d.destroy_buffer(b);
         s.upload_overflow.clear();
         for (auto& b : s.extra) d.destroy_buffer(b);
@@ -2017,14 +2057,8 @@ GameViewportInfo scaled_game_viewport_info() {
     const GameViewportInfo gvi = game_viewport_info();
     if (!be::gpu::active()) return gvi;
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
-    // Call render_scale() first to ensure lazy init of scales, then read out_scale and quality_out_h.
-    (void)be::gpu::render_scale();
-    // Use direct render/output scale via compute_attachment_scale behavior:
-    // Note: when scene == 1.0f, be::gpu::render_scale() returns output_scale_live(), so expose exact render_scale_live too or query via config:
-    // Better: compute_attachment_scale uses exact scene & out; let's check both.
     const float out_sc = be::gpu::output_scale_live();
     const uint32_t q_h = be::gpu::quality_output_height_live();
-    // Wait: if scene != out, be::gpu::render_scale_now() != render_scale() when scene==1.0f! Let's read scene via render_scale_live().
     return scale_viewport_info(gvi, be::gpu::render_scale_live(), out_sc, q_h, out_min);
 }
 

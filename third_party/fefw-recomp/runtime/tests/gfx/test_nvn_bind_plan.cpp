@@ -160,9 +160,11 @@ NXTEST(staged_prefix_uploads_only_uncovered_bytes_of_each_chunk) {
             for (int bit = 5; bit >= 0; --bit) {
                 const unsigned i = static_cast<unsigned>(bit);
                 if (reads & (1u << i)) {
-                    ranges.push_back({0, i, i + 1});
-                    ranges.push_back({0, i, i + 1});
-                    ranges.push_back({1, i, i + 1});
+                    append_pool_range(ranges, Range{0, i, i + 1});
+                    append_pool_range(ranges, Range{0, i, i + 1});
+                    // Reverse-order adjacent slices must join as well.
+                    if (i && (reads & (1u << (i - 1)))) append_pool_range(ranges, Range{0, i - 1, i});
+                    append_pool_range(ranges, Range{1, i, i + 1});
                 }
                 if (writes & (1u << i)) prefix.push_back({0, i, i + 1});
             }

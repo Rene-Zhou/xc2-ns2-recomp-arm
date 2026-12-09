@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/memory.h"
+#include "../../../third_party/fefw-recomp/runtime/platform/posix/memory_copy.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -81,6 +82,22 @@ bool shared_heap() {
     CHECK(mem::heap_private_view_unmap(view) && mem::heap_alias_unmap(alias));
     CHECK(!mem::is_mapped(alias, 1) && !mem::is_mapped(gpu, 1));
     CHECK(mem::reserve_fixed(alias, granule, "occupied alias") && mem::commit(alias, granule));
+    // A staged write straddles adjoining mappings, with one guest-owned byte
+    // on either side. Revoking the second mapping must reject the whole range.
+    CHECK(mem::reserve_fixed(alias + granule, granule, "adjacent pool mapping"));
+    CHECK(mem::commit(alias + granule, granule));
+    const auto boundary = alias + granule - 2;
+    const uint8_t original[]{0, 0, 0, 0}, gpu_bytes[]{1, 0, 0, 2};
+    auto* bytes = reinterpret_cast<uint8_t*>(boundary);
+    bytes[1] = 3;
+    bytes[2] = 4;
+    CHECK(mem::guest_range_writable(boundary, 4));
+    CHECK(mem::copy_changed_to_guest(boundary, original, gpu_bytes, 4));
+    CHECK(bytes[0] == 1 && bytes[1] == 3 && bytes[2] == 4 && bytes[3] == 2);
+    CHECK(mem::release_fixed(alias + granule));
+    bytes[0] = 5;
+    CHECK(!mem::guest_range_writable(boundary, 4));
+    CHECK(!mem::copy_changed_to_guest(boundary, original, gpu_bytes, 4) && bytes[0] == 5);
     word(alias) = 77;
     CHECK(mem::heap_alias(0, granule, alias) == 0 && word(alias) == 77);
     CHECK(mem::release_fixed(alias));

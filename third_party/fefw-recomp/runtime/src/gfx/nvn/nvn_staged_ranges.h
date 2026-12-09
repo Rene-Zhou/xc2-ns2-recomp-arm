@@ -6,6 +6,20 @@
 
 namespace nxrt::nvn::be::gpu {
 
+// Consecutive binds often refer to adjacent slices or repeat the same range.
+template<class Range>
+void append_pool_range(std::vector<Range>& ranges, Range r) {
+    if (!ranges.empty()) {
+        auto& last = ranges.back();
+        if (last.chunk == r.chunk && r.lo <= last.hi && last.lo <= r.hi) {
+            last.lo = std::min(last.lo, r.lo);
+            last.hi = std::max(last.hi, r.hi);
+            return;
+        }
+    }
+    ranges.push_back(r);
+}
+
 // Offsets are relative to the pool. Two chunk handles may cover the same
 // offset but need independent transfers into their Vulkan buffers.
 template<class Range>

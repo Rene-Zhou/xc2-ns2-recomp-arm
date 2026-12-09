@@ -28,6 +28,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/render_quality.h"
+#include "nxrt/nvn_backend.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/gauge.h"
@@ -859,8 +860,8 @@ float output_scale_now() {
 }  // namespace
 
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h) {
-    if (scene == 1.0f && out == 1.0f && !quality_set) return 1.0f;
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h, bool reduce_effect) {
+    if (scene == 1.0f && out == 1.0f && !quality_set && !reduce_effect) return 1.0f;
     float sc = w >= out_min ? out : scene;
     // Output-side derivative targets (e.g. XC2's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
@@ -876,6 +877,7 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
             sc = std::max(1.0f, std::min(sc, std::round(out * 1080.0f) / hf));
         if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
     }
+    if (reduce_effect) sc *= 2.0f / 3.0f;
     if (sc == 1.0f) return 1.0f;
     if (compressed || block_w != 1 || block_h != 1) return 1.0f;
     if (target != NVN_TEXTURE_TARGET_2D && target != NVN_TEXTURE_TARGET_2D_ARRAY && target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE &&
@@ -895,6 +897,11 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
 
 namespace {
 
+bool reduced_effects() {
+    static const bool reduced = config_get_str("upscale", "effects_quality", "full") == "reduced";
+    return reduced;
+}
+
 float attachment_scale(const Texture& t) {
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
@@ -904,8 +911,14 @@ float attachment_scale(const Texture& t) {
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
+    bool reduce = false;
+    if (reduced_effects() && !t.is_display && b.width < out_min) {
+        const GameViewportInfo vp = game_viewport_info();
+        reduce = uint32_t(b.width) < std::min(vp.render_w, vp.base_w) &&
+                 uint32_t(b.height) < std::min(vp.render_h, vp.base_h);
+    }
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h);
+                                    scene, out, out_min, min_w, qs.set, qs.out_h, reduce);
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1610,10 +1623,8 @@ TexGpu* tex_gpu_attachment(Texture* t) {
 
 TexGpu* tex_gpu_scaled(Texture* t, float scale) { return tex_or_null(t, scale); }
 
-// Not 1 while any target scales (the scene set or, with [gfx] output_scale, only the output side): the callers ask "is scaling on".
-float render_scale() {
-    const float s = render_scale_now();
-    return s != 1.0f ? s : output_scale_now();
+bool attachment_scaling_enabled() {
+    return reduced_effects() || render_scale_now() != 1.0f || output_scale_now() != 1.0f;
 }
 
 float render_scale_live() { return render_scale_now(); }

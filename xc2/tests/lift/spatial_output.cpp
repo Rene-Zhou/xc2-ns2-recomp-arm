@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nvn_gpu_internal.h"
+#include "gfx/nvn_app.h"
+#include "nxrt/gfx_tuning.h"
 #include "nvn_spatial_output.h"
 #include "test_framework.h"
 
@@ -75,6 +77,34 @@ NXTEST(window_regions) {
     CHECK(default_crop[2] == 0 && default_crop[3] == 0);
     apply_window_base_crop(default_crop, vp, {1280, 720, 1}, 1.f / 3, true);
     CHECK(default_crop[2] == 640 && default_crop[3] == 360);
+}
+
+NXTEST(reduced_effects_keeps_the_scene_and_display_at_native_size) {
+    nxrt::gfx::tuning().game_handles_render_quality.store(true);
+    nvn::set_game_viewport_info(1920, 1080, 1920, 1080, true);
+    nvnapp::App app;
+    REQUIRE(app.init());
+    REQUIRE(app.dev->validation_enabled());
+    auto check = [&](int w, int h, int flags, unsigned expected_w, unsigned expected_h) {
+        auto tex = app.make_texture_2d(NVN_FORMAT_RGBA8, w, h, flags, 1, false);
+        REQUIRE(tex);
+        VkExtent3D extent{};
+        run_frame_sync([&](Frame&) {
+            auto* t = nvn::be::host_of<nvn::be::Texture>(tex->obj.get());
+            if (tex_gpu_attachment(t)) extent = tex_image_extent(t);
+        });
+        CHECK_EQ(extent.width, expected_w);
+        CHECK_EQ(extent.height, expected_h);
+        app.api.nvnTextureFinalize(tex->obj.get());
+    };
+    check(960, 540, 0, 640, 360);
+    check(1920, 1080, 0, 1920, 1080);
+    check(640, 360, NVN_TEXTURE_FLAGS_DISPLAY, 640, 360);
+    check(128, 128, 0, 128, 128);
+    nvn::set_game_viewport_info(1280, 720, 1920, 1080, true);
+    check(1280, 720, 0, 1280, 720);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
 }
 
 NXTEST(transfer_readback) {

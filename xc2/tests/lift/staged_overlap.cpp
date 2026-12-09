@@ -212,3 +212,80 @@ NXTEST(staged_draw_versions_fences_and_bounded_reuse) {
     app.shutdown();
     CHECK(live() == baseline);
 }
+
+
+NXTEST(writer_returns_after_capture_and_only_publishes_changed_storage_bytes) {
+    nvnapp::App app;
+    nvnapp::AppOpts opts;
+    opts.allow_external_memory_host = false;
+    REQUIRE(app.init(opts));
+    REQUIRE(app.dev->validation_enabled());
+    ShaderInfo cs;
+    cs.stage = ShaderStage::Compute;
+    cs.hash = "unit-staged-one-word";
+    // One invocation writes words[1] = 0x12345678 in a set 1, binding 0 SSBO.
+    cs.set_spirv({
+        0x7230203, 0x10000, 0x8000b, 0x14, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47,
+        0x6474732e, 0x3035342e, 0x0, 0x3000e, 0x0, 0x1, 0x5000f, 0x5, 0x4, 0x6e69616d,
+        0x0, 0x60010, 0x4, 0x11, 0x1, 0x1, 0x1, 0x40047, 0x7, 0x6,
+        0x4, 0x30047, 0x8, 0x3, 0x50048, 0x8, 0x0, 0x23, 0x0, 0x40047,
+        0xa, 0x21, 0x0, 0x40047, 0xa, 0x22, 0x1, 0x40047, 0x13, 0xb,
+        0x19, 0x20013, 0x2, 0x30021, 0x3, 0x2, 0x40015, 0x6, 0x20, 0x0,
+        0x3001d, 0x7, 0x6, 0x3001e, 0x8, 0x7, 0x40020, 0x9, 0x2, 0x8,
+        0x4003b, 0x9, 0xa, 0x2, 0x40015, 0xb, 0x20, 0x1, 0x4002b, 0xb,
+        0xc, 0x0, 0x4002b, 0xb, 0xd, 0x1, 0x4002b, 0x6, 0xe, 0x12345678,
+        0x40020, 0xf, 0x2, 0x6, 0x40017, 0x11, 0x6, 0x3, 0x4002b, 0x6,
+        0x12, 0x1, 0x6002c, 0x11, 0x13, 0x12, 0x12, 0x12, 0x50036, 0x2,
+        0x4, 0x0, 0x3, 0x200f8, 0x5, 0x60041, 0xf, 0x10, 0xa, 0xc,
+        0xd, 0x3003e, 0x10, 0xe, 0x100fd, 0x10038,
+    });
+    REQUIRE(reflect_spirv(cs.spirv.data(), cs.spirv.size(), cs.refl));
+    REQUIRE(cs.refl.bindings.size() == 1);
+    auto& binding = cs.refl.bindings.front();
+    binding.nvn.source = NvnSource::StorageBuffer;
+    binding.nvn.index = 0;
+    NVNprogram guest{};
+    auto* program = new Program;
+    program->stage[5] = &cs;
+    program->linked = true;
+    bind_guest(&guest, program);
+    auto data = app.make_buffer(256);
+    auto cmd = app.make_cmdbuf();
+    REQUIRE(data.ptr && cmd);
+    std::memset(data.ptr, 0, data.size);
+    auto& api = app.api;
+    auto* c = cmd->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferBindProgram(c, &guest, NVN_SHADER_STAGE_COMPUTE_BIT);
+    api.nvnCommandBufferBindStorageBuffer(c, NVN_SHADER_STAGE_COMPUTE, 0, data.address, data.size);
+    api.nvnCommandBufferDispatchCompute(c, 1, 1, 1);
+    api.nvnCommandBufferFenceSync(c, app.sync.get(), NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    auto handle = api.nvnCommandBufferEndRecording(c);
+    {
+        QueueGate gate{*app.dev};
+        REQUIRE(gate.close());
+        auto submitted = std::async(std::launch::async, [&] { api.nvnQueueSubmitCommands(app.queue.get(), 1, &handle); });
+        const bool captured = submitted.wait_for(5s) == std::future_status::ready;
+        CHECK(captured);
+        if (captured) {
+            CHECK(api.nvnSyncWait(app.sync.get(), 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+            CHECK_EQ(data.ptr[4], 0);
+            // These bytes share the shader's binding and cache line with its output.
+            data.ptr[3] = 0x51;
+            data.ptr[8] = 0xa2;
+        }
+        gate.open();
+        submitted.get();
+        REQUIRE(api.nvnSyncWait(app.sync.get(), 5000000000ull) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    }
+    uint32_t result;
+    std::memcpy(&result, data.ptr + 4, sizeof result);
+    CHECK_EQ(result, 0x12345678u);
+    CHECK_EQ(data.ptr[3], 0x51);
+    CHECK_EQ(data.ptr[8], 0xa2);
+    CHECK_EQ(app.validation().errors, 0ull);
+    api.nvnDeviceFinalizeCommandHandle(app.device.get(), handle);
+    api.nvnCommandBufferFinalize(c);
+    unbind_guest(&guest);
+    app.shutdown();
+}

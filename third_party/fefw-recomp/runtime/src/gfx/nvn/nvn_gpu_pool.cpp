@@ -106,6 +106,7 @@ struct StagedPools {
     std::vector<PoolRange> events;          // guest-pollable words in NVN signal order
     std::vector<uint64_t> event_addresses;  // sorted at publication to exclude them from bulk copies
     size_t prefix_writes = 0, prefix_events = 0;
+    bool publish_changes = false;
 };
 
 namespace {
@@ -123,6 +124,53 @@ std::unordered_set<PoolGpu*> g_live;
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
 bool g_has_shadow_chunks = false;  // render thread only
+
+// Only a queued guest submission leases this scratch. Its render job retires
+// all writes before the next job can lease it. Nested jobs use the blocking path.
+struct InputSpan {
+    const PoolChunk* chunk;
+    uint64_t lo, hi;
+    size_t offset;
+};
+struct InputCapture {
+    std::vector<InputSpan> spans;
+    std::vector<uint8_t> bytes;
+    size_t used = 0;
+};
+thread_local InputCapture g_inputs;
+
+uint8_t* reserve_input(Frame& f, const PoolRange& r) {
+    if (!f.capture_staged_inputs) return nullptr;
+    constexpr size_t limit = 32u << 20;
+    const size_t size = r.hi - r.lo, off = g_inputs.used;
+    if (size <= limit - off && g_inputs.spans.size() < 32768) {
+        try {
+            g_inputs.spans.push_back({r.chunk, r.lo, r.hi, off});
+            if (g_inputs.bytes.size() < off + size) g_inputs.bytes.resize(off + size);
+            g_inputs.used += size;
+            return g_inputs.bytes.data() + off;
+        } catch (const std::bad_alloc&) {}
+    }
+    f.capture_staged_inputs = false;
+    return nullptr;
+}
+
+// Each chunk byte is uploaded once across the parts of a submission. A
+// missing version (for example a newly created alias) requires blocking retirement.
+template<class Fn>
+bool visit_input(PoolRange r, Fn fn) {
+    auto it = std::lower_bound(g_inputs.spans.begin(), g_inputs.spans.end(), r, [](const InputSpan& s, const PoolRange& key) {
+        return s.chunk == key.chunk ? s.hi <= key.lo : std::less<>{}(s.chunk, key.chunk);
+    });
+    while (r.lo < r.hi) {
+        if (it == g_inputs.spans.end() || it->chunk != r.chunk || it->lo > r.lo) return false;
+        const uint64_t end = std::min(it->hi, r.hi);
+        fn(r.lo, end, g_inputs.bytes.data() + it->offset + (r.lo - it->lo));
+        r.lo = end;
+        ++it;
+    }
+    return true;
+}
 
 StagedPools& staged_pools(Frame& f) {
     if (!f.staged) f.staged = std::make_shared<StagedPools>();
@@ -161,6 +209,7 @@ void staged_note_write(Frame& f, PoolGpu* pg, const PoolChunk* c, uint64_t lo, u
 }
 
 void copy_alias(const PoolChunk& from, const PoolChunk& to, uint64_t lo, uint64_t hi) {
+    recording_frame()->capture_staged_inputs = false;
     replay_copy_alias(*recording_frame(), from.buffer, to.buffer, {lo - from.off, lo - to.off, hi - lo});
 }
 
@@ -745,7 +794,7 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
             out.avail = std::min(out.avail, hit.pool->size - hit.offset);
             out.ok = size <= out.avail;
             const uint64_t bytes = std::min(size ? size : out.avail, out.avail);
-            if (frame && bytes) staged_pools(*frame).uploads.push_back({pg, c, off, off + bytes});
+            if (frame && bytes) append_pool_range(staged_pools(*frame).uploads, PoolRange{pg, c, off, off + bytes});
         }
         if (frame && pg->chunks.size() > 1) {
             g_has_shadow_chunks = true;
@@ -777,6 +826,39 @@ bool staged_writes(const Frame& f) {
     return f.staged && !f.staged->readbacks.empty();
 }
 
+void begin_staged_input_capture(Frame& f) {
+    g_inputs.spans.clear();
+    g_inputs.used = 0;
+    f.capture_staged_inputs = true;
+}
+
+bool finish_staged_input_capture(Frame& f) {
+    if (!f.capture_staged_inputs || !staged_writes(f)) return false;
+    std::sort(g_inputs.spans.begin(), g_inputs.spans.end(), [](const InputSpan& a, const InputSpan& b) {
+        return a.chunk == b.chunk ? a.lo < b.lo : std::less<>{}(a.chunk, b.chunk);
+    });
+    for (size_t i = 1; i < g_inputs.spans.size(); ++i) {
+        const auto& prev = g_inputs.spans[i - 1];
+        const auto& cur = g_inputs.spans[i];
+        if (prev.chunk == cur.chunk && prev.hi > cur.lo) return false;
+    }
+    size_t external_bytes = 0;
+    for (const auto& r : f.staged->readbacks) {
+        // Sparse or external mappings need OS-mediated writes. Bound the
+        // worst-case number of disjoint byte runs before releasing the caller.
+#ifndef _WIN32
+        if (!mem::guest_range_writable(reinterpret_cast<uint64_t>(r.pool->base) + r.lo, r.hi - r.lo))
+#endif
+        {
+            external_bytes += r.hi - r.lo;
+            if (external_bytes > mem::kPage) return false;
+        }
+        if (!visit_input(r, [](uint64_t, uint64_t, const uint8_t*) {})) return false;
+    }
+    f.staged->publish_changes = true;
+    return true;
+}
+
 VkDeviceSize staged_upload_size(Frame& f) {
     auto& ranges = f.staged->uploads;
     coalesce_pool_ranges(ranges);
@@ -797,15 +879,18 @@ void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb) {
     if (snapshot) memory_barrier(cb);  // previous uses of the shared shadows before this version
     each_new_pool_range(f.staged->uploads, f.staged->prefix_uploads, [&](const PoolRange& r) {
         const VkDeviceSize dst_offset = r.lo - r.chunk->off;
-        if (!snapshot) {
-            copy_range(r, r.chunk->mapped + dst_offset, false);
-            return;
+        auto* mapped = snapshot ? static_cast<uint8_t*>(snapshot->mapped) + offset : r.chunk->mapped + dst_offset;
+        if (auto* original = reserve_input(f, r)) {
+            copy_range(r, original, false);
+            std::memcpy(mapped, original, r.hi - r.lo);
+        } else {
+            copy_range(r, mapped, false);
         }
+        if (!snapshot) return;
         if (r.chunk->buffer != dst || count == copies.size()) {
             flush();
             dst = r.chunk->buffer;
         }
-        copy_range(r, static_cast<uint8_t*>(snapshot->mapped) + offset, false);
         copies[count++] = {offset, dst_offset, r.hi - r.lo};
         offset += r.hi - r.lo;
     });
@@ -845,7 +930,34 @@ void staged_readback(Frame& f, bool prefix_only) {
     // Alias copies executed in NVN command order. All chunks now agree on
     // overlapping bytes. Withhold event words even within a larger SSBO copy:
     // another guest thread can poll the mapped word without waiting on a sync.
-    auto publish = [](PoolRange r) { copy_range(r, r.chunk->mapped + (r.lo - r.chunk->off), true); };
+    auto publish = [&](PoolRange r) {
+        auto* mapped = r.chunk->mapped + (r.lo - r.chunk->off);
+        if (!st.publish_changes) {
+            copy_range(r, mapped, true);
+            return;
+        }
+        // A shader may write only a few bytes of a large storage binding.
+        // Once the submitter resumes, unrelated guest stores inside that
+        // binding must survive. Compare against the exact version sent to the GPU.
+        visit_input(r, [&](uint64_t lo, uint64_t hi, const uint8_t* before) {
+            auto* after = mapped + (lo - r.lo);
+            const size_t size = hi - lo;
+#ifndef _WIN32
+            if (mem::copy_changed_to_guest(reinterpret_cast<uint64_t>(r.pool->base) + lo, before, after, size)) return;
+#endif
+            for (size_t i = 0; i < size;) {
+                const size_t block = std::min<size_t>(256, size - i);
+                if (std::memcmp(before + i, after + i, block) == 0) {
+                    i += block;
+                    continue;
+                }
+                while (i < size && before[i] == after[i]) ++i;
+                const size_t first = i;
+                while (i < size && before[i] != after[i]) ++i;
+                if (first < i) copy_range({r.pool, r.chunk, lo + first, lo + i}, after + first, true);
+            }
+        });
+    };
     coalesce_pool_ranges(st.readbacks);
     std::sort(st.event_addresses.begin(), st.event_addresses.end());
     for (auto r : st.readbacks) {
@@ -868,7 +980,7 @@ void staged_readback(Frame& f, bool prefix_only) {
 #endif
         // Unregistered host allocations and revoked mappings use the OS copy.
         std::atomic_thread_fence(std::memory_order_release);
-        publish(e);
+        copy_range(e, e.chunk->mapped + (e.lo - e.chunk->off), true);
     }
 }
 

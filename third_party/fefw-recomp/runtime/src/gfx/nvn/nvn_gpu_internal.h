@@ -42,7 +42,7 @@ struct Counters {
     std::atomic<uint64_t> whole_pipeline_draws_deferred{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
-    std::atomic<uint64_t> staged_snapshots{0}, staged_budget_waits{0}, staged_prefixes{0};
+    std::atomic<uint64_t> staged_snapshots{0}, staged_budget_waits{0}, staged_prefixes{0}, staged_async_writers{0};
     std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
 Counters& counters();
@@ -84,6 +84,7 @@ struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
+    bool capture_staged_inputs = false;
     uint32_t staged_parts = 0;    // parts already handed to the GPU
     uint64_t staged_prefix = 0;   // private timeline value of the last part
     std::shared_ptr<StagedPools> staged;  // allocated only if this recording touches a shadow
@@ -164,6 +165,8 @@ Frame* recording_frame();  // null outside the render thread's recording callbac
 bool staged_publish_aliases(Frame& f);  // after the replay operation which recorded a write
 void replay_copy_alias(Frame& f, VkBuffer src, VkBuffer dst, VkBufferCopy region);
 bool staged_writes(const Frame& f);
+void begin_staged_input_capture(Frame& f);
+bool finish_staged_input_capture(Frame& f);
 VkDeviceSize staged_upload_size(Frame& f);  // coalesces upload ranges
 void staged_upload(Frame& f, const gfx::Buffer* snapshot, VkCommandBuffer cb);
 void staged_begin_tail(Frame& f);
@@ -280,13 +283,13 @@ bool tex_gpu_rendered(Texture* t);
 // render_scale). tex_gpu_scaled makes the image at a given scale (a copy of a scaled target). Both return the existing image if there is one.
 TexGpu* tex_gpu_attachment(Texture* t);
 TexGpu* tex_gpu_scaled(Texture* t, float scale);
-float render_scale();                                   // [gfx] render_scale (1 until known)
+bool attachment_scaling_enabled();
 float render_scale_live();                              // active scene-side scale (1 until known)
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h);
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h, bool reduce_effect = false);
 float tex_scale(Texture* t);                            // the image size over the NVN size (1 for most textures)
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.

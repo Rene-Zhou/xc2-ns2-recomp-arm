@@ -217,7 +217,7 @@ if(NXRT_BUILD_GRAPHICS)
     add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_present_pass.cpp" "${runtime_tests}/gfx/test_nvn_scene_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_pool_import.cpp" "${runtime_tests}/gfx/test_nvn_bind_plan.cpp"
-        "${runtime_tests}/gfx/test_nvn_dlss.cpp" quad_visibility.cpp async_pipeline_replay.cpp spatial_output.cpp staged_overlap.cpp slice_sampling.cpp)
+        "${runtime_tests}/gfx/test_nvn_dlss.cpp" quad_visibility.cpp pass_bindings.cpp async_pipeline_replay.cpp spatial_output.cpp staged_overlap.cpp slice_sampling.cpp)
     target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
     target_link_libraries(nxrt_graphics_tests PRIVATE nxrt_graphics)
     add_executable(xc2_async_pipelines_test async_pipelines.cpp)
@@ -255,6 +255,11 @@ if(NXRT_BUILD_GRAPHICS)
     add_test(NAME nvn_spatial_readback COMMAND nxrt_graphics_tests gfx_spatial_output.transfer_readback)
     add_test(NAME nvn_slice_sampling COMMAND nxrt_graphics_tests gfx_nvn_slice_sampling)
     set_tests_properties(nvn_slice_sampling nvn_spatial_readback PROPERTIES TIMEOUT 90)
+    add_test(NAME nvn_pass_bindings COMMAND nxrt_graphics_tests gfx_nvn_pass_bindings)
+    # Compare command-buffer binding counts with a stable pipeline handle.
+    set_tests_properties(nvn_pass_bindings PROPERTIES TIMEOUT 90 ENVIRONMENT "NXRT_NVN_SPLIT_DRAWS=0;NXRT_NVN_ASYNC_PIPELINES=0;NXRT_NVN_GPL=0")
+    add_test(NAME nvn_reduced_effects COMMAND nxrt_graphics_tests gfx_spatial_output.reduced_effects_keeps_the_scene_and_display_at_native_size)
+    set_tests_properties(nvn_reduced_effects PROPERTIES TIMEOUT 90 ENVIRONMENT "NXRT_UPSCALE_EFFECTS_QUALITY=reduced;NXRT_UPSCALE_RENDER_QUALITY=native")
     add_test(NAME nvn_present_pass COMMAND nxrt_graphics_tests gfx_nvn_present_pass)
     add_test(NAME nvn_scene_clear COMMAND nxrt_graphics_tests gfx_nvn_scene_clear)
     add_test(NAME nvn_quad_visibility COMMAND nxrt_graphics_tests gfx_nvn_quad_visibility)

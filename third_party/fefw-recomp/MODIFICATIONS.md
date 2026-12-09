@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Overlap staged writer retirement with guest execution using bounded input versions and ordered sparse readback. Retain Vulkan bindings across rendering boundaries, batch independent visibility reports, coalesce adjacent uploads and add opt-in reduced-resolution effects. Read lavapipe timestamps from slot-local buffers after retirement.
+
 - 2026-12-09: Enable supported Vulkan 2D slice descriptors for 3D NVN images. Poll staged waits for device loss, release capture ordering at enqueue, suppress traced-frame splits, smooth split sizing, and report a missed native tone-map source once.
 
 - 2026-12-09: Capture staged pool inputs before guest reuse, overlap bounded Vulkan transfers and replay, and publish aliased GPU writes before guest fences. Enable one queued present on devices without host-memory import.
