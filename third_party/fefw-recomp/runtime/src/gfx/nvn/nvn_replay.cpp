@@ -223,6 +223,7 @@ struct SetCache {
     void clear() { ++gen; used = 0; }
 };
 SetCache g_set_cache;
+// end_pass preserves bindings. Helpers that bind their own graphics state must reset g_bound_pipeline.
 VkPipeline g_bound_pipeline = VK_NULL_HANDLE;
 VkCommandBuffer g_bound_ds_cb = VK_NULL_HANDLE;
 VkPipelineLayout g_bound_ds_layout = VK_NULL_HANDLE;

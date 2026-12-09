@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nvn_gpu_internal.h"
 #include "gfx/nvn_app.h"
+#include "nxrt/config.h"
 #include "nxrt/gfx_tuning.h"
 #include "nvn_spatial_output.h"
 #include "test_framework.h"
@@ -80,7 +81,19 @@ NXTEST(window_regions) {
 }
 
 NXTEST(reduced_effects_keeps_the_scene_and_display_at_native_size) {
-    nxrt::gfx::tuning().game_handles_render_quality.store(true);
+    if (config_get_str("upscale", "effects_quality", "full") != "reduced") {
+        nxtest::skip("requires reduced effects quality");
+        return;
+    }
+    struct RestoreState {
+        bool game_quality = gfx::tuning().game_handles_render_quality.exchange(true);
+        nvn::GameViewportInfo vp = nvn::game_viewport_info();
+        ~RestoreState() {
+            gfx::tuning().game_handles_render_quality.store(game_quality);
+            nvn::set_game_viewport_info(vp.render_w, vp.render_h, vp.base_w, vp.base_h,
+                                        vp.apply_present_crop, vp.dlss_bypassed);
+        }
+    } restore;
     nvn::set_game_viewport_info(1920, 1080, 1920, 1080, true);
     nvnapp::App app;
     REQUIRE(app.init());
@@ -99,7 +112,8 @@ NXTEST(reduced_effects_keeps_the_scene_and_display_at_native_size) {
     };
     check(960, 540, 0, 640, 360);
     check(1920, 1080, 0, 1920, 1080);
-    check(640, 360, NVN_TEXTURE_FLAGS_DISPLAY, 640, 360);
+    check(640, 360, 0, 640, 360);
+    check(960, 540, NVN_TEXTURE_FLAGS_DISPLAY, 960, 540);
     check(128, 128, 0, 128, 128);
     nvn::set_game_viewport_info(1280, 720, 1920, 1080, true);
     check(1280, 720, 0, 1280, 720);

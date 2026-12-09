@@ -877,7 +877,7 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
             sc = std::max(1.0f, std::min(sc, std::round(out * 1080.0f) / hf));
         if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
     }
-    if (reduce_effect) sc *= 2.0f / 3.0f;
+    if (reduce_effect && w % 3 == 0 && h % 3 == 0) sc *= 2.0f / 3.0f;
     if (sc == 1.0f) return 1.0f;
     if (compressed || block_w != 1 || block_h != 1) return 1.0f;
     if (target != NVN_TEXTURE_TARGET_2D && target != NVN_TEXTURE_TARGET_2D_ARRAY && target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE &&

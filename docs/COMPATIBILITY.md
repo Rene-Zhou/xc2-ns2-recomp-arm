@@ -16,8 +16,8 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 | Target / Environment | CI / Synthetic Status | Retail 3.0.1 Status & Notes |
 |---|---|---|
-| **Apple Silicon (`macos-arm64` + MoltenVK)** | **95/95 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
-| **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | Odin 3 passed 91 of 95 CTests with Khronos validation. Four cases require external host-memory import and skipped. CI uses Mesa lavapipe. | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. Odin 3 reached King Crustip and Goldmouth Return Port at both output sizes. |
+| **Apple Silicon (`macos-arm64` + MoltenVK)** | **97/97 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
+| **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | Odin 3 passed 93 of 97 CTests with Khronos validation. Four cases require external host-memory import and skipped. Linux Arm64 passed 97/97 with Mesa lavapipe. | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. Odin 3 reached King Crustip and Goldmouth Return Port at both output sizes. |
 
 ## What is verified on CI & local Arm64 harnesses
 
@@ -46,6 +46,8 @@ The AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Mesa Turnip 26.2.8) booted all s
 | Opening flyover | 66–96 | 49.35 | 59.90 |
 | King Crustip | 125–145 | 44.25 | 59.97 |
 | Goldmouth Return Port | 212–222 | 29.91 | 42.69 |
+
+Batch 3 (revision `d2d07b1`) averaged about 60 FPS at the title, opening flyover and King Crustip at handheld 720p. Goldmouth averaged 52.68–53.39 FPS across handheld runs. At 1080p, Goldmouth averaged 33.72 FPS with default effects and 40.96 FPS with `effects_quality=reduced`. The reduced-effects run averaged 59.81 FPS at King Crustip and 54.42 FPS at the title.
 
 Turnip A8xx uses a transfer for recognized spatial upscale dispatches. On this GPU, replay captures guest inputs before submit returns and overlaps staged uploads with earlier GPU work. A separate 45-second run with `native_res=1` and Khronos validation recorded zero Vulkan errors, down from ten reports each of VUID 06714 and 07796. The native tone-map transfer also logged one fallback to the bound 720p input.
 
