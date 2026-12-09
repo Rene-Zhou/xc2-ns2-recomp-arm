@@ -768,6 +768,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afbl = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     const bool x_fbl = add_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, &afbl);
+    VkPhysicalDeviceImage2DViewOf3DFeaturesEXT slice_views{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT};
+    add_ext(VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME, &slice_views);
     // VK_EXT_device_fault: when the GPU drops the device, the driver can say what it was executing and at which address,
     // instead of only the -4 the submit returned (nvn_gpu.cpp device_fault_text). The feature struct goes into the
     // availability chain with the others, so nothing is enabled that the physical device does not report (issue 10).
@@ -807,6 +809,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     avail.features.robustBufferAccess = VK_FALSE;
     VkPhysicalDeviceFeatures2& en = avail;
     const VkPhysicalDeviceFeatures& af = avail.features;
+    features_.image_2d_view_of_3d = slice_views.image2DViewOf3D;
+    features_.sampler_2d_view_of_3d = slice_views.sampler2DViewOf3D;
     features_.bc = af.textureCompressionBC;
     features_.astc_ldr = af.textureCompressionASTC_LDR;
     features_.etc2 = af.textureCompressionETC2;

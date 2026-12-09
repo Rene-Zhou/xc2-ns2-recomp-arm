@@ -374,7 +374,11 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
 VkImageCreateFlags base_flags(const Shape& s, VkFormat fmt) {
     VkImageCreateFlags f = 0;
     if (s.cube) f |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    if (s.type == VK_IMAGE_TYPE_3D) f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // 2D views of the slices
+    if (s.type == VK_IMAGE_TYPE_3D) {
+        f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // slice attachments
+        if (device().features().image_2d_view_of_3d || device().features().sampler_2d_view_of_3d)
+            f |= VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;   // slice descriptors
+    }
     if (srgb_partner(fmt) != VK_FORMAT_UNDEFINED || bit_alias_class(fmt)) f |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     // A combined depth-stencil image is read per aspect: a stencil-only view is VK_FORMAT_S8_UINT, which is not the
     // image's own format, so the image has to be created mutable or every such view is invalid
@@ -2281,6 +2285,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     if (g->last_req_valid &&
         g->last_req.type == req.type &&
         g->last_req.depth_compare == req.depth_compare &&
+        g->last_req.storage == req.storage &&
         g->last_req.base_level == req.base_level &&
         g->last_req.level_count == req.level_count &&
         g->last_req.base_layer == req.base_layer &&
@@ -2295,10 +2300,14 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
         return g->last_req_view;
     }
     const bool is3d = g->type == VK_IMAGE_TYPE_3D;
-    const uint32_t total_layers = is3d ? g->base.depth : g->layers;   // 3D images: the slices are the layers of 2D views
     const uint32_t bl = req.base_level;
     if (bl >= g->levels) return bad_view(*t, "base level out of range");
-    const uint32_t nl = req.level_count ? req.level_count : g->levels - bl;
+    const uint32_t total_layers = is3d ? level_extent(g->base, bl).depth : g->layers;
+    const bool slice = is3d && req.type == VK_IMAGE_VIEW_TYPE_2D;
+    if (slice && !(req.storage ? device().features().image_2d_view_of_3d : device().features().sampler_2d_view_of_3d))
+        return bad_view(*t, "device does not support this 2D slice descriptor");
+    // A descriptor can expose only one mip of a 3D slice.
+    const uint32_t nl = slice ? 1 : (req.level_count ? req.level_count : g->levels - bl);
     if (nl == 0 || bl + nl > g->levels) return bad_view(*t, "level range out of range");
     const uint32_t bly = req.base_layer;
     uint32_t nly = 1;
@@ -2309,6 +2318,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
             if (bly >= total_layers) return bad_view(*t, "2D view of a layer out of range");
             break;
         case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+            if (is3d) return bad_view(*t, "a descriptor cannot use a 2D array view of a 3D image");
             nly = req.layer_count ? req.layer_count : total_layers - bly;
             if (nly == 0 || bly + nly > total_layers) return bad_view(*t, "2D array layer range out of range");
             break;

@@ -217,7 +217,7 @@ if(NXRT_BUILD_GRAPHICS)
     add_executable(nxrt_graphics_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/gfx/test_nvn_mask_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_present_pass.cpp" "${runtime_tests}/gfx/test_nvn_scene_clear.cpp"
         "${runtime_tests}/gfx/test_nvn_pool_import.cpp" "${runtime_tests}/gfx/test_nvn_bind_plan.cpp"
-        "${runtime_tests}/gfx/test_nvn_dlss.cpp" quad_visibility.cpp async_pipeline_replay.cpp spatial_output.cpp staged_overlap.cpp)
+        "${runtime_tests}/gfx/test_nvn_dlss.cpp" quad_visibility.cpp async_pipeline_replay.cpp spatial_output.cpp staged_overlap.cpp slice_sampling.cpp)
     target_include_directories(nxrt_graphics_tests PRIVATE "${runtime_tests}" "${runtime_tests}/../src/gfx/nvn")
     target_link_libraries(nxrt_graphics_tests PRIVATE nxrt_graphics)
     add_executable(xc2_async_pipelines_test async_pipelines.cpp)
@@ -253,7 +253,8 @@ if(NXRT_BUILD_GRAPHICS)
     add_test(NAME nvn_spatial_dispatch COMMAND nxrt_graphics_tests gfx_spatial_output.retail_dispatch_selection)
     add_test(NAME nvn_spatial_window COMMAND nxrt_graphics_tests gfx_spatial_output.window_regions)
     add_test(NAME nvn_spatial_readback COMMAND nxrt_graphics_tests gfx_spatial_output.transfer_readback)
-    set_tests_properties(nvn_spatial_readback PROPERTIES TIMEOUT 90)
+    add_test(NAME nvn_slice_sampling COMMAND nxrt_graphics_tests gfx_nvn_slice_sampling)
+    set_tests_properties(nvn_slice_sampling nvn_spatial_readback PROPERTIES TIMEOUT 90)
     add_test(NAME nvn_present_pass COMMAND nxrt_graphics_tests gfx_nvn_present_pass)
     add_test(NAME nvn_scene_clear COMMAND nxrt_graphics_tests gfx_nvn_scene_clear)
     add_test(NAME nvn_quad_visibility COMMAND nxrt_graphics_tests gfx_nvn_quad_visibility)

@@ -1041,6 +1041,8 @@ void split_maybe() {
     const int64_t n = configured < 0 ? (staged ? g_staged_split_draws : 0) : configured;
     static const bool force_split = nxrt::config_get_bool("nvn", "force_split_draws", false);
     static const int64_t min_us = std::max<int64_t>(0, nxrt::config_get_int("nvn", "split_us", 0));
+    // A traced frame can run a nested texture dump against the same staged shadows.
+    if (g_trace) return;
     if (!F || F->staged_parts >= kMaxStagedParts || g_occ_active >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0) return;
     if (n <= 0 || (!force_split && mirror_capture_on()) || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
     if (min_us > 0) {
@@ -3640,6 +3642,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             const TexResolved& r = resolve_image_ref(d, tmp_img);
             if (r.tex && tex_gpu(r.tex) && tex_has_storage(r.tex)) {
                 ViewRequest q = make_request(b, r);
+                q.storage = true;
                 q.swizzle = {};
                 if (shader_fmt != VK_FORMAT_UNDEFINED) q.format = shader_fmt;
                 q.format = tex_storage_format(r.tex, q.format);
@@ -6706,6 +6709,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     const bool turnip = bypass_turnip_spatial_output(device().driver_id(), device().properties().deviceID, known_hash,
                                                      {uint32_t(dst->b.width), uint32_t(dst->b.height)});
     const GameViewportInfo viewport = turnip ? game_viewport_info() : GameViewportInfo{};
+    bool matched_scene = false;
     if (turnip && viewport.dlss_bypassed && g_pl && g_pass_draws && P.ncolor == 1 && S.ncolor == 1) {
         Texture* scene = S.color_tex[0].get();
         if (scene && scene != dst && scene == P.color[0].tex && P.color[0].level == 0 && P.color[0].layer == 0) {
@@ -6713,12 +6717,17 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
             // cleared its fragment stage for the compute dispatch.
             for (const BindingDesc& binding : g_pl->bindings) {
                 if (binding.nvn_stage != kFragment) continue;
-                if (native_spatial_scene(viewport, cs.hash, binding.shader->hash, {uint32_t(scene->b.width), uint32_t(scene->b.height)}))
+                if (native_spatial_scene(viewport, cs.hash, binding.shader->hash, {uint32_t(scene->b.width), uint32_t(scene->b.height)})) {
                     src = scene;
+                    matched_scene = true;
+                }
                 break;
             }
         }
     }
+    if (viewport.dlss_bypassed && cs.hash == "9d2efe26d94e3ac0" && !matched_scene && first_time_key("native-spatial-scene-missing"))
+        NXLOG_W(kTag, "native_res=1: tone-map target unavailable for spatial transfer; using bound input t%u (%dx%d)",
+                src->id, src->b.width, src->b.height);
     if (!tex_gpu(src)) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
     if (!se.width || !se.height) return false;
@@ -8925,8 +8934,12 @@ void replay_end_submit(Frame& f) {
     }
     flush_pending_reports();
     end_pass();
-    // Feed large submissions to the GPU in quarters of the preceding workload.
-    if (f.staged) g_staged_split_draws = std::clamp(g_draw_idx / 4, 128, 1024);
+    // Track the large submissions we want to split. Short interleaved jobs
+    // carry no estimate of the next scene's draw count.
+    if (f.staged && g_draw_idx >= 4 * 128) {
+        const int quarter = std::min(g_draw_idx / 4, 1024);
+        g_staged_split_draws = (3 * g_staged_split_draws + quarter + 2) / 4;
+    }
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
     if ((f.serial & 127) == 0 && !g_fb_clone.empty()) fb_sweep(f.serial);

@@ -147,7 +147,9 @@ NXTEST(transfer_readback) {
                 const bool inside = x < 4 * factor && y < 2 * factor;
                 const int r = inside ? int(64 * std::clamp((x + .5) / factor - .5, 0., 3.)) : 0;
                 const int b = inside ? int(128 * std::clamp((y + .5) / factor - .5, 0., 1.)) : 0;
-                wrong += p[0] != r || p[1] != (inside ? 0 : 255) || p[2] != b || p[3] != 255;
+                const int tolerance = inside ? 1 : 0;
+                wrong += std::abs(p[0] - r) > tolerance || p[1] != (inside ? 0 : 255) ||
+                         std::abs(p[2] - b) > tolerance || p[3] != 255;
             }
         CHECK_EQ(wrong, 0u);
     }

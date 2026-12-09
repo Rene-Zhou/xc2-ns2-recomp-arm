@@ -262,6 +262,7 @@ void out_reset();                                                  // replay shu
 struct ViewRequest {
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;     // the shader's image dimension (from the SPIR-V binding)
     bool depth_compare = false;
+    bool storage = false;
     uint32_t base_level = 0, level_count = 0;         // 0 = all levels from base
     uint32_t base_layer = 0, layer_count = 0;         // 0 = all layers from base
     VkFormat format = VK_FORMAT_UNDEFINED;            // UNDEFINED: the image's own format

@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-09: Enable supported Vulkan 2D slice descriptors for 3D NVN images. Poll staged waits for device loss, release capture ordering at enqueue, suppress traced-frame splits, smooth split sizing, and report a missed native tone-map source once.
+
 - 2026-12-09: Capture staged pool inputs before guest reuse, overlap bounded Vulkan transfers and replay, and publish aliased GPU writes before guest fences. Enable one queued present on devices without host-memory import.
 
 - 2026-12-09: Bypass recognized retail spatial kernels across Turnip A8xx render sizes using the native tone-map target when DLSS is disabled. Align window transfers and presentation with the physical base rectangle. Publish viewport updates as one snapshot.

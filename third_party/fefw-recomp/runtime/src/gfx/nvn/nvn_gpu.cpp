@@ -975,12 +975,21 @@ VkResult drain_staged_queue() {
     return vkQueueWaitIdle(g->dev->queue());
 }
 
+template<class Wait>
+VkResult wait_staged(Wait wait) {
+    while (!g->dev->device_lost()) {
+        const VkResult result = wait(2000000000ull);
+        if (result != VK_TIMEOUT) return result;
+    }
+    return VK_ERROR_DEVICE_LOST;
+}
+
 VkResult wait_staged_prefix(uint64_t value) {
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
     wi.pSemaphores = &g->prefix_timeline;
     wi.pValues = &value;
-    return vkWaitSemaphores(vkdev(), &wi, UINT64_MAX);
+    return wait_staged([&](uint64_t ns) { return vkWaitSemaphores(vkdev(), &wi, ns); });
 }
 
 // Use the coherent shadow directly when it is idle. Otherwise put this version
@@ -1165,7 +1174,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     bool host_signal = synchronous;
     if (r == VK_SUCCESS && synchronous && !fence) r = drain_staged_queue();
     if (r == VK_SUCCESS && fence) {
-        r = vkWaitForFences(vkdev(), 1, &fence, VK_TRUE, UINT64_MAX);
+        r = wait_staged([&](uint64_t ns) { return vkWaitForFences(vkdev(), 1, &fence, VK_TRUE, ns); });
         if (r == VK_SUCCESS) r = vkResetFences(vkdev(), 1, &fence);
     }
     if (r != VK_SUCCESS) {
@@ -1358,8 +1367,10 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
 }
 
 // Queues a submission with the next serial (in queue order). wait: until the render thread has run it (and, with gpu_done, the GPU too).
-uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_done) {
+uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_done,
+                      std::unique_lock<std::mutex> capture_order = {}) {
     if (on_render_thread()) {
+        if (capture_order.owns_lock()) capture_order.unlock();
         const uint64_t serial = submit_on_render_thread(record);
         if (gpu_done) { wait_serial_blocking(serial); retire(); }
         return serial;
@@ -1382,6 +1393,8 @@ uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_do
         });
         g_gauge_render_queue.add(1);
     }
+    // Capture order is fixed once the serial and queue position are assigned.
+    if (capture_order.owns_lock()) capture_order.unlock();
     g->qcv.notify_one();
     if (done) {
         std::unique_lock<std::mutex> lk(done->m);
@@ -1432,7 +1445,7 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
         replay_begin_submit(f);
         replay_lists(f, lists);
         replay_end_submit(f);
-    }, wait_for_capture, false);
+    }, wait_for_capture, false, std::move(cap_lk));
 }
 
 uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }
