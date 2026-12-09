@@ -167,6 +167,10 @@ void copy_during_retirement(CopyCase mode) {
     REQUIRE(app.dev->validation_enabled());
     auto& api = app.api;
     auto cmd = app.make_cmdbuf();
+    // App initialization registered the large primary pool. No draw or buffer
+    // resolution is needed to start allocating its first shadow chunk.
+    REQUIRE(until([] { return gpu::ready_shadow_chunks_for_test() > 0; }));
+    const auto taken = gpu::counters().prefetched_chunks.load();
     auto result = app.make_buffer(16);
     REQUIRE(cmd && result.ptr);
     auto* c = cmd->obj.get();
@@ -215,6 +219,7 @@ void copy_during_retirement(CopyCase mode) {
         gate.open();
         copy_submit.get();
         app.finish();
+        CHECK(ctr.prefetched_chunks.load() > taken);
         CHECK_EQ(ctr.reused_input_bytes.load() - used, overlap || mode == CopyCase::ChangedByPresent ? 0u : 16u);
         present_movie_tick.store(old_tick);
         present_input = nullptr;

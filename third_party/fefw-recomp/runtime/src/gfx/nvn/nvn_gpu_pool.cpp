@@ -13,11 +13,13 @@
 #include <mutex>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -378,13 +380,14 @@ std::condition_variable g_pf_cv;
 std::deque<Ref<MemoryPool>> g_pf_queue;
 std::thread g_pf_thread;
 bool g_pf_stop = false;
-std::vector<PoolChunk> g_spare_shadows;
+std::array<PoolChunk, 2> g_spare_shadows;
+size_t g_spare_count = 0;
 VkBufferCreateInfo g_spare_info{};
 bool g_refill_shadows = false;
 
 void prefetch_loop();
 
-bool take_spare_shadow(PoolChunk& c, VkBufferCreateInfo info) {
+bool prefetch_shadow(VkBufferCreateInfo info, PoolChunk* take = nullptr) {
     static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);
     if (!enabled || info.size > (64ull << 20)) return false;
     std::lock_guard lk(g_pf_mu);
@@ -392,23 +395,37 @@ bool take_spare_shadow(PoolChunk& c, VkBufferCreateInfo info) {
     if (!g_spare_info.size) {
         g_spare_info = info;
         g_spare_info.pNext = nullptr;
-        g_spare_shadows.reserve(2);
     }
     if (info.size != g_spare_info.size || info.usage != g_spare_info.usage) return false;
-    const bool ready = !g_spare_shadows.empty();
+    const bool ready = take && g_spare_count;
     if (ready) {
-        const auto offset = c.off;
+        const auto offset = take->off;
+        *take = std::exchange(g_spare_shadows[--g_spare_count], PoolChunk{});
+        take->off = offset;
+        take->size = info.size;
+        take->tried = true;
         counters().prefetched_chunks.fetch_add(1, std::memory_order_relaxed);
-        c = g_spare_shadows.back();
-        g_spare_shadows.pop_back();
-        c.off = offset;
-        c.size = info.size;
-        c.tried = true;
     }
-    g_refill_shadows = true;
-    if (!g_pf_thread.joinable()) g_pf_thread = std::thread(prefetch_loop);
-    g_pf_cv.notify_all();
+    g_refill_shadows = g_spare_count < g_spare_shadows.size();
+    if (g_refill_shadows) {
+        if (!g_pf_thread.joinable()) {
+            try { g_pf_thread = std::thread(prefetch_loop); }
+            catch (const std::system_error&) { g_refill_shadows = false; return ready; }
+        }
+        g_pf_cv.notify_all();
+    }
     return ready;
+}
+
+VkBufferCreateInfo pool_buffer_info(uint64_t size) {
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    return bci;
 }
 
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
@@ -424,20 +441,15 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     const auto tm0 = std::chrono::steady_clock::now();
     VkExternalMemoryBufferCreateInfo ebi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ebi};
-    bci.size = size;
-    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    auto bci = pool_buffer_info(size);
+    bci.pNext = &ebi;
     auto shadow = [&](const char* reason, VkResult import_result) {
         destroy_chunk(c, false);
         c.off = off;
         c.size = size;
         c.tried = true;
         const bool ready = !dev.features().external_memory_host && g->chunks.size() > 1 &&
-                           size == g->clen && take_spare_shadow(c, bci);
+                           size == g->clen && prefetch_shadow(bci, &c);
         const VkResult r = ready ? VK_SUCCESS : create_shadow(c, bci);
         if (r == VK_SUCCESS) {
             if (!g->has_shadow)
@@ -705,7 +717,8 @@ void prefetch_loop() {
             std::unique_lock<std::mutex> lk(g_pf_mu);
             g_pf_cv.wait(lk, [] { return g_pf_stop || !g_pf_queue.empty() || g_refill_shadows; });
             if (g_pf_stop) return;
-            if (!g_pf_queue.empty()) {
+            // Refill an empty chunk reserve before walking the whole-pool queue.
+            if (!g_pf_queue.empty() && (!g_refill_shadows || g_spare_count)) {
                 p = std::move(g_pf_queue.front());
                 g_pf_queue.pop_front();
             } else {
@@ -717,8 +730,8 @@ void prefetch_loop() {
             const VkResult result = create_shadow(chunk, spare);
             if (result != VK_SUCCESS) destroy_chunk(chunk, false);
             std::lock_guard lk(g_pf_mu);
-            if (result == VK_SUCCESS) g_spare_shadows.push_back(chunk);
-            g_refill_shadows = result == VK_SUCCESS && g_spare_shadows.size() < 2;
+            if (result == VK_SUCCESS) g_spare_shadows[g_spare_count++] = chunk;
+            g_refill_shadows = result == VK_SUCCESS && g_spare_count < g_spare_shadows.size();
             continue;
         }
         int expect = 1;
@@ -752,16 +765,28 @@ void make_dummy() {
 
 }  // namespace
 
+size_t ready_shadow_chunks_for_test() {
+    std::lock_guard lk(g_pf_mu);
+    return g_spare_count;
+}
+
 void prefetch_pool(MemoryPool* p) {
     static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);   // [nvn] pool_prefetch = false: import on first use only
     if (!enabled || !p || p->is_virtual || !p->base || !p->size || !active()) return;
-    // Chunked pools allocate on first use. Queue only whole-pool imports here.
+    // Seed a blank shadow at pool registration, before the first draw needs it.
     {
         static const bool use_view = config_get_bool("nvn", "pool_view", true);
         const uint64_t b = reinterpret_cast<uint64_t>(p->base);
         const bool viewed = use_view && mem::heap_has_section() && b >= mem::kHeapBase && b + p->size <= mem::kHeapBase + mem::heap_reserved();
         const uint64_t ov = (!viewed && mirror_capture_on()) ? 0 : import_overlap();
-        if ((!device().features().external_memory_host || viewed || chunk_unviewed()) && import_stride() && p->size > import_stride() + ov) return;
+        const auto stride = import_stride();
+        const auto chunk_bytes = stride + ov;
+        const bool shadow_only = !device().features().external_memory_host;
+        if ((shadow_only || viewed || chunk_unviewed()) && stride && p->size > chunk_bytes) {
+            const auto limit = device().limits_ext().max_buffer_size;
+            if (shadow_only && (!limit || chunk_bytes <= limit)) prefetch_shadow(pool_buffer_info(chunk_bytes));
+            return;
+        }
     }
     std::lock_guard<std::mutex> lk(g_pf_mu);
     if (g_pf_stop) return;
@@ -1069,7 +1094,7 @@ void pool_shutdown() {
     {
         std::lock_guard<std::mutex> lk(g_pf_mu);
         for (auto& chunk : g_spare_shadows) destroy_chunk(chunk, false);
-        g_spare_shadows.clear();
+        g_spare_count = 0;
         g_spare_info = {};
         g_refill_shadows = false;
         g_pf_stop = false;           // a later back end (tests bring it up and down) starts clean
