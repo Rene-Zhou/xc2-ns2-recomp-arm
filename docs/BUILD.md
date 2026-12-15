@@ -27,12 +27,42 @@ Nothing derived from the game is ever committed or packaged:
 ```text
 <your 3.0.1 exefs>/    main, sdk, subsdk0, subsdk1, subsdk2, subsdk3, rtld, main.npdm
 <your 3.0.1 romfs>/    bf2.ard, bf2.arh, stream/    (--romfs / NXRT_FS_ROMFS)
-<your dlc dir>/        optional add-on content      (NXRT_AOC_DIR)
+<your dlc dir>/        optional add-on content      (--dlc / NXRT_AOC_DIR)
 ```
 
-Arm64 setup links the supplied ExeFS and RomFS directories. For optional add-ons, set `NXRT_AOC_DIR` to the directory containing the `<16-hex-title-id>/romfs/` folders. The installer does not search adjacent dump folders for them.
+Arm64 setup links the supplied ExeFS and RomFS directories. A base-only installation needs no DLC options.
 
 If your dump is packaged as a `.nup`, inspect and extract it with `tools/analysis/nup_extract.py` (pass `--nup FILE` with `--list`, `--verify`, or `--pkg N --part exefs|romfs --out DIR`). Python 3.14+ uses the built-in `compression.zstd` to verify or extract compressed files. On Python 3.13 and earlier, install `zstandard` with `python3 -m pip install zstandard`.
+
+### Optional add-ons
+
+Point `--dlc` at the **parent of the title-ID folders**. For example, a dump can contain any subset of these layouts.
+
+```text
+dlc/
+  0100E95004039001/romfs/
+  0100E95004039005/0/data/0/romfs/
+  0100E95004039063/0/updates/65536/data/0/romfs/
+```
+
+```bash
+python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 --install "$XC2_INSTALL" \
+    --exefs "$XC2_EXEFS" --romfs "$XC2_ROMFS" --dlc "$XC2_DLC"
+```
+
+Without `--dlc`, setup checks for a sibling `dlc/` beside the resolved RomFS and ExeFS, then for title-ID folders directly in their parents. The first source with compatible add-ons wins. Setup links each selected RomFS at `<install>/dlc/<lowercase-id>/romfs`. Both setup and the player prefer a flat `romfs/` directory. For nested dumps they choose the highest numeric update version, then the shallowest path.
+
+Setup links the source’s optional `indices.txt` into an empty installation. When adding packs to an existing collection, setup keeps its titles and filter intact. A different source filter limits which new packs can be added. An explicit source with no compatible folders or a conflicting link fails the install. To try another source without changing any links, use the player override.
+
+```bash
+"$XC2_INSTALL/xc2-play" --dlc "$XC2_DLC"
+```
+
+The player override takes priority for that launch. Otherwise the runtime checks `NXRT_AOC_DIR` (shell before `launch.env`), then `[aoc] dir` in `nxrt.ini` or the file selected by `NXRT_INI`, then the installed `dlc/` directory. The original `game/dlc` default applies if the installed directory is absent. Relative runtime settings use the installation as their working directory. Setup does not write an automatic directory override to `launch.env`.
+
+On both Arm64 targets, IDs can be mixed case and need not be consecutive. An optional `indices.txt` lists decimal indices, one per line. Only entries with a valid RomFS are served. The RomFS root may be a symlink. A symlink inside it makes that pack unreadable, so the runtime skips it and logs the reason. Retail 3.0.1 already includes the legacy upgrade pack, so index 98 (`0100E95004039062`) is excluded. Use `NXRT_AOC_LIST=0` to disable add-ons for a run.
+
+Check `logs/player.log` for the expected indices, a positive `ListAddOnContent` result and `OpenDataStorageByDataId(...) -> served` for each requested pack. A base RomFS containing `dlcver.bin` alone does not establish that any separate packs are present. Synthetic tests cover enumeration, storage reads and account save commit/reopen and recovery. Retail verification still requires separately supplied content, opening a DLC feature and reloading a disposable save after a fresh launch on each platform.
 
 ---
 

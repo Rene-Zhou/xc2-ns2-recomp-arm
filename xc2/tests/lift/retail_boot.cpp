@@ -268,6 +268,8 @@ void guest_entry(Ctx* c) {
         && nxrt::config_get_int("nvn", "present_interval_hz") == (defaults ? 30 : 60)
         && nxrt::config_get_int("process", "program_id") == (defaults ? 0x0100E95004038000LL : 123)
         && path("romfs", defaults ? "romfs" : mode == "cli" ? "cli-romfs" : "ini-romfs")
+        && nxrt::config_get_str("aoc", "dir") == (defaults ? fs::absolute("dlc").string() :
+                                                  mode == "cli" ? "env-dlc" : "ini-dlc")
         && path("save_dir", defaults ? "save" : "env-save");
     bool pages = check_page(c, rtld, mem::kMemCode, 5) && check_page(c, rtld + 0x2000, mem::kMemCode, 1)
         && check_page(c, rtld + 0x3000, mem::kMemCodeData, 3);
@@ -322,6 +324,10 @@ int main(int argc, char** argv) {
     if (mode == "window-size") return check_window_sizes() ? 0 : 1;
 #endif
     fs::create_directories("exefs");
+    fs::create_directories("dlc");
+    for (auto name : {"NXRT_AOC_DIR", "NXRT_AOC_LIST", "NXRT_PROCESS_PROGRAM_ID", "NXRT_TITLE_PROGRAM_ID", "NXRT_INI"})
+        unsetenv(name);
+    if (mode == "cli") setenv("NXRT_AOC_DIR", "env-dlc", 1);
     write_nso("exefs/rtld");
     if (mode == "segments") {
         nxrt::svc_init();
@@ -369,7 +375,7 @@ int main(int argc, char** argv) {
         setenv("NXRT_FS_SAVE_DIR", fs::absolute("env-save").c_str(), 1);
         std::ofstream("custom.ini") << "[nvn]\ngob_switch1=0\npresent_interval_hz=60\n"
             "mirror_capture=off\n[process]\nprogram_id=123\n[fs]\nsave_dir=ini-save\nromfs=" << fs::absolute("ini-romfs").string()
-            << "\n[xc2]\n" << (mode == "ini" ? "fps=120\nfps_interval=1\nnative_res=2\nnative_w=1920\nres_class=3\n"
+            << "\n[aoc]\ndir=ini-dlc\n[xc2]\n" << (mode == "ini" ? "fps=120\nfps_interval=1\nnative_res=2\nnative_w=1920\nres_class=3\n"
                                                : (mode == "tall" || mode == "ultrawide") ? "ultrawide=auto\n"
                                                : "fps=90\ncutscene_fps=30\nfps_follow=0\nnative_res=1\nres_class=1\nframe_boundary=0\n")
             << (mode == "cli" ? "ultrawide=off\n" : "")

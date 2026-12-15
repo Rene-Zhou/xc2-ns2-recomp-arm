@@ -40,6 +40,9 @@
 
 #pragma comment(lib, "bcrypt")
 #else
+#include "fs_romfs.h"
+#include <charconv>
+#include <strings.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/random.h>
@@ -368,7 +371,6 @@ std::shared_ptr<Service> make_hwopus() {
 }
 
 // ---- aoc:u ------------------------------------------------------------------------------------------------------------------------
-// No add-on content is installed. The base id of the title's add-on content is its program id + 0x1000.
 std::shared_ptr<Service> make_purchase_manager() {
     return make_iface("IPurchaseEventManager", [](Service& s) {
         s.add_cmd(2, "GetPurchasedEventReadableHandle", [](Request&, Response& rsp) -> uint32_t {
@@ -392,6 +394,7 @@ static constexpr uint64_t kAocIdOffsets[] = {kAocBaseIdOffset, 1};
 
 static std::string aoc_romfs_dir() { return config_get_str("aoc", "dir", "game/dlc"); }
 
+#ifdef _WIN32
 static std::string aoc_romfs_of_id(uint64_t id) {
     char name[17];
     std::snprintf(name, sizeof name, "%016llx", static_cast<unsigned long long>(id));
@@ -399,7 +402,6 @@ static std::string aoc_romfs_of_id(uint64_t id) {
 }
 
 static std::filesystem::path aoc_path_from_str(const std::string& p) {
-#ifdef _WIN32
     if (p.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.data(), static_cast<int>(p.size()), nullptr, 0);
     UINT cp = CP_UTF8;
@@ -413,9 +415,6 @@ static std::filesystem::path aoc_path_from_str(const std::string& p) {
     std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(cp, flags, p.data(), static_cast<int>(p.size()), w.data(), n);
     return std::filesystem::path(std::move(w));
-#else
-    return std::filesystem::path(p);
-#endif
 }
 
 static bool aoc_is_dir(const std::string& p) {
@@ -432,10 +431,20 @@ static std::string aoc_content_romfs(uint32_t index) {
     }
     return aoc_romfs_of_id(profile().program_id + kAocBaseIdOffset + index);
 }
+#endif
+
+// The Switch 2 executable and the original application share an add-on
+// namespace. Keep the configured process ID unchanged outside aoc:u and FSP.
+static uint64_t aoc_application_id(uint64_t id) {
+#ifndef _WIN32
+    if (id == 0x0400E95004038001ull) return 0x0100E95004038000ull;
+#endif
+    return id;
+}
 
 // The list index of a folder named after a data id, whichever base it uses; -1 when the id is not one of ours.
 static int aoc_index_of_id(uint64_t id) {
-    const uint64_t app = profile().program_id;
+    const uint64_t app = aoc_application_id(profile().program_id);
     for (uint64_t off : kAocIdOffsets) {
         if (id >= app + off && id - app - off < kAocBaseIdOffset) return static_cast<int>(id - app - off);
     }
@@ -449,6 +458,7 @@ static bool aoc_is_incompatible_pack(uint64_t program_id, uint32_t index) {
     return program_id == 0x0100E95004038000ull && index == 98u;
 }
 
+#ifdef _WIN32
 // The add-on contents the player supplied: one index per line in <[aoc] dir>/indices.txt, reported only when its folder is on disk.
 // The guest mounts every entry the list names and aborts when one cannot be opened (HANDOVER 86.21), so a console that has 1 of the
 // 8 answers 1. Keyed on (list_enabled, dir, program_id) so runtime stays cached once while tests can swap [aoc] dir cleanly.
@@ -542,20 +552,144 @@ static const std::vector<uint32_t>& aoc_indices() {
     return cached_idx;
 }
 
-static int32_t aoc_list(Request& req, size_t n) {
+#else
+// Direct runtime overrides can point at a raw dump instead of setup's flat
+// links. Keep the actual spelling of both components on case-sensitive hosts.
+static std::filesystem::path find_aoc_romfs(const std::filesystem::path& title) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::is_directory(title / "romfs", ec)) return title / "romfs";
+    fs::path best;
+    unsigned version = 0;
+    int depth = 6;
+    fs::recursive_directory_iterator it(title, fs::directory_options::skip_permission_denied, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code status;
+        if (!it->is_directory(status)) continue;
+        const auto& path = it->path();
+        const auto name = path.filename();
+        if (it.depth() >= 5 || !strcasecmp(name.c_str(), "exefs")) it.disable_recursion_pending();
+        if (strcasecmp(name.c_str(), "romfs")) continue;
+        it.disable_recursion_pending();
+        unsigned update = 0;
+        for (auto part = path.parent_path(); part != title && part.has_relative_path(); part = part.parent_path()) {
+            if (strcasecmp(part.parent_path().filename().c_str(), "updates")) continue;
+            const auto digits = part.filename().string();
+            const auto last = digits.data() + digits.size();
+            const auto result = std::from_chars(digits.data(), last, update);
+            if (result.ec == std::errc{} && result.ptr == last) break;
+            update = 0;
+        }
+        const bool nearer = it.depth() < depth || (it.depth() == depth && path < best);
+        if (update > version || (update == version && nearer)) {
+            best = path;
+            version = update;
+            depth = it.depth();
+        }
+    }
+    return best;
+}
+
+// Enumeration and fsp-srv must agree on the same physical directory even
+// when the SDK requests base + index for an alternate-base or mixed-case ID.
+struct AocCatalog {
+    std::string root;
+    uint64_t pid;
+    bool enabled;
+    std::map<uint32_t, std::shared_ptr<fs::RomfsImage>> images;
+    std::vector<uint32_t> indices;
+};
+
+static std::mutex aoc_mutex;
+static std::shared_ptr<const AocCatalog> cached_aoc;
+
+static std::shared_ptr<const AocCatalog> aoc_catalog() {
+    namespace stdfs = std::filesystem;
+    const auto root = aoc_romfs_dir();
+    const auto pid = aoc_application_id(profile().program_id);
+    const bool enabled = config_get_bool("aoc", "list", true);
+    std::lock_guard lock(aoc_mutex);
+    if (cached_aoc && cached_aoc->root == root && cached_aoc->pid == pid && cached_aoc->enabled == enabled)
+        return cached_aoc;
+
+    auto catalog = std::make_shared<AocCatalog>();
+    catalog->root = root;
+    catalog->pid = pid;
+    catalog->enabled = enabled;
+    if (enabled && !root.empty()) {
+        std::map<uint32_t, stdfs::path> paths;
+        std::error_code ec;
+        for (stdfs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto name = it->path().filename().string();
+            if (name.size() != 16) continue;
+            uint64_t id = 0;
+            const auto last = name.data() + name.size();
+            const auto result = std::from_chars(name.data(), last, id, 16);
+            if (result.ec != std::errc{} || result.ptr != last) continue;
+            const int index = aoc_index_of_id(id);
+            if (index < 0 || aoc_is_incompatible_pack(pid, index)) continue;
+            const auto path = find_aoc_romfs(it->path());
+            if (path.empty()) continue;
+            // Prefer the standard base when both ID forms are supplied.
+            if (id == pid + kAocBaseIdOffset + index || !paths.contains(index))
+                paths[index] = path;
+        }
+        // The guest mounts every listed pack. Use the storage builder itself
+        // as validation and retain its metadata, including for repeated opens.
+        auto add = [&](uint32_t index) {
+            auto entry = paths.extract(index);
+            if (entry.empty()) return;
+            auto image = std::make_shared<fs::RomfsImage>();
+            std::string error;
+            if (!image->build(entry.mapped(), &error)) {
+                NXLOG_W("aoc", "cannot serve %s: %s", entry.mapped().c_str(), error.c_str());
+                return;
+            }
+            catalog->images.emplace(index, std::move(image));
+            catalog->indices.push_back(index);
+        };
+        const auto filter = stdfs::path(root) / "indices.txt";
+        if (stdfs::symlink_status(filter, ec).type() == stdfs::file_type::not_found) {
+            while (!paths.empty()) add(paths.begin()->first);
+        } else if (stdfs::is_regular_file(filter, ec)) {
+            std::ifstream input(filter);
+            unsigned index;
+            while (input >> index) add(index);
+        }
+    }
+    std::string list;
+    for (uint32_t n : catalog->indices) list += (list.empty() ? "" : ",") + std::to_string(n);
+    NXLOG_I("aoc", "%zu add-on content(s) in %s: %s", catalog->indices.size(), root.c_str(),
+            !enabled ? "disabled" : list.empty() ? "none" : list.c_str());
+    cached_aoc = catalog;
+    return catalog;
+}
+
+static std::vector<uint32_t> aoc_indices() { return aoc_catalog()->indices; }
+#endif
+
+static int32_t aoc_list(Request& req, [[maybe_unused]] size_t n) {
     const std::vector<uint32_t>& idx = aoc_indices();
     const ipc::Buffer b = req.out_buf(0);
     const size_t room = static_cast<size_t>(b.size) / 4;
+#ifdef _WIN32
     const size_t want = n ? (std::min)(n, room) : room;
     const size_t count = (std::min)(idx.size(), want);
     if (count) buf_write(b, idx.data(), count * 4);
+#else
+    const size_t offset = req.arg<uint32_t>(0);
+    const size_t requested = req.arg<uint32_t>(4);
+    if (offset >= idx.size()) return 0;
+    const size_t count = std::min(idx.size() - offset, requested ? std::min(requested, room) : room);
+    if (count) buf_write(b, idx.data() + offset, count * 4);
+#endif
     return static_cast<int32_t>(count);
 }
 
 std::shared_ptr<Service> make_aoc() {
     return make_iface("IAddOnContentManager", [](Service& s) {
         s.add_cmd(0, "CountAddOnContentByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
-            const bool ours = req.arg<uint64_t>(0) == profile().program_id;
+            const bool ours = aoc_application_id(req.arg<uint64_t>(0)) == aoc_application_id(profile().program_id);
             const int32_t n = ours ? static_cast<int32_t>(aoc_indices().size()) : 0;
             NXLOG_I("aoc", "CountAddOnContentByApplicationId(0x%016llX) -> %d",
                     static_cast<unsigned long long>(req.arg<uint64_t>(0)), n);
@@ -563,7 +697,7 @@ std::shared_ptr<Service> make_aoc() {
             return 0;
         });
         s.add_cmd(1, "ListAddOnContentByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
-            const bool ours = req.arg<uint64_t>(8) == profile().program_id;
+            const bool ours = aoc_application_id(req.arg<uint64_t>(8)) == aoc_application_id(profile().program_id);
             const int32_t n = ours ? aoc_list(req, 0) : 0;
             NXLOG_I("aoc", "ListAddOnContentByApplicationId(0x%016llX, offset %u) -> %d",
                     static_cast<unsigned long long>(req.arg<uint64_t>(8)), req.arg<uint32_t>(0), n);
@@ -572,7 +706,11 @@ std::shared_ptr<Service> make_aoc() {
         });
         s.add_cmd(2, "CountAddOnContent", [](Request&, Response& rsp) -> uint32_t {
             const int32_t n = static_cast<int32_t>(aoc_indices().size());
+#ifdef _WIN32
             NXLOG_I("aoc", "CountAddOnContent -> %d (from game/dlc/indices.txt)", n);
+#else
+            NXLOG_I("aoc", "CountAddOnContent -> %d", n);
+#endif
             rsp.push<int32_t>(n);
             return 0;
         });
@@ -583,12 +721,13 @@ std::shared_ptr<Service> make_aoc() {
             return 0;
         });
         s.add_cmd(4, "GetAddOnContentBaseIdByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(req.arg<uint64_t>(0) + kAocBaseIdOffset);
+            rsp.push<uint64_t>(aoc_application_id(req.arg<uint64_t>(0)) + kAocBaseIdOffset);
             return 0;
         });
         s.add_cmd(5, "GetAddOnContentBaseId", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(profile().program_id + kAocBaseIdOffset);
-            NXLOG_I("aoc", "GetAddOnContentBaseId: 0x%016llX", static_cast<unsigned long long>(profile().program_id + kAocBaseIdOffset));
+            const auto base = aoc_application_id(profile().program_id) + kAocBaseIdOffset;
+            rsp.push<uint64_t>(base);
+            NXLOG_I("aoc", "GetAddOnContentBaseId: 0x%016llX", static_cast<unsigned long long>(base));
             return 0;
         });
         s.add_cmd(6, "PrepareAddOnContentByApplicationId", accept("aoc", "PrepareAddOnContentByApplicationId"));
@@ -1169,6 +1308,16 @@ CmdNames htc_tenv_cmds() { return {{0, "GetServiceInterface"}}; }
 
 }  // namespace
 
+#ifndef _WIN32
+std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
+    const int index = aoc_index_of_id(id);
+    if (index < 0) return {};
+    const auto catalog = aoc_catalog();
+    const auto it = catalog->images.find(index);
+    return it == catalog->images.end() ? nullptr : it->second;
+}
+#endif
+
 // ---- registration ------------------------------------------------------------------------------------------------------------------
 // stpl:u (Switch 2 stream play / GameShare): nn::streamplay::detail::GetUserService opens it and calls cmd 0 for the user service object.
 // GameShare is not available here, but the two IUserService commands the SDK sends at start-up abort the process on any failure
@@ -1348,6 +1497,12 @@ void register_misc() {
 
 // Process-wide state back to its start-up value: the clock requests, and the events (cleared).
 void misc_reset() {
+#ifndef _WIN32
+    {
+        std::lock_guard lock(aoc_mutex);
+        cached_aoc.reset();
+    }
+#endif
     {
         MmState& s = mm_state();
         std::lock_guard<std::mutex> g(s.mu);

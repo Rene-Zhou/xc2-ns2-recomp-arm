@@ -11,6 +11,7 @@ import sys
 def main():
     cli = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     cli.add_argument("--fps", choices=("30", "60"))
+    cli.add_argument("--dlc", type=Path)
     args, options = cli.parse_known_args()
     install = Path(__file__).resolve().parent
     defaults = install / "launch.env"
@@ -31,6 +32,10 @@ def main():
         if args.fps:
             env["NXRT_XC2_FPS"] = "0" if args.fps == "30" else "60"
             env["NXRT_NVN_PRESENT_INTERVAL_HZ"] = args.fps
+        if args.dlc:
+            if not args.dlc.is_dir():
+                cli.error(f"no such DLC directory: {args.dlc}")
+            env["NXRT_AOC_DIR"] = str(args.dlc.resolve())
         env.setdefault("NXRT_NVN_SHADER_CACHE", str(install / "shader_cache/spirv"))
         env.setdefault("NXRT_FS_SAVE_DIR", str(install / "save"))
         (install / "logs").mkdir(exist_ok=True)
