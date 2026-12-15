@@ -270,8 +270,6 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* r);       // false: not
 void module_cache_clear();                                          // destroys every cached shader module and variant (nothing may be creating pipelines)
 
 bool early_fragment_tests_active();   // true when hardware EarlyFragmentTests is injected for all storage-image fragment shaders
-bool readonly_depth_early_enabled();
-bool single_mip_lod_enabled();
 void pipeline_shutdown();
 size_t pipeline_count();
 

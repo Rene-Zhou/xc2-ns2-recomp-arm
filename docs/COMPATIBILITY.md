@@ -16,8 +16,10 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 | Target / Environment | CI / Synthetic Status | Retail 3.0.1 Status & Notes |
 |---|---|---|
-| **Apple Silicon (`macos-arm64` + MoltenVK)** | **97/97 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
-| **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | Odin 3 passed 93 of 97 CTests with Khronos validation. Four cases require external host-memory import and skipped. Linux Arm64 passed 97/97 with Mesa lavapipe. | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. Odin 3 reached King Crustip and Goldmouth Return Port at both output sizes. |
+| **Apple Silicon (`macos-arm64` + MoltenVK)** | **114/114 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
+| **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | Odin 3 passed 110 of 114 CTests with Khronos validation, including five window signal tests rerun under Gamescope Wayland. Four cases require external host-memory import and were skipped. Linux Arm64 passed 109/109 with Mesa lavapipe in Batch 5. | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. Odin 3 reached King Crustip and Goldmouth Return Port at both output sizes. |
+
+Batch 5 synchronization validation covered 42 NVN tests on MoltenVK and lavapipe. Turnip passed 38 and skipped the four host-import cases. For current builds, set `VK_LAYER_VALIDATE_SYNC=1` and leave `VK_LAYER_ENABLES` unset.
 
 ## What is verified on CI & local Arm64 harnesses
 
@@ -48,6 +50,25 @@ The AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Mesa Turnip 26.2.8) booted all s
 | Goldmouth Return Port | 212–222 | 29.91 | 42.69 |
 
 Batch 3 (revision `d2d07b1`) averaged about 60 FPS at the title, opening flyover and King Crustip at handheld 720p. Goldmouth averaged 52.68–53.39 FPS across handheld runs. At 1080p, Goldmouth averaged 33.72 FPS with default effects and 40.96 FPS with `effects_quality=reduced`. The reduced-effects run averaged 59.81 FPS at King Crustip and 54.42 FPS at the title.
+
+Batch 4 compared fresh controls from `af4018b` with compact RG sampling and cube-array mip grouping enabled on the Turnip Adreno 830 (device ID `0x44050000`). In separate timestamped title runs, the 960×544 read-only-depth cloud pass fell from 11.95 to 11.73 ms and the whole GPU submission from 24.04 to 23.62 ms. Read-only early fragment tests, explicit single-mip LOD and deferred storage usage remain opt-in on Turnip.
+
+The two Batch 4 performance defaults use the same Adreno check. Both require Vulkan driver ID `VK_DRIVER_ID_MESA_TURNIP` **and** device ID `0x44050000` for automatic activation on Adreno. The measurements here cover the pair together on this Odin 3. They do not isolate either option's contribution or establish a gain on other GPUs or drivers.
+
+| Setting in `[nvn]` | When `auto` enables it | Eligible work | Environment override |
+|---|---|---|---|
+| `compact_rg_textures` | The Turnip device above or a macOS build | Cache RG8 copies of eligible single-level, host-uploaded RGBA8 textures when a looped fragment shader reads only red and green. | `NXRT_NVN_COMPACT_RG_TEXTURES` |
+| `group_cube_mips` | The Turnip device above or an Apple GPU (vendor ID `0x106b`) | Group adjacent cube-array mip draws into a layered attachment when vertex-stage layer selection is supported. | `NXRT_NVN_GROUP_CUBE_MIPS` |
+
+Set either key independently to `off` or `on` in `nxrt.ini`, or pass the corresponding environment variable with the same value for one launch. Environment values take precedence. Explicit `on` still checks eligibility. To restore the defaults, unset the environment variable and set the key to `auto`.
+
+| Goldmouth, 212–222 s | Control FPS | Candidate FPS | Candidate P95 / P99 ms | Candidate GPU / render CPU ms |
+|---|---:|---:|---:|---:|
+| 1080p default | 33.44 | 34.00 | 30.35 / 31.04 | 20.54 / 15.63 |
+| 1080p reduced effects | 40.38 | 39.41 | 27.66 / 36.70 | 16.19 / 15.24 |
+| 720p handheld | 52.31 | 53.50 | 21.23 / 22.73 | 10.78 / 12.67 |
+
+In the first reduced-effects route, first-touch pool imports took 200.7 ms during a 234.9 ms frame and 88–89 ms during two 118 ms frames. These stalls account for the moving-route dip. Single-run differences of about ±1 FPS are within measurement noise. The six stationary seconds before the first stick input measured 31.30 versus 31.31 FPS at full 1080p, 35.67 versus 36.78 with reduced effects, and 45.22 versus 45.25 at handheld 720p. The reduced-effects repeat stayed in the tutorial view and averaged 31.35 FPS at 2,815 draws/frame, compared with 39.41 FPS at 2,441 draws/frame in the moving-camera run. Title FPS was 41.04 and 41.06 respectively. In a separate calibrated 1080p trace, 9.06 of 9.43 GPU-uncovered ms/frame coincided with replay outside the writer-fence wait. Swapchain acquire and queue-present calls each took about 0.02 ms/frame. A 60-second retail smoke run with the new defaults presented 1,743 frames with Khronos validation enabled and recorded zero Vulkan errors, guest traps or audio underruns.
 
 Turnip A8xx uses a transfer for recognized spatial upscale dispatches. On this GPU, replay captures guest inputs before submit returns and overlaps staged uploads with earlier GPU work. A separate 45-second run with `native_res=1` and Khronos validation recorded zero Vulkan errors, down from ten reports each of VUID 06714 and 07796. The native tone-map transfer also logged one fallback to the bound 720p input.
 

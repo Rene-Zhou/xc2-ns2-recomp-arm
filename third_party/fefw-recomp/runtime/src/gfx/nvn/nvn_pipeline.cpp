@@ -728,25 +728,7 @@ bool early_fragment_tests_active() {
     return on;
 }
 
-bool readonly_depth_early_enabled() {
-#ifdef __APPLE__
-    static const bool enabled = config_get_bool("nvn", "readonly_depth_early", true);
-    return enabled && device().properties().vendorID == 0x106b;
-#else
-    return false;
-#endif
-}
-
 uint64_t prog_layout_gen() { return g_layout_gen.load(std::memory_order_relaxed); }
-
-bool single_mip_lod_enabled() {
-#ifdef __APPLE__
-    static const bool enabled = config_get_bool("nvn", "single_mip_lod", true);
-    return enabled && device().properties().vendorID == 0x106b;
-#else
-    return false;
-#endif
-}
 
 const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     LayoutKey key;
@@ -1042,8 +1024,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     }
 
     // Persisted keys can originate on another GPU or before a shader was reloaded.
-    const bool early_depth = key.readonly_depth_test && fs->readonly_depth_mode && readonly_depth_early_enabled() && !key.sdr_tone_map;
-    const bool lod_zero = key.single_mip_lod && fs->single_mip_bindings && single_mip_lod_enabled();
+    const bool early_depth = key.readonly_depth_test && fs->readonly_depth_mode && pass_optimizations().readonly_depth_early && !key.sdr_tone_map;
+    const bool lod_zero = key.single_mip_lod && fs->single_mip_bindings && pass_optimizations().single_mip_lod;
     if (!want_prune && !want_uint_smp && !uint_outputs && !early_depth && !lod_zero) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);

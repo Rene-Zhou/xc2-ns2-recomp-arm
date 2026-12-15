@@ -71,6 +71,36 @@ class InstallationLockTest(unittest.TestCase):
                 self.assertEqual(args.count("--gfx"), 1)
                 self.assertEqual(args[args.index("--gfx") + 1], expected)
 
+    def test_native_frame_rate_survives_prefill_and_player_override(self):
+        spec = importlib.util.spec_from_file_location("xc2_setup", SETUP)
+        setup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup)
+        self.write_boot(
+            "import os, sys\nassert '--fps' not in sys.argv and '--gfx' in sys.argv\n"
+            "print(os.environ['NXRT_XC2_FPS'], os.environ['NXRT_NVN_PRESENT_INTERVAL_HZ'])\n"
+        )
+
+        def play(*args):
+            return subprocess.check_output([sys.executable, self.player, *args], env={}, text=True).strip()
+
+        def prefill(runner, kit, install, *args, **kwargs):
+            setup.launch_env(install)
+            return True
+
+        for mode, options, expected in (("--install-arm64", [], "60 60"),
+                                        ("--install-arm64", ["--fps", "30"], "0 30"),
+                                        ("--prepare-cache", [], "0 30"),
+                                        ("--prepare-cache", ["--fps", "60"], "60 60")):
+            args = [str(SETUP), mode, "--install", str(self.install), *options]
+            with self.subTest(args=args), mock.patch.object(sys, "argv", args), \
+                 mock.patch.object(sys, "platform", "linux"), \
+                 mock.patch.object(setup, "native_build", return_value=True), \
+                 mock.patch.object(setup, "step_shaders_package", prefill):
+                self.assertEqual(setup.native_setup(), 0)
+                self.assertEqual(play("--fps", "30"), "0 30")
+                self.assertEqual(play("--fps", "60"), "60 60")
+                self.assertEqual(play(), expected)
+
     def test_metal_preparation_after_completed_shader_setup(self):
         spec = importlib.util.spec_from_file_location("xc2_setup", SETUP)
         setup = importlib.util.module_from_spec(spec)

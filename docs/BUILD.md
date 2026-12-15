@@ -30,6 +30,8 @@ Nothing derived from the game is ever committed or packaged:
 <your dlc dir>/        optional add-on content      (NXRT_AOC_DIR)
 ```
 
+Arm64 setup links the supplied ExeFS and RomFS directories. For optional add-ons, set `NXRT_AOC_DIR` to the directory containing the `<16-hex-title-id>/romfs/` folders. The installer does not search adjacent dump folders for them.
+
 If your dump is packaged as a `.nup`, inspect and extract it with `tools/analysis/nup_extract.py` (pass `--nup FILE` with `--list`, `--verify`, or `--pkg N --part exefs|romfs --out DIR`). Python 3.14+ uses the built-in `compression.zstd` to verify or extract compressed files. On Python 3.13 and earlier, install `zstandard` with `python3 -m pip install zstandard`.
 
 ---

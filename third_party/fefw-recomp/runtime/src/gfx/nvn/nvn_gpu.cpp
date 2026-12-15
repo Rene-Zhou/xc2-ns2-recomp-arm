@@ -38,6 +38,7 @@
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_spatial_output.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
@@ -105,6 +106,7 @@ struct Deferred {
 };
 
 struct Gpu {
+    PassOptimizations pass_opts{};
     gfx::Device* dev = nullptr;
     gfx::Renderer* rend = nullptr;
     FrameLimiter* limiter = nullptr;
@@ -139,6 +141,12 @@ struct Gpu {
     Slot slots[kSlots];
     PoolSnapshot pool_snapshots[3];
     uint64_t last_staged = 0;       // last serial which could still be using a shared shadow
+    const bool prepare_retirement = config_get_bool("nvn", "prepare_retirement", false);
+    std::atomic<bool> prepare_during_retirement{false};
+    // Under qmu. The submitter may snapshot provably disjoint inputs only if
+    // the writer is the preceding submit. A queued present or callback requires
+    // validation against the guest bytes at replay.
+    uint64_t retiring_serial = 0, writer_begin = 0, writer_end = 0;
     VkFence readback_fence = VK_NULL_HANDLE;
     VkSemaphore prefix_timeline = VK_NULL_HANDLE;
     uint64_t prefix_value = 0;
@@ -701,6 +709,7 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 Frame* recording_frame() { return g_recording_frame; }
 bool on_render_thread() { return g && std::this_thread::get_id() == g->tid; }
 gfx::Device& device() { return *g->dev; }
+const PassOptimizations& pass_optimizations() { return g->pass_opts; }
 VkDevice vkdev() { return g->dev->device(); }
 Counters& counters() { return g->ctr; }
 Counters* counters_if() { return g ? &g->ctr : nullptr; }
@@ -1128,7 +1137,10 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.cpu_t0 = ft::now_ns();
     }
     Frame* previous = g_recording_frame;
-    if (previous) previous->capture_staged_inputs = false;
+    if (previous) {
+        previous->capture_staged_inputs = false;
+        previous->prepared_inputs = nullptr;
+    }
     if (captured && !previous && !unsignalled) begin_staged_input_capture(f);
     g_recording_frame = &f;
     auto clear_frame = on_exit([previous] { g_recording_frame = previous; });
@@ -1194,6 +1206,13 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     const bool submitted = r == VK_SUCCESS;
     if (submitted && readback && captured && finish_staged_input_capture(f)) {
         counters().staged_async_writers.fetch_add(1, std::memory_order_relaxed);
+        if (g->prepare_retirement) {
+            std::lock_guard lk(g->qmu);
+            g->writer_begin = f.writer_begin;
+            g->writer_end = f.writer_end;
+            g->retiring_serial = serial;
+            g->prepare_during_retirement.store(true, std::memory_order_release);
+        }
         captured();
     }
     bool host_signal = synchronous;
@@ -1224,6 +1243,11 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         info.semaphore = g->timeline;
         info.value = serial;
         r = vkSignalSemaphore(vkdev(), &info);
+    }
+    if (g->prepare_retirement && submitted && readback && captured) {
+        std::lock_guard lk(g->qmu);
+        g->retiring_serial = 0;
+        g->prepare_during_retirement.store(false, std::memory_order_release);
     }
     if (r != VK_SUCCESS) g->dev->note_device_lost(r, "NVN staged completion");
     if (f.staged && !unsignalled) g->last_staged = serial;
@@ -1391,9 +1415,14 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
     g->ctr.submits.fetch_add(1);
 }
 
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+std::function<void()> after_capture_for_test;
+#endif
+
 enum class SubmitWait { None, Captured, Recorded, Complete };
 
-uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::unique_lock<std::mutex> capture_order = {}) {
+uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::unique_lock<std::mutex> capture_order = {},
+                      PreparedLists* prepared = nullptr) {
     if (on_render_thread()) {
         if (capture_order.owns_lock()) capture_order.unlock();
         const uint64_t serial = submit_on_render_thread(record);
@@ -1404,7 +1433,26 @@ uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::
     auto done = wait == SubmitWait::None ? nullptr : std::make_shared<Done>();
     uint64_t serial = 0;
     {
-        std::lock_guard<std::mutex> lk(g->qmu);
+        std::unique_lock lk(g->qmu);
+        if (prepared && g->retiring_serial && g->retiring_serial == g->reserved.load()) {
+            const auto epoch = g->retiring_serial;
+            const auto begin = g->writer_begin, end = g->writer_end;
+            const auto queued = g->queue.size();
+            lk.unlock();
+            [[maybe_unused]] const auto bytes = capture_prepared_sources(*prepared, begin, end, queued != 0);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+            if (after_capture_for_test) after_capture_for_test();
+#endif
+            lk.lock();
+            // The renderer cannot dequeue while retiring this serial. A different
+            // depth therefore means a callback or present joined ahead of us.
+            const bool stale = epoch != g->retiring_serial || epoch != g->reserved.load() || queued != g->queue.size();
+            if (stale) discard_prepared_sources(*prepared);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+            auto& counter = stale ? g->ctr.discarded_input_bytes : g->ctr.prepared_input_bytes;
+            counter.fetch_add(bytes, std::memory_order_relaxed);
+#endif
+        }
         serial = g->reserved.fetch_add(1) + 1;
         g->queue.push_back([record = std::move(record), serial, done, wait] {
             auto wake = [&] {
@@ -1469,12 +1517,21 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     SubmitWait wait = SubmitWait::None;
     if (!async_submit()) wait = SubmitWait::Recorded;
     else if (!g->dev->features().external_memory_host) wait = SubmitWait::Captured;
-    return queue_submit([lists, cap](Frame& f) {
+    std::shared_ptr<PreparedLists> prepared;
+    if (wait == SubmitWait::Captured && g->prepare_retirement && g->prepare_during_retirement.exchange(false, std::memory_order_acq_rel)) {
+        bool inline_only = false;
+        prepared = prepare_lists(lists, inline_only);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+        if (prepared) counters().prepared_lists.fetch_add(1, std::memory_order_relaxed);
+#endif
+        if (inline_only) wait = SubmitWait::None;
+    }
+    return queue_submit([lists, cap, prepared](Frame& f) {
         mirror_capture_set(cap);
         replay_begin_submit(f);
-        replay_lists(f, lists);
+        replay_lists(f, lists, prepared.get());
         replay_end_submit(f);
-    }, wait, std::move(cap_lk));
+    }, wait, std::move(cap_lk), prepared.get());
 }
 
 uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }
@@ -1770,6 +1827,18 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     frame_csv_begin_session();
     auto* gp = new Gpu();
     gp->dev = &dev;
+    const bool apple_gpu = dev.properties().vendorID == 0x106b;
+    const bool measured_a830 = turnip_a830(dev.driver_id(), dev.properties().deviceID);
+#ifdef __APPLE__
+    constexpr bool apple_build = true;
+#else
+    constexpr bool apple_build = false;
+#endif
+    gp->pass_opts.readonly_depth_early = config_get_bool("nvn", "readonly_depth_early", apple_build && apple_gpu);
+    gp->pass_opts.single_mip_lod = config_get_bool("nvn", "single_mip_lod", apple_build && apple_gpu);
+    gp->pass_opts.compact_rg_textures = config_get_bool("nvn", "compact_rg_textures", apple_build || measured_a830);
+    gp->pass_opts.defer_storage_usage = config_get_bool("nvn", "defer_storage_usage", apple_gpu);
+    gp->pass_opts.group_cube_mips = config_get_bool("nvn", "group_cube_mips", apple_gpu || measured_a830);
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect.store(keep_aspect, std::memory_order_relaxed);
@@ -1857,6 +1926,9 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
 
 const char* const kCounterGauges[] = {"nvn.cnt.draws", "nvn.cnt.passes", "nvn.cnt.pass_breaks", "nvn.cnt.dispatches", "nvn.cnt.clears", "nvn.cnt.copies",
                                       "nvn.cnt.submits", "nvn.cnt.descriptor_sets", "nvn.cnt.staged_snapshots", "nvn.cnt.staged_budget_waits",
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+                                      "nvn.cnt.prepared_lists", "nvn.cnt.prepared_input_bytes", "nvn.cnt.discarded_input_bytes", "nvn.cnt.reused_input_bytes", "nvn.cnt.prefetched_chunks",
+#endif
                                       "nvn.cnt.staged_prefixes", "nvn.cnt.staged_async_writers", "nvn.cnt.whole_pipeline_draws_deferred"};
 
 void register_counter_gauges() {
@@ -1870,6 +1942,13 @@ void register_counter_gauges() {
     reg("nvn.cnt.clears", &Counters::clears);
     reg("nvn.cnt.copies", &Counters::copies);
     reg("nvn.cnt.submits", &Counters::submits);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+    reg("nvn.cnt.prepared_lists", &Counters::prepared_lists);
+    reg("nvn.cnt.prepared_input_bytes", &Counters::prepared_input_bytes);
+    reg("nvn.cnt.discarded_input_bytes", &Counters::discarded_input_bytes);
+    reg("nvn.cnt.reused_input_bytes", &Counters::reused_input_bytes);
+    reg("nvn.cnt.prefetched_chunks", &Counters::prefetched_chunks);
+#endif
     reg("nvn.cnt.staged_snapshots", &Counters::staged_snapshots);
     reg("nvn.cnt.staged_budget_waits", &Counters::staged_budget_waits);
     reg("nvn.cnt.staged_prefixes", &Counters::staged_prefixes);

@@ -8,6 +8,7 @@
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
+#include "nvn_pipeline.h"
 #include "nxrt/memory.h"
 NXTEST_GROUP(gfx_nvn_scene_clear)
 
@@ -857,6 +858,147 @@ NXTEST(sampled_depth_preserves_stencil_and_follows_dynamic_write_state) {
         if (std::memcmp(pixels.ptr + 4 * i, expected, 4)) ++bad;
     }
     CHECK_EQ(bad, 0u);
+    CHECK_EQ(app.validation().errors, 0ull);
+    unbind_guest(&guest);
+    app.shutdown();
+}
+
+NXTEST(loop_samples_preserve_rg_discard_and_readonly_depth) {
+    using namespace nxrt::nvn::be;
+    // Synthetic GLSL fragment shader, compiled with glslang -V. Two iterations
+    // sum texture(s, vec2(0)).r and texture(s, vec2(1)).g. Pixels with x < 2
+    // discard, the others output vec4(0.5 * sum, 0, 1).
+    const std::vector<uint32_t> words = {
+        0x7230203, 0x10000, 0x8000b, 0x47, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47, 0x6474732e, 0x3035342e,
+        0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x4, 0x4, 0x6e69616d, 0x0, 0x36, 0x40, 0x30010,
+        0x4, 0x7, 0x30003, 0x2, 0x1c2, 0x40005, 0x4, 0x6e69616d, 0x0, 0x30005, 0x9, 0x6772,
+        0x30005, 0xe, 0x69, 0x50005, 0x1c, 0x745f7066, 0x6263745f, 0x415f, 0x60005, 0x36, 0x465f6c67, 0x43676172,
+        0x64726f6f, 0x0, 0x30005, 0x40, 0x63, 0x40047, 0x1c, 0x21, 0x80, 0x40047, 0x1c, 0x22,
+        0x2, 0x40047, 0x36, 0xb, 0xf, 0x40047, 0x40, 0x1e, 0x0, 0x20013, 0x2, 0x30021,
+        0x3, 0x2, 0x30016, 0x6, 0x20, 0x40017, 0x7, 0x6, 0x2, 0x40020, 0x8, 0x7,
+        0x7, 0x4002b, 0x6, 0xa, 0x0, 0x5002c, 0x7, 0xb, 0xa, 0xa, 0x40015, 0xc,
+        0x20, 0x1, 0x40020, 0xd, 0x7, 0xc, 0x4002b, 0xc, 0xf, 0x0, 0x4002b, 0xc,
+        0x16, 0x2, 0x20014, 0x17, 0x90019, 0x19, 0x6, 0x1, 0x0, 0x0, 0x0, 0x1,
+        0x0, 0x3001b, 0x1a, 0x19, 0x40020, 0x1b, 0x0, 0x1a, 0x4003b, 0x1b, 0x1c, 0x0,
+        0x40017, 0x1e, 0x6, 0x4, 0x40015, 0x20, 0x20, 0x0, 0x4002b, 0x20, 0x21, 0x0,
+        0x40020, 0x23, 0x7, 0x6, 0x4002b, 0x6, 0x29, 0x3f800000, 0x5002c, 0x7, 0x2a, 0x29,
+        0x29, 0x4002b, 0x20, 0x2c, 0x1, 0x4002b, 0xc, 0x33, 0x1, 0x40020, 0x35, 0x1,
+        0x1e, 0x4003b, 0x35, 0x36, 0x1, 0x40020, 0x37, 0x1, 0x6, 0x4002b, 0x6, 0x3a,
+        0x40000000, 0x40020, 0x3f, 0x3, 0x1e, 0x4003b, 0x3f, 0x40, 0x3, 0x4002b, 0x6, 0x41,
+        0x3f000000, 0x50036, 0x2, 0x4, 0x0, 0x3, 0x200f8, 0x5, 0x4003b, 0x8, 0x9, 0x7,
+        0x4003b, 0xd, 0xe, 0x7, 0x3003e, 0x9, 0xb, 0x3003e, 0xe, 0xf, 0x200f9, 0x10,
+        0x200f8, 0x10, 0x400f6, 0x12, 0x13, 0x0, 0x200f9, 0x14, 0x200f8, 0x14, 0x4003d, 0xc,
+        0x15, 0xe, 0x500b1, 0x17, 0x18, 0x15, 0x16, 0x400fa, 0x18, 0x11, 0x12, 0x200f8,
+        0x11, 0x4003d, 0x1a, 0x1d, 0x1c, 0x50057, 0x1e, 0x1f, 0x1d, 0xb, 0x50051, 0x6,
+        0x22, 0x1f, 0x0, 0x50041, 0x23, 0x24, 0x9, 0x21, 0x4003d, 0x6, 0x25, 0x24,
+        0x50081, 0x6, 0x26, 0x25, 0x22, 0x50041, 0x23, 0x27, 0x9, 0x21, 0x3003e, 0x27,
+        0x26, 0x4003d, 0x1a, 0x28, 0x1c, 0x50057, 0x1e, 0x2b, 0x28, 0x2a, 0x50051, 0x6,
+        0x2d, 0x2b, 0x1, 0x50041, 0x23, 0x2e, 0x9, 0x2c, 0x4003d, 0x6, 0x2f, 0x2e,
+        0x50081, 0x6, 0x30, 0x2f, 0x2d, 0x50041, 0x23, 0x31, 0x9, 0x2c, 0x3003e, 0x31,
+        0x30, 0x200f9, 0x13, 0x200f8, 0x13, 0x4003d, 0xc, 0x32, 0xe, 0x50080, 0xc, 0x34,
+        0x32, 0x33, 0x3003e, 0xe, 0x34, 0x200f9, 0x10, 0x200f8, 0x12, 0x50041, 0x37, 0x38,
+        0x36, 0x21, 0x4003d, 0x6, 0x39, 0x38, 0x500b8, 0x17, 0x3b, 0x39, 0x3a, 0x300f7,
+        0x3d, 0x0, 0x400fa, 0x3b, 0x3c, 0x3d, 0x200f8, 0x3c, 0x100fc, 0x200f8, 0x3d, 0x4003d,
+        0x7, 0x42, 0x9, 0x5008e, 0x7, 0x43, 0x42, 0x41, 0x50051, 0x6, 0x44, 0x43,
+        0x0, 0x50051, 0x6, 0x45, 0x43, 0x1, 0x70050, 0x1e, 0x46, 0x44, 0x45, 0xa,
+        0x29, 0x3003e, 0x40, 0x46, 0x100fd, 0x10038,
+    };
+    ShaderInfo vs, fs;
+    vs.stage = ShaderStage::Vertex;
+    vs.hash = "unit-loop-vertex";
+    vs.set_spirv({std::begin(kPresentVert), std::end(kPresentVert)});
+    fs.stage = ShaderStage::Fragment;
+    fs.hash = "unit-loop-rg";
+    REQUIRE(reflect_spirv(vs.spirv.data(), vs.spirv.size(), vs.refl));
+    REQUIRE(reflect_spirv(words.data(), words.size(), fs.refl));
+    fs.set_spirv(words);
+    REQUIRE(fs.readonly_depth_mode && fs.single_mip_bindings == 1 && fs.rg_sample_bindings == 1);
+    App app;
+    REQUIRE(app.init());
+    constexpr int w = 8, h = 4;
+    auto source = app.make_texture_2d(NVN_FORMAT_RGBA8, w, h, NVN_TEXTURE_FLAGS_LINEAR);
+    auto color = app.make_texture_2d(NVN_FORMAT_RGBA8, w, h);
+    auto depth = app.make_texture_2d(NVN_FORMAT_DEPTH32F, w, h);
+    auto cb = app.make_cmdbuf();
+    auto pixels = app.make_buffer(w * h * 4);
+    REQUIRE(source && color && depth && cb && pixels.ptr);
+    const uint8_t rgba[] = {53, 181, 17, 22};
+    for (size_t i = 0; i + 4 <= source->size; i += 4) std::memcpy(source->memory() + i, rgba, 4);
+    // Make the uploaded source current before the draw tests RG snapshot eligibility.
+    auto* texture = host_of<Texture>(source->obj.get());
+    gpu::run_frame_sync([&](gpu::Frame& frame) {
+        gpu::tex_ensure_current(texture, frame);
+        gpu::tex_transition(texture, frame, gpu::tex_sampled_layout(texture));
+    });
+    NVNprogram guest{};
+    auto* prog = new Program;
+    prog->stage[0] = &vs;
+    prog->stage[1] = &fs;
+    prog->linked = true;
+    bind_guest(&guest, prog);
+    auto& api = app.api;
+    auto* c = cb->obj.get();
+    const NVNtexture* target = color->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, depth->obj.get(), nullptr);
+    api.nvnCommandBufferSetViewport(c, 0, 0, w, h);
+    api.nvnCommandBufferSetScissor(c, 0, 0, w, h);
+    const float clear[4] = {1, 0, 1, 1};
+    api.nvnCommandBufferClearColor(c, 0, clear, 15);
+    api.nvnCommandBufferClearDepthStencil(c, 0.5f, 1, 0, 0);
+    api.nvnCommandBufferSetTexturePool(c, app.tex_pool.get());
+    api.nvnCommandBufferSetSamplerPool(c, app.smp_pool.get());
+    api.nvnCommandBufferBindTexture(c, NVN_SHADER_STAGE_FRAGMENT, fs.refl.bindings[0].nvn.index,
+                                    app.texture_handle(source->id, app.make_nearest_sampler()));
+    api.nvnCommandBufferBindProgram(c, &guest, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    NVNpolygonState poly{};
+    api.nvnPolygonStateSetDefaults(&poly);
+    api.nvnPolygonStateSetCullFace(&poly, NVN_FACE_NONE);
+    api.nvnCommandBufferBindPolygonState(c, &poly);
+    NVNcolorState color_state{};
+    api.nvnColorStateSetDefaults(&color_state);
+    api.nvnCommandBufferBindColorState(c, &color_state);
+    NVNchannelMaskState mask{};
+    api.nvnChannelMaskStateSetDefaults(&mask);
+    api.nvnCommandBufferBindChannelMaskState(c, &mask);
+    NVNdepthStencilState ds{};
+    api.nvnDepthStencilStateSetDefaults(&ds);
+    api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+    api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 0);
+    api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_LESS);
+    api.nvnCommandBufferBindDepthStencilState(c, &ds);
+    for (int half = 0; half < 2; ++half) {
+        const float z = half ? 0.75f : 0.25f;
+        api.nvnCommandBufferSetDepthRange(c, z, z);
+        api.nvnCommandBufferSetScissor(c, half * w / 2, 0, w / 2, h);
+        api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    }
+    NVNcopyRegion area{0, 0, 0, w, h, 1};
+    api.nvnCommandBufferCopyTextureToBuffer(c, target, nullptr, &area, pixels.address, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cb);
+    app.finish();
+    const uint8_t sampled[] = {53, 181, 0, 255}, untouched[] = {255, 0, 255, 255};
+    unsigned bad = 0;
+    for (unsigned i = 0; i < w * h; ++i) {
+        const unsigned x = i % w;
+        bad += std::memcmp(pixels.ptr + 4 * i, x >= 2 && x < w / 2 ? sampled : untouched, 4) != 0;
+    }
+    CHECK_EQ(bad, 0u);
+    gpu::run_on_render_thread([&] {
+        const auto& key = gpu::last_draw_key_for_test();
+        const auto& opts = gpu::pass_optimizations();
+        if (std::getenv("NXRT_TEST_EXPECT_FRAGMENT_VARIANTS")) {
+            CHECK(opts.readonly_depth_early);
+            CHECK(opts.single_mip_lod);
+            CHECK(opts.compact_rg_textures);
+        }
+        CHECK(key.stage[1] == &fs);
+        CHECK_EQ(bool(key.readonly_depth_test), opts.readonly_depth_early);
+        CHECK_EQ(bool(key.single_mip_lod), opts.single_mip_lod);
+        gpu::ViewRequest sampled_view;
+        sampled_view.component = 1;
+        CHECK_EQ(bool(gpu::tex_rg_copy_view(texture, sampled_view)), opts.compact_rg_textures);
+    });
     CHECK_EQ(app.validation().errors, 0ull);
     unbind_guest(&guest);
     app.shutdown();

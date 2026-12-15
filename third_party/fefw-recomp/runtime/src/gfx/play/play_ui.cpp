@@ -1039,8 +1039,8 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
             flabels.emplace_back(b);
         }
         if (card_choice_vec("fps_cap", "帧率上限", "Frame limit",
-                            "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。",
-                            "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.",
+                            "可实时降低帧率上限。用 xc2-play --fps 30 以原生 30 帧启动，--fps 60 恢复默认值。",
+                            "Lower caps apply live. Launch with xc2-play --fps 30 for the original 30 Hz step or --fps 60 for the default.",
                             &fidx, flabels)) {
             d.fps_cap = kFpsChoices[fidx];
             mark(p);

@@ -12,6 +12,9 @@ save_dir = save
 dir = {dlc}
 
 [nvn]
+; Use --fps 30 for native 30. The installed launch.env overrides fps and present_interval_hz.
+; Without launch overrides, pair the following interval with [xc2] fps = 0.
+; present_interval_hz = 30
 shader_cache = {shader_cache}
 bc7_cache = {bc7_cache}
 
@@ -46,6 +49,7 @@ lock_render_size = 1
 ; on every launch, so the mode the player picked never stuck (issue #57). Set it only to pin one regardless of F1.
 
 [xc2]
+; Arm64 setup and xc2-play accept --fps 30 or --fps 60 to set both launch values.
 fps = 60
 
 [system]

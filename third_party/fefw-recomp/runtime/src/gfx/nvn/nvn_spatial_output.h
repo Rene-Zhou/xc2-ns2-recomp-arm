@@ -13,6 +13,12 @@ inline bool spatial_output_shader(std::string_view hash) {
     return hash == "0794aaf86ae7fd58" || hash == "6139946183e76e3d" || hash == "9d2efe26d94e3ac0";
 }
 
+// Spatial dispatch uses the A8xx family policy. Pass optimizations default on
+// only for the A830 device on which both paths were measured.
+inline bool turnip_a830(VkDriverId driver, uint32_t id) {
+    return driver == VK_DRIVER_ID_MESA_TURNIP && id == 0x44050000;
+}
+
 inline bool turnip_a8xx(VkDriverId driver, uint32_t id) {
     // Turnip exposes the low 32 bits of Freedreno's chip_id as deviceID. The
     // 0x44 family byte is shared by A8xx models (e.g. A830 0x44050000).

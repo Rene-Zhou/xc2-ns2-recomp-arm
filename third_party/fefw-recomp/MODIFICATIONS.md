@@ -1,5 +1,25 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Integrate native 30 and 60 FPS launch settings with the existing CPU limiter and Linux present diagnostics.
+
+- 2026-12-15: Explain the native 30 Hz launch option in play settings.
+
+- 2026-12-15: Harden Linux present diagnostics, track discarded retirement snapshots separately and prepare the full uniform binding.
+
+- 2026-12-15: Log acquire and present calls over one second with swapchain state and add an optional one-shot Linux thread dump.
+
+- 2026-12-15: Make retirement preparation opt-in, validate snapshots copied outside the queue lock and allow independent control of the shadow chunk reserve.
+
+- 2026-12-15: Extend staged uniform uploads before merging adjacent or overlapping ranges, including mirror fallback.
+
+- 2026-12-09: Compile staged preparation and pool-prefetch counters only in diagnostics and the graphics test build.
+
+- 2026-12-09: Seed the coherent chunk reserve at large-pool registration and prioritize the first buffer on its background worker.
+
+- 2026-12-09: Prepare one following staged submission during writer retirement, publish query reports and events after payload readback, and preallocate bounded coherent pool chunks on the import worker. Share Turnip device predicates and verify draw-selected fragment variants and compact RG views.
+
+- 2026-12-09: Allow Vulkan devices to opt into read-only early depth tests, explicit single-mip LOD and compact RG sampling. Add the `[nvn]` settings `defer_storage_usage` and `group_cube_mips`, both defaulting to `auto`. Enable compact RG sampling and cube-array grouping by default on the measured Turnip Adreno 830.
+
 - 2026-12-09: Require integral two-thirds extents for reduced effects and document graphics binding invalidation across passes.
 
 - 2026-12-09: Overlap staged writer retirement with guest execution using bounded input versions and ordered sparse readback. Retain Vulkan bindings across rendering boundaries, batch independent visibility reports, coalesce adjacent uploads and add opt-in reduced-resolution effects. Read lavapipe timestamps from slot-local buffers after retirement.
