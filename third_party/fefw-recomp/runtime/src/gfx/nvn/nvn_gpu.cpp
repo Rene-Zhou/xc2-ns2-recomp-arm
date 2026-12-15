@@ -141,6 +141,7 @@ struct Gpu {
     Slot slots[kSlots];
     PoolSnapshot pool_snapshots[3];
     uint64_t last_staged = 0;       // last serial which could still be using a shared shadow
+    const bool prepare_retirement = config_get_bool("nvn", "prepare_retirement", false);
     std::atomic<bool> prepare_during_retirement{false};
     // Under qmu. The submitter may snapshot provably disjoint inputs only if
     // the writer is the preceding submit. A queued present or callback requires
@@ -1205,7 +1206,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     const bool submitted = r == VK_SUCCESS;
     if (submitted && readback && captured && finish_staged_input_capture(f)) {
         counters().staged_async_writers.fetch_add(1, std::memory_order_relaxed);
-        {
+        if (g->prepare_retirement) {
             std::lock_guard lk(g->qmu);
             g->writer_begin = f.writer_begin;
             g->writer_end = f.writer_end;
@@ -1243,7 +1244,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         info.value = serial;
         r = vkSignalSemaphore(vkdev(), &info);
     }
-    if (submitted && readback && captured) {
+    if (g->prepare_retirement && submitted && readback && captured) {
         std::lock_guard lk(g->qmu);
         g->retiring_serial = 0;
         g->prepare_during_retirement.store(false, std::memory_order_release);
@@ -1428,9 +1429,19 @@ uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::
     auto done = wait == SubmitWait::None ? nullptr : std::make_shared<Done>();
     uint64_t serial = 0;
     {
-        std::lock_guard<std::mutex> lk(g->qmu);
-        if (prepared && g->retiring_serial && g->retiring_serial == g->reserved.load())
-            capture_prepared_sources(*prepared, g->writer_begin, g->writer_end, !g->queue.empty());
+        std::unique_lock lk(g->qmu);
+        if (prepared && g->retiring_serial && g->retiring_serial == g->reserved.load()) {
+            const auto epoch = g->retiring_serial;
+            const auto begin = g->writer_begin, end = g->writer_end;
+            const auto queued = g->queue.size();
+            lk.unlock();
+            capture_prepared_sources(*prepared, begin, end, queued != 0);
+            lk.lock();
+            // The renderer cannot dequeue while retiring this serial. A different
+            // depth therefore means a callback or present joined ahead of us.
+            if (epoch != g->retiring_serial || epoch != g->reserved.load() || queued != g->queue.size())
+                discard_prepared_sources(*prepared);
+        }
         serial = g->reserved.fetch_add(1) + 1;
         g->queue.push_back([record = std::move(record), serial, done, wait] {
             auto wake = [&] {
@@ -1496,7 +1507,7 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     if (!async_submit()) wait = SubmitWait::Recorded;
     else if (!g->dev->features().external_memory_host) wait = SubmitWait::Captured;
     std::shared_ptr<PreparedLists> prepared;
-    if (wait == SubmitWait::Captured && g->prepare_during_retirement.exchange(false, std::memory_order_acq_rel)) {
+    if (wait == SubmitWait::Captured && g->prepare_retirement && g->prepare_during_retirement.exchange(false, std::memory_order_acq_rel)) {
         bool inline_only = false;
         prepared = prepare_lists(lists, inline_only);
 #ifdef NXRT_NVN_CAPTURE_COUNTERS

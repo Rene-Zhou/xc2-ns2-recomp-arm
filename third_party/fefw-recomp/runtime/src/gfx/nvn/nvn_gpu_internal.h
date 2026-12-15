@@ -409,6 +409,7 @@ TexStats tex_stats();
 // Called by nvn_gpu.cpp inside a submission: begin_submit resets per-submit tracking, replay_lists interprets the lists in
 // order (state persists across lists and submissions), end_submit ends the open render pass and emits the closing barrier.
 void replay_begin_submit(Frame& f);
+void discard_prepared_sources(PreparedLists& plan);
 void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs);
 const uint8_t* prepared_source(const PreparedLists& plan, uint64_t addr, size_t size);
 std::shared_ptr<PreparedLists> prepare_lists(const std::vector<Ref<CmdList>>& lists, bool& inline_only);

@@ -153,12 +153,14 @@ void exercise(Observe observe) {
     mem::shutdown();
 }
 
-enum class CopyCase { Independent, Overlap, QueuedPresent, ChangedByPresent };
+enum class CopyCase { Independent, Overlap, QueuedPresent, ChangedByPresent, DefaultPreparation, NoReserve };
 uint32_t* present_input = nullptr;
 void rewrite_present_input() { std::fill_n(present_input, 4, 0x33333333u); }
 
 void copy_during_retirement(CopyCase mode) {
     const bool overlap = mode == CopyCase::Overlap;
+    const bool prepare = mode != CopyCase::DefaultPreparation;
+    const bool reserve = mode != CopyCase::NoReserve;
     const bool queued_present = mode == CopyCase::QueuedPresent || mode == CopyCase::ChangedByPresent;
     nvnapp::App app;
     nvnapp::AppOpts opts;
@@ -169,7 +171,7 @@ void copy_during_retirement(CopyCase mode) {
     auto cmd = app.make_cmdbuf();
     // App initialization registered the large primary pool. No draw or buffer
     // resolution is needed to start allocating its first shadow chunk.
-    REQUIRE(until([] { return gpu::ready_shadow_chunks_for_test() > 0; }));
+    if (reserve) REQUIRE(until([] { return gpu::ready_shadow_chunks_for_test() > 0; }));
     const auto taken = gpu::counters().prefetched_chunks.load();
     auto result = app.make_buffer(16);
     REQUIRE(cmd && result.ptr);
@@ -214,13 +216,14 @@ void copy_during_retirement(CopyCase mode) {
         auto copy_submit = std::async(std::launch::async, [&]{ api.nvnQueueSubmitCommands(app.queue.get(), 1, &copy); });
         // Serial assignment follows capture, including its disjointness check.
         CHECK(until([&]{ return gpu::last_serial() > serial; }));
-        CHECK_EQ(ctr.prepared_input_bytes.load() - before, overlap ? 0u : 16u);
+        CHECK_EQ(ctr.prepared_input_bytes.load() - before, !prepare || overlap ? 0u : 16u);
         if (mode == CopyCase::Independent) std::fill_n(src, 4, 0x22222222u);
         gate.open();
         copy_submit.get();
         app.finish();
-        CHECK(ctr.prefetched_chunks.load() > taken);
-        CHECK_EQ(ctr.reused_input_bytes.load() - used, overlap || mode == CopyCase::ChangedByPresent ? 0u : 16u);
+        CHECK_EQ(ctr.prefetched_chunks.load() > taken, reserve);
+        if (!reserve) CHECK_EQ(gpu::ready_shadow_chunks_for_test(), 0u);
+        CHECK_EQ(ctr.reused_input_bytes.load() - used, !prepare || overlap || mode == CopyCase::ChangedByPresent ? 0u : 16u);
         present_movie_tick.store(old_tick);
         present_input = nullptr;
         for (int i = 0; i < 4; ++i) {
@@ -244,6 +247,8 @@ NXTEST(event) { exercise(Observe::Event); }
 NXTEST(acquire) { exercise(Observe::Acquire); }
 NXTEST(shutdown) { exercise(Observe::Shutdown); }
 
+NXTEST(default_preparation) { copy_during_retirement(CopyCase::DefaultPreparation); }
+NXTEST(no_reserve) { copy_during_retirement(CopyCase::NoReserve); }
 NXTEST(input) { copy_during_retirement(CopyCase::Independent); }
 NXTEST(overlap) { copy_during_retirement(CopyCase::Overlap); }
 NXTEST(queued_present) { copy_during_retirement(CopyCase::QueuedPresent); }

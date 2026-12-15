@@ -8927,6 +8927,8 @@ void replay_begin_submit(Frame& f) {
 // that can precede us. Private fixed mappings cannot share an aliased heap
 // backing. Holes, possible overlaps and entries beyond the byte budget keep
 // their ordinary render-thread capture.
+void discard_prepared_sources(PreparedLists& plan) { plan.bytes.reset(); }
+
 void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs) {
 #ifndef _WIN32
     constexpr size_t limit = 2u << 20;

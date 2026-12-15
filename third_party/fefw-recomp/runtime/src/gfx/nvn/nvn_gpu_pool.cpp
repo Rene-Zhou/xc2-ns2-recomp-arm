@@ -388,7 +388,7 @@ bool g_refill_shadows = false;
 void prefetch_loop();
 
 bool prefetch_shadow(VkBufferCreateInfo info, PoolChunk* take = nullptr) {
-    static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);
+    static const bool enabled = config_get_bool("nvn", "pool_chunk_reserve", config_get_bool("nvn", "pool_prefetch", true));
     if (!enabled || info.size > (64ull << 20)) return false;
     std::lock_guard lk(g_pf_mu);
     if (g_pf_stop) return false;
@@ -774,7 +774,7 @@ size_t ready_shadow_chunks_for_test() {
 
 void prefetch_pool(MemoryPool* p) {
     static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);   // [nvn] pool_prefetch = false: import on first use only
-    if (!enabled || !p || p->is_virtual || !p->base || !p->size || !active()) return;
+    if (!p || p->is_virtual || !p->base || !p->size || !active()) return;
     // Seed a blank shadow at pool registration, before the first draw needs it.
     {
         static const bool use_view = config_get_bool("nvn", "pool_view", true);
@@ -793,7 +793,7 @@ void prefetch_pool(MemoryPool* p) {
     std::lock_guard<std::mutex> lk(g_pf_mu);
     if (g_pf_stop) return;
     int expect = 0;
-    if (!p->prefetch.compare_exchange_strong(expect, 1)) return;
+    if (!enabled || !p->prefetch.compare_exchange_strong(expect, 1)) return;
     if (!g_pf_thread.joinable()) g_pf_thread = std::thread(prefetch_loop);
     g_pf_queue.push_back(Ref<MemoryPool>::share(p));
     g_pf_cv.notify_all();
