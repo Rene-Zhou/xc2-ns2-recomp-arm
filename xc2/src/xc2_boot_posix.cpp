@@ -415,9 +415,10 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
     if (!main_handle) return 1;
     xc2::install_rtld_flag_hook(rtld->base());
+    const auto* main_module = nxrt::module_by_name("main");
     if (const auto* sdk = nxrt::module_by_name("sdk"))
-        xc2::install_retail_sdk_boot(sdk->base(), main_handle);
-    if (const auto* main_module = nxrt::module_by_name("main")) {
+        xc2::install_retail_sdk_boot(sdk->base(), main_handle, main_module ? main_module->base() : 0);
+    if (main_module) {
         nxrt::FrameLimiter* limiter = nullptr;
         void (*on_boundary)() = nullptr;
 #ifdef XC2_NATIVE_GRAPHICS

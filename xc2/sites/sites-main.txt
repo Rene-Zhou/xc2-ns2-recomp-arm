@@ -8,6 +8,7 @@
 # build.ps1 uses build\sites-main.txt when it exists and falls back to this file, so put your own additions
 # in build\sites-main.txt and leave this one alone.
 
+entryhook 7100b78f80   # 3.0.1 virtual arena setup: x1 supplies both the reservation and retained limit
 entryhook 7100781798   # mtl::MemManager::allocate
 entryhook 710077ef28   # mtl::MemManager::initialize
 entryhook 710077f770   # mtl::MemManager::create(char const*)

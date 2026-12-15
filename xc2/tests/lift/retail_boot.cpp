@@ -120,6 +120,8 @@ bool check_window_sizes() {
 bool check_main_hooks() {
     const bool ini = mode == "ini";
     using nxrt::HookKind;
+    if (nxrt::hook_count_at(main_base + 0xb78f80, HookKind::Entry) != (ini ? 1 : 0) ||
+        nxrt::hook_count_at(sdk + 0x16dcc0, HookKind::Entry) != (ini ? 1 : 0)) return false;
     if (mode == "defaults")
         return !nxrt::fn_lookup(main_base + 0xba1320) && !nxrt::hook_count_at(main_base + 0xb8eaa0, HookKind::Entry);
     const auto cam_hook = main_base + 0xbbb0c0;
@@ -328,6 +330,8 @@ int main(int argc, char** argv) {
     for (auto name : {"NXRT_AOC_DIR", "NXRT_AOC_LIST", "NXRT_PROCESS_PROGRAM_ID", "NXRT_TITLE_PROGRAM_ID", "NXRT_INI"})
         unsetenv(name);
     if (mode == "cli") setenv("NXRT_AOC_DIR", "env-dlc", 1);
+    if (mode == "ini") setenv("XC2_301_VAMM", "1", 1);
+    else unsetenv("XC2_301_VAMM");
     write_nso("exefs/rtld");
     if (mode == "segments") {
         nxrt::svc_init();
