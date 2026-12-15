@@ -2204,7 +2204,7 @@ GAME_ENV = {
 }
 
 
-def launch_env(install):
+def launch_env(install, fps=None):
     """Write <install>/launch.env from GAME_ENV and hand it back.
 
     The launcher starts the game on its own (the package must not need anything outside itself), so the switches have
@@ -2212,12 +2212,22 @@ def launch_env(install):
     second copy in Rust that would drift the first time one side changed.
     """
     path = install / "launch.env"
+    env = dict(GAME_ENV)
+    # Cache prefill and a later rebuild also regenerate this file. Keep a
+    # previous native 30 Hz choice unless setup explicitly selects 60.
+    if fps is None and path.is_file():
+        previous = path.read_text(encoding="utf-8").splitlines()
+        if "NXRT_XC2_FPS=0" in previous and "NXRT_NVN_PRESENT_INTERVAL_HZ=30" in previous:
+            fps = 30
+    if fps == 30:
+        env["NXRT_XC2_FPS"] = "0"  # keep the original simulation step
+        env["NXRT_NVN_PRESENT_INTERVAL_HZ"] = "30"
     text = ("# The switches the retail 3.0.1 build needs. Written by tools/setup/xc2_setup.py from GAME_ENV on every\n"
             "# setup and read by the launcher (Play) and by the headless prefill, so there is one list, not two.\n")
-    for k in sorted(GAME_ENV):
-        text += "%s=%s\n" % (k, GAME_ENV[k])
+    for k in sorted(env):
+        text += "%s=%s\n" % (k, env[k])
     path.write_text(text, encoding="utf-8", newline="\n")
-    return dict(GAME_ENV)
+    return env
 
 
 NATIVE_ARCHIVE_BLOCKS = 12154  # Includes 22 untranslatable slices; all hashes identify archive provenance.
@@ -3058,7 +3068,6 @@ def native_build(r, kit, install, exefs, romfs, jobs):
         return r.end_step("build", started, False, "building the seven-module executable failed")
     if r.run([cmake, "--install", build, "--config", "Release", "--prefix", install]):
         return r.end_step("build", started, False, "installing xc2_boot failed")
-    launch_env(install)
     return r.end_step("build", started, True)
 
 
@@ -3072,6 +3081,7 @@ def native_setup():
     cli.add_argument("--exefs", type=Path, help="3.0.1 ExeFS (default: exefs in the installation)")
     cli.add_argument("--romfs", type=Path, help="3.0.1 RomFS (default: romfs in the installation)")
     cli.add_argument("--jobs", type=int, default=2, help="parallel build and translation jobs")
+    cli.add_argument("--fps", type=int, choices=(30, 60), help="save the launch rate (native 30 or default 60)")
     args = cli.parse_args()
     if sys.platform not in ("linux", "darwin") or args.jobs < 1:
         cli.error("native setup requires Linux or macOS and at least one job")
@@ -3092,6 +3102,8 @@ def native_setup():
         if args.install_arm64 and not native_build(runner, kit, runner.install, args.exefs, args.romfs, args.jobs):
             runner.write_status(state="failed")
             return 1
+        if args.install_arm64 or args.fps is not None:
+            launch_env(runner.install, args.fps)
         ok = step_shaders_package(runner, kit, runner.install, Path(sys.executable), args.jobs, native=True)
         if ok and prepare_metal:
             started = runner.step("metal")

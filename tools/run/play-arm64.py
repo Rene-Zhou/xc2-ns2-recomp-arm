@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Start the locally linked Arm64 player using its installation's game data and cache."""
+import argparse
 import fcntl
 import os
 from pathlib import Path
@@ -8,6 +9,9 @@ import sys
 
 
 def main():
+    cli = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    cli.add_argument("--fps", choices=("30", "60"))
+    args, options = cli.parse_known_args()
     install = Path(__file__).resolve().parent
     defaults = install / "launch.env"
     if not defaults.is_file():
@@ -24,11 +28,13 @@ def main():
             if line and not line.startswith("#"):
                 name, value = line.split("=", 1)
                 env.setdefault(name, value)
+        if args.fps:
+            env["NXRT_XC2_FPS"] = "0" if args.fps == "30" else "60"
+            env["NXRT_NVN_PRESENT_INTERVAL_HZ"] = args.fps
         env.setdefault("NXRT_NVN_SHADER_CACHE", str(install / "shader_cache/spirv"))
         env.setdefault("NXRT_FS_SAVE_DIR", str(install / "save"))
         (install / "logs").mkdir(exist_ok=True)
         boot = install / "xc2_boot"
-        options = sys.argv[1:]
         if "--gfx" not in options:
             options = ["--gfx", "window", *options]
         args = [str(boot), "--exefs", str(install / "exefs"), "--romfs", str(install / "romfs"),

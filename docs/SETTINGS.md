@@ -10,6 +10,16 @@ There are two settings systems in this build, and they are read by different cod
 `nxrt.ini` is documented key by key in `third_party/fefw-recomp/runtime/docs/CONFIG.md`. `controls.ini` is written by
 the settings page and read back at start; it is not documented per key, which is why the symmetry check exists.
 
+## Launch frame rate
+
+Pass `--fps 30` to Arm64 setup with `--install-arm64` or `--prepare-cache` to save the original 30 Hz
+game step and a 30 FPS cap in `launch.env`. Setup preserves this choice during cache preparation and
+rebuilds. Use `--fps 60` to restore the default. For one session, use `xc2-play --fps 30` or
+`xc2-play --fps 60`. The F1 **Frame limit** can lower the rate during play.
+
+Without launch overrides, the matching `nxrt.ini` settings for 30 are `[xc2] fps = 0` and
+`[nvn] present_interval_hz = 30`. A 60 Hz interval with `fps = 0` can run the game too fast.
+
 ## Reduced effects at native output
 
 In the installed `nxrt.ini`, set `effects_quality = reduced` under `[upscale]` and restart the game.

@@ -1,5 +1,9 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Integrate native 30 and 60 FPS launch settings with the existing CPU limiter and Linux present diagnostics.
+
+- 2026-12-15: Explain the native 30 Hz launch option in play settings.
+
 - 2026-12-15: Harden Linux present diagnostics, track discarded retirement snapshots separately and prepare the full uniform binding.
 
 - 2026-12-15: Log acquire and present calls over one second with swapchain state and add an optional one-shot Linux thread dump.
