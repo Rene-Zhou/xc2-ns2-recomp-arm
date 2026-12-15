@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Extend staged uniform uploads before merging adjacent or overlapping ranges, including mirror fallback.
+
 - 2026-12-09: Compile staged preparation and pool-prefetch counters only in diagnostics and the graphics test build.
 
 - 2026-12-09: Seed the coherent chunk reserve at large-pool registration and prioritize the first buffer on its background worker.

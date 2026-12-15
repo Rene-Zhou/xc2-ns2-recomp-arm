@@ -436,6 +436,43 @@ bool split_alias() {
     return ok;
 }
 
+bool uniform_tail() {
+    constexpr uint64_t size = 4ull << 20;
+    if (!mem::heap_create(size) || !mem::heap_commit(0, size)) return false;
+    MemoryPool pool;
+    pool.base = reinterpret_cast<uint8_t*>(mem::kHeapBase);
+    pool.gpu_base = mem::kHeapBase;
+    pool.size = size;
+    pool_register(&pool);
+    bool ok = true;
+    // Merge an adjacent or overlapping vertex range with a 48-byte matrix.
+    // Read the entire descriptor tail, including the fourth row, through Vulkan.
+    for (unsigned overlap : {0u, 16u}) {
+        constexpr unsigned offset = 256, declared = 48, tail = 64;
+        std::memset(pool.base + offset + declared, 0xa5 + overlap, tail);
+        std::memset(pool.base + 512, 0, tail);
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            auto prefix = gpu::resolve_read(pool.gpu_base, offset + overlap, gpu::kReadVertex);
+            auto src = gpu::resolve_read(pool.gpu_base + offset, declared, gpu::kReadUniform);
+            auto dst = gpu::resolve_buffer(pool.gpu_base + 512, tail);
+            if (!prefix.ok || !src.ok || !dst.ok || prefix.buffer != src.buffer) {
+                ok = false;
+                return;
+            }
+            VkBufferCopy region{src.offset + declared, dst.offset, tail};
+            vkCmdCopyBuffer(f.cb, src.buffer, dst.buffer, 1, &region);
+            gpu::note_gpu_write(pool.gpu_base + 512, tail, gpu::kWriteCopy);
+        });
+        if (std::memcmp(pool.base + offset + declared, pool.base + 512, tail)) {
+            std::fprintf(stderr, "Stale uniform tail with %u bytes of overlap\n", overlap);
+            ok = false;
+        }
+    }
+    gpu::finish();
+    pool_unregister(&pool);
+    return ok;
+}
+
 bool exercise_pool(bool refuse_import, bool disjoint) {
     constexpr uint64_t stride = 4ull << 20;
     constexpr uint64_t size = 3 * stride;
@@ -526,7 +563,8 @@ bool exercise_pool(bool refuse_import, bool disjoint) {
 
 int main(int argc, char** argv) {
     const bool split = argc > 1 && !std::strcmp(argv[1], "split_alias");
-    const bool refuse_import = argc > 1 && !split;
+    const bool uniform = argc > 1 && !std::strcmp(argv[1], "uniform");
+    const bool refuse_import = argc > 1 && !split && !uniform;
     const bool sweep = refuse_import && !std::strcmp(argv[1], "sweep");
     const bool capture = sweep || (refuse_import && !std::strcmp(argv[1], "capture"));
     const bool disjoint = refuse_import && !std::strcmp(argv[1], "disjoint");
@@ -562,7 +600,7 @@ int main(int argc, char** argv) {
                                          vk_gauge_fences().get(), vk_gauge_command_buffers().get(), vk_gauge_semaphores().get()}; };
     const auto before = gauges();
     if (dev->features().external_memory_host != refuse_import || !gpu::init_for_test(*dev)) return 1;
-    const bool ok = split ? split_alias() : sweep ? capture_sweep() : capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
+    const bool ok = uniform ? uniform_tail() : split ? split_alias() : sweep ? capture_sweep() : capture ? capture_roundtrip(*dev) : exercise_pool(refuse_import, disjoint);
     gpu::shutdown_for_test();
     mem::shutdown();
     const auto validation = dev->validation_stats();

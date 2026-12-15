@@ -805,7 +805,7 @@ VkBuffer dummy_buffer() {
 }
 
 namespace {
-BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out = nullptr, bool need_import = true);
+BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out = nullptr, bool need_import = true, int read_use = -1);
 bool g_pool_shutting_down = false;
 }
 
@@ -815,7 +815,7 @@ namespace {
 // out.buffer / out.offset name the chunk (or span) import holding the range; *pool_off_out receives the offset from the pool's aligned base
 // (what the mirror's pages count from). out.avail is what is left of that import, at least the chunk overlap for a chunked pool.
 // When need_import is false (mirror_capture_bind/update fast path), skips host-pointer vkAllocateMemory chunk imports completely.
-BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out, bool need_import) {
+BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out, bool need_import, int read_use) {
     BufRef out;
     const PoolHit hit = pool_lookup(gpu_address);
     PoolGpu* pg = nullptr;
@@ -875,7 +875,9 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
         if (c->staged) {
             out.avail = std::min(out.avail, hit.pool->size - hit.offset);
             out.ok = size <= out.avail;
-            const uint64_t bytes = std::min(size ? size : out.avail, out.avail);
+            // Extend from the binding offset before an adjacent upload absorbs it.
+            const uint64_t requested = read_use == kReadUniform ? std::max(size, uniform_binding_bytes(size)) : size;
+            const uint64_t bytes = std::min(size ? requested : out.avail, out.avail);
             if (frame && bytes) append_pool_range(staged_pools(*frame).uploads, PoolRange{pg, c, off, off + bytes});
         }
         if (frame && pg->chunks.size() > 1) {
@@ -2023,13 +2025,13 @@ void cap_note_gfx_vb_subpage(Mirror* m, uint64_t lo, uint64_t hi) {
 }
 }  // namespace
 
-BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool gfx_no_wb, bool is_vertex) {
+BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool gfx_no_wb, int read_use) {
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
     const uint64_t req_size = size;
     BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, /*need_import=*/false);
-    if (!out.ok || !pg) { g_cap_esc[kEscNoPool]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
+    if (!out.ok || !pg) { g_cap_esc[kEscNoPool]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true, read_use); }
     Mirror* m = mirror_for(pg, mp);
     // A pool without a copy reports no pages, so plan_bind() lands on NoMirror in the same place the
     // hand-written chain did: after the page cap, before the chunk lookup.
@@ -2045,9 +2047,9 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
             case BindEscape::TooBig: g_cap_esc[kEscBig]++; break;
             case BindEscape::None: break;
         }
-        return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
+        return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true, read_use);
     }
-    if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
+    if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true, read_use);
     const uint32_t now = presents_now();
     std::fill_n(m->capture_used_at.begin() + plan.first_page, plan.last_page - plan.first_page + 1, now ? now : 1);
     // A writable binding may leave the only current bytes on the GPU. Keep those
@@ -2060,7 +2062,7 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     const uint64_t end_off = std::min<uint64_t>(poff + plan.size, m->npages * kPageBytes);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }
     else if (gfx_no_wb && gfx_subpage_enabled()) { cap_note_gfx_vb_subpage(m, poff, end_off); }
-    else if (is_vertex && gfx_subpage_enabled()) { cap_note_vb(m, poff, end_off); }
+    else if (read_use == kReadVertex && gfx_subpage_enabled()) { cap_note_vb(m, poff, end_off); }
     out.buffer = cb;
     out.offset = plan.offset;
     out.avail = plan.avail;
@@ -2414,14 +2416,8 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
-    BufRef out = capture ? mirror_capture_bind(gpu_address, size, false, false, use == kReadVertex)
-                         : resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
-    Frame* frame = recording_frame();
-    if (use == kReadUniform && frame && frame->staged && !frame->staged->uploads.empty()) {
-        auto& upload = frame->staged->uploads.back();
-        if (upload.chunk->buffer == out.buffer && upload.lo - upload.chunk->off == out.offset)
-            upload.hi = std::max(upload.hi, upload.lo + std::min(out.avail, uniform_binding_bytes(size)));
-    }
+    BufRef out = capture ? mirror_capture_bind(gpu_address, size, false, false, use)
+                         : resolve_in_pool(gpu_address, size, &mp, &pg, &poff, true, use);
     if (capture || !g_mirror_on) return out;
     if (!out.ok || !pg || !size) { g_use_skip[use % 3]++; g_skip_why[0]++; return out; }
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
