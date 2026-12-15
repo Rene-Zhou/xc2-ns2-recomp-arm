@@ -67,3 +67,37 @@ Enable these switches in `nxrt.ini` or environment variables before reproducing 
 ## Filing a Bug Report
 
 Include your platform (`macOS` + Apple Silicon chip or Linux distro + GPU driver), git commit SHA or `xc2-arm64-tools` build, `player.log`, and validation output (`[gfx] validation = 1`) in a [GitHub Issue](https://github.com/Rene-Zhou/xc2-ns2-recomp-arm/issues). Never attach game files or lifted code.
+
+## Compare Linux Arm64 frame pacing
+
+Run from the checkout inside the device container with the game closed. The runner expects a prepared
+`~/xc2-dev/install`, a comma-separated `XC2_PRESS` route and pipeline seeds (`keys.bin`, `cache.bin`)
+under `~/xc2-dev/build/retail-runs/turnip-cache`. Use `--install`, `--route` and `--pipeline` to change
+these paths. Choose a fresh output directory outside the checkout.
+
+```bash
+out="$HOME/xc2-dev/results/compare"
+python3 tools/bench/run.py --a old --a-bin "$HOME/xc2-dev/old/xc2_boot" \
+  --b new --b-bin "$HOME/xc2-dev/build/recomp/xc2_boot" --runs 3 --sample \
+  --route "$HOME/xc2-dev/build/retail-runs/route-225.txt" --seconds 225 --timeout 240 --out "$out"
+python3 tools/bench/analyze.py "$out" --refresh 118.7 --target 60 \
+  --window whole --window title:12:26 --window flyover:66:96 --window Goldmouth:212:222
+```
+
+The runner alternates A and B under the install lock. Omit both binary flags to compare the installed
+binary with different settings. Repeat `--env KEY=VALUE` for shared settings or use `--a-env` and
+`--b-env` for individual overrides. The default timeout is 120 seconds with scripted quit at 115.
+The default cooldown between runs is 25 seconds. Each run copies saves and caches privately. Use `--mesa DIR` to seed each Mesa cache from the same
+`mesa_shader_cache` directory. Keep the output private.
+
+For existing Batch 5 directories, replace the experiment argument with
+`--arm old DIR1 DIR2 --arm new DIR3 DIR4 --out "$out"`. The analyzer reads the frame CSV time
+origin from each boot log and uses the earlier DRM samples in `render-hw.jsonl` when available.
+
+Read `summary.md` or `summary.csv` for median and range of run FPS and pooled present-return intervals
+(nearest-rank percentiles). A hit is within half a refresh period of the target interval. A stutter
+exceeds the target interval by more than `--extra` refresh periods (default one). For four refreshes
+per frame at 118.7 Hz use `--target 29.675`. DRM engine and soak draw deltas estimate GPU time and
+draws per frame over their respective samples inside each window. Blank cells indicate missing data.
+With `--sample`, `samples.csv` includes one-second devfreq and thermal readings. The correlations
+tables pair each ending reading with GPU ms/frame over the preceding sample interval (Pearson r).
