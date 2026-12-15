@@ -108,7 +108,7 @@ cmake --build "$out/recomp" --target xc2_boot --parallel
 cmake --install "$out/recomp" --prefix "$XC2_INSTALL"
 ```
 
-After editing a site table under `xc2/sites/`, delete the `.base` stamp inside `<build>/<module>/` or run a clean lift build so `nxrecomp` regenerates the affected C++ shards.
+After updating the kit or editing a hook table under `xc2/sites/`, rerun the configure and build steps above. Arm64 setup does this automatically. CMake copies each table into the build directory when its contents change, so an older archive timestamp cannot hide a new hook from the incremental build. On a reduced alias window with automatic sizing, check for two `VAMM region clamped` messages marked `(main arena)` in the startup log.
 
 ### 3.3 Standalone Shader & Arm64 Tools Package (`tools/shader`)
 

@@ -52,7 +52,11 @@ foreach(module IN LISTS modules)
     set(site_arg)
     set(sites "${CMAKE_CURRENT_SOURCE_DIR}/../sites/sites-${name}.txt")
     if(EXISTS "${sites}")
-        set(site_arg SITES "${sites}")
+        # Kit archives can preserve timestamps older than an existing lift.
+        # Refresh the build input by content on setup's configure pass.
+        set(lift_sites "${CMAKE_CURRENT_BINARY_DIR}/sites/sites-${name}.txt")
+        configure_file("${sites}" "${lift_sites}" COPYONLY)
+        set(site_arg SITES "${lift_sites}")
     endif()
     # On-disk bytes (including compressed segments) are a sizing heuristic. nxrecomp
     # distributes all discovered functions across exactly this many translation units.
@@ -68,6 +72,14 @@ foreach(module IN LISTS modules)
     endif()
     nxrecomp_add_module(xc2_mod_${name} INPUT "${input}" NAME "${name}" BASE "${base}"
         INDEX "${index}" GAME xc2ns2 KIND "${kind}" SHARDS "${shards}" JOBS "${jobs}" ${site_arg})
+    # Hook-only edits can change a shard without changing any declaration.
+    # Make tracks the first output of nxrecomp's multi-output rule, so mark
+    # that output current after a successful lift even if its bytes matched.
+    if(CMAKE_GENERATOR MATCHES "Makefiles")
+        set(lift_header "${CMAKE_CURRENT_BINARY_DIR}/gen/xc2_mod_${name}/funcs.h")
+        add_custom_command(OUTPUT "${lift_header}" APPEND
+            COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${lift_header}")
+    endif()
     xc2_configure_lifted_target(xc2_mod_${name} BASE "${base}")
     add_dependencies(xc2_modules xc2_mod_${name})
     math(EXPR index "${index} + 1")
