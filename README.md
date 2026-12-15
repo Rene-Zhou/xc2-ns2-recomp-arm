@@ -30,10 +30,10 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | **M1 · Lift & Host ABI** | Synthetic AArch64 lifting, compilation, NEON/exclusive memory ops, and host ABI checks pass on both `macos-arm64` and `linux-arm64` | — |
 | **M2 · POSIX Runtime & Memory** | ELF/NSO loading on 4 KiB guest / 16 KiB macOS host pages, guest fibers/threads/TLS, sync primitives, RomFS/save volumes, and anonymous alias heaps pass CI | — |
 | **M3 · Retail 7-Module Boot Chain** | 7-module synthetic ABI/relocation/boot smoke tests, POSIX `svcMapPhysicalMemory`/`UnmapPhysicalMemory`, retail SDK boot param & Option 1 VAMM window-clamping hooks (`xc2_sdk_boot.h`), and 3.0.1 frame-rate/resolution/16:10+ultrawide hooks pass; verified on Apple M5 retail **3.0.1** (`rtld` → `main` → opening cutscene, `0` live-pool escapes) and all seven modules booted on Odin 3 | — |
-| **M4 · Graphics, Audio, Media & Input** | NVN → Vulkan 1.3 / MoltenVK replay with chunked VAMM pool import & RO SSBO fallback (**109/109** graphics CTests on Apple M5 and Linux lavapipe, **105 passed and four host-import skips** on Odin 3, and **34/34** media-only headless on Apple Silicon). Batch 5 synchronization validation passed all 42 NVN CTests on MoltenVK and lavapipe. Turnip passed 38 and skipped four host-import cases. Apple M5 retail 3.0.1 title cloud sea (**60.09 FPS**) & opening cutscene (**57.74 FPS**) verified with `controls.ini`, F1 ImGui overlay, `XC2_PRESS`, and `0` audio underruns | Later gameplay/boss encounters, locked 60 FPS GPU headroom at 1080p on Apple M5 |
+| **M4 · Graphics, Audio, Media & Input** | NVN → Vulkan 1.3 / MoltenVK replay with chunked VAMM pool import & RO SSBO fallback ([platform test results](docs/COMPATIBILITY.md#platform--driver-matrix)). Apple M5 retail 3.0.1 title cloud sea (**60.09 FPS**) & opening cutscene (**57.74 FPS**) verified with `controls.ini`, F1 ImGui overlay, `XC2_PRESS`, and `0` audio underruns | Later gameplay/boss encounters, locked 60 FPS GPU headroom at 1080p on Apple M5 |
 | **M5 · Arm64 Toolkit & Packaging** | Self-contained `xc2-arm64-tools` tarballs, SHA-256 verification, empty-dir install, and append-only SPIR-V cache reuse pass CI on both hosts; full **12,137**-shader prefill & second-boot verified on Apple M5 retail 3.0.1 and the verified cache loaded on Odin 3 | — |
 
-On Odin 3, the handheld 720p title, flyover and King Crustip fight averaged about 60 FPS. Goldmouth averaged 52.68–53.39 FPS at 720p and 33.72 FPS at default 1080p. Reduced effects raised 1080p Goldmouth to 40.96 FPS. [Hardware measurements](docs/COMPATIBILITY.md#retail-performance-on-ayn-odin-3)
+In the Batch 3 measurements on Odin 3, the handheld 720p title, flyover and King Crustip fight averaged about 60 FPS. Goldmouth averaged 52.68–53.39 FPS at 720p and 33.72 FPS at default 1080p. Reduced effects raised 1080p Goldmouth to 40.96 FPS. [Hardware measurements](docs/COMPATIBILITY.md#retail-performance-on-ayn-odin-3)
 
 ---
 
@@ -43,7 +43,7 @@ On Odin 3, the handheld 720p title, flyover and King Crustip fight averaged abou
 |---|---|
 | **Title / Application ID** | `0100E95004038000` (update `1114112`) |
 | **Recompiled Program** | **Program 1** (`0400E95004038001`) · SDK 21.4.4 ("Ounce") · NVN2 231.39 · Retail **3.0.1** |
-| **Add-on Content (DLC)** | `0100E95004039001` … `0100E95004039063` (auto-discovered from your dump, non-contiguous IDs) |
+| **Add-on Content (DLC)** | `0100E95004039001` … `0100E95004039063` (non-contiguous IDs, optional). Set `NXRT_AOC_DIR` to the [add-on directory](docs/BUILD.md#2-game-files-layout-out-of-tree) |
 | **Target Hosts** | **Apple Silicon (`macos-arm64`)** via MoltenVK · **Linux Arm64 (`linux-arm64`)** via Vulkan 1.3 |
 
 ---

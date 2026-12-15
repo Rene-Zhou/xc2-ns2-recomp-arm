@@ -17,6 +17,18 @@ See [docs/ARM64.md](docs/ARM64.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 3. **Single game instance managed by the operator.** `xc2-play` / `xc2_setup.py` share an advisory instance lock (`setup/prepare-cache.lock`). Automation must not forcibly kill or restart a running operator session.
 4. **Out-of-tree builds and clean root layout.** Keep all build directories, virtualenvs, downloads, and temporary test artifacts outside the repository checkout (e.g. `mktemp -d` or external paths). `python3 tools/ci/check_invariants.py` enforces a fixed set of top-level directories and files.
 5. **Never push upstream or leak local paths.** Only push to `origin` when requested; never push to upstream `weile10000`. Keep personal/absolute machine paths out of tracked files, commit messages, and PR descriptions.
+6. **Target Linux Arm64 in general.** The AYN Odin 3 (Adreno 830, Mesa Turnip, Gamescope) is currently the only Linux Arm64 test device. Use it for measurement, but do not design for it.
+   - **Gate behavior on capabilities.** Base runtime decisions on Vulkan extensions and features, the pool memory model (host import or staged), and measured runtime properties, not on vendor, device or driver IDs. An ID check is acceptable only to work around a known driver bug or to set a measured performance default. In either case, document it in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and make it overridable through config.
+   - **Keep defaults safe on unknown hardware.** That means:
+     - tile-based and immediate-mode GPUs
+     - other Mesa and vendor drivers, such as Turnip, PanVK/Panfrost, proprietary Mali, NVIDIA Tegra, and lavapipe
+     - other compositors, such as Gamescope, other Wayland compositors, and X11
+     - any panel refresh rate, resolution, or orientation
+
+     A new optimization that has been measured on only one device ships either off by default or limited to that measured configuration. In both cases it needs a config key, so other devices can opt in after validation.
+   - **Never trade correctness for device tuning.** Game time must stay real time, and audio and video must stay in sync. Do not change game speed or the guest vsync rate to fit a display's refresh rate. Prefer matching the display refresh rate to the content, VRR, or present timing.
+   - **Keep device constants out of runtime code.** No device-specific constants in runtime code paths. Benchmark and setup tooling may default to the test device's paths and environment, but every such default must be overridable.
+   - **Label device-specific results.** In reports, docs and PRs, state which device a measurement comes from and which behavior has not been tested on other hardware.
 
 ## Repository layout
 
@@ -47,7 +59,7 @@ cmake --build "$out/lift" --parallel
 ctest --test-dir "$out/lift" --output-on-failure
 ```
 
-On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the Vulkan/NVN rendering and pool tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`, `nvn_pool_import`, `nvn_staged_pool`, `nvn_refused_pool_import`, `nvn_disjoint_pool_copy`, `nvn_capture_frame_batch`, `nvn_bind_plan`, `nvn_slice_sampling`, and `play_posix`) run with Khronos validation enabled (**109/109** tests with `NXRT_BUILD_GRAPHICS=ON`, or **34/34** media-only headless). Linux lavapipe also passed 109/109. On AYN Odin 3 with Mesa Turnip, 105 of 109 graphics-enabled CTests passed and four host-import cases skipped. With `VK_LAYER_VALIDATE_SYNC=1`, the 30 `nvn_*` CTests passed on MoltenVK and lavapipe. Turnip passed 26 and skipped the same four host-import cases. Retail boot and the 1080p and 720p handheld routes are documented in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
+On Apple Silicon, export `VK_DRIVER_FILES`, `VK_LAYER_PATH`, and `DYLD_FALLBACK_LIBRARY_PATH` from Homebrew (`molten-vk`, `vulkan-loader`, `vulkan-validationlayers`) so the Vulkan/NVN rendering and pool tests (`nvn_mask_clear`, `nvn_present_pass`, `nvn_scene_clear`, `nvn_pool_import`, `nvn_staged_pool`, `nvn_refused_pool_import`, `nvn_disjoint_pool_copy`, `nvn_capture_frame_batch`, `nvn_bind_plan`, `nvn_slice_sampling`, and `play_posix`) run with Khronos validation enabled. For synchronization validation, set `VK_LAYER_VALIDATE_SYNC=1` and leave `VK_LAYER_ENABLES` unset. See the [platform matrix](docs/COMPATIBILITY.md#platform--driver-matrix) for the latest test counts. Retail boot and the 1080p and 720p handheld routes are documented in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). See [docs/BUILD.md](docs/BUILD.md) and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
 ## Before committing or opening a PR
 

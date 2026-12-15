@@ -16,8 +16,10 @@ For virtual address space design and local verification commands, see [ARM64.md]
 
 | Target / Environment | CI / Synthetic Status | Retail 3.0.1 Status & Notes |
 |---|---|---|
-| **Apple Silicon (`macos-arm64` + MoltenVK)** | **109/109 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
-| **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | Odin 3 passed 105 of 109 CTests with Khronos validation. Four cases require external host-memory import and skipped. Linux Arm64 passed 109/109 with Mesa lavapipe. | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. Odin 3 reached King Crustip and Goldmouth Return Port at both output sizes. |
+| **Apple Silicon (`macos-arm64` + MoltenVK)** | **114/114 graphics-enabled CTests passed locally on M5**, including a subdivided-quad visibility regression with Khronos validation. The previously verified headless suite passed 34/34. | Retail 3.0.1 reaches the King Crustip fight and Goldmouth Return Port on M5. Rex and the enemy render in combat, and NPCs render at the port. The runtime uses the `__NXRT_GUEST` reservation (`[0x7000000000, 0x8000000000)`) on compatible toolchains, with a `vm_allocate` fallback on older linkers. It tracks 4 KiB guest pages on 16 KiB host pages and uses anonymous `mach_vm_remap` heaps. |
+| **Linux Arm64 (`linux-arm64` + Vulkan 1.3)** | Odin 3 passed 110 of 114 CTests with Khronos validation, including five window signal tests rerun under Gamescope Wayland. Four cases require external host-memory import and were skipped. Linux Arm64 passed 109/109 with Mesa lavapipe in Batch 5. | Full 128 GiB 39-bit identity-mapped alias window; `memfd_create` shared anonymous heaps; coherent shadow staging fallback when `VK_EXT_external_memory_host` is absent on hardware/Mesa drivers; SDL3 X11/Wayland or headless console audio/input. Odin 3 reached King Crustip and Goldmouth Return Port at both output sizes. |
+
+Batch 5 synchronization validation covered 42 NVN tests on MoltenVK and lavapipe. Turnip passed 38 and skipped the four host-import cases. For current builds, set `VK_LAYER_VALIDATE_SYNC=1` and leave `VK_LAYER_ENABLES` unset.
 
 ## What is verified on CI & local Arm64 harnesses
 
@@ -50,6 +52,15 @@ The AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Mesa Turnip 26.2.8) booted all s
 Batch 3 (revision `d2d07b1`) averaged about 60 FPS at the title, opening flyover and King Crustip at handheld 720p. Goldmouth averaged 52.68–53.39 FPS across handheld runs. At 1080p, Goldmouth averaged 33.72 FPS with default effects and 40.96 FPS with `effects_quality=reduced`. The reduced-effects run averaged 59.81 FPS at King Crustip and 54.42 FPS at the title.
 
 Batch 4 compared fresh controls from `af4018b` with compact RG sampling and cube-array mip grouping enabled on the Turnip Adreno 830 (device ID `0x44050000`). In separate timestamped title runs, the 960×544 read-only-depth cloud pass fell from 11.95 to 11.73 ms and the whole GPU submission from 24.04 to 23.62 ms. Read-only early fragment tests, explicit single-mip LOD and deferred storage usage remain opt-in on Turnip.
+
+The two Batch 4 performance defaults use the same Adreno check. Both require Vulkan driver ID `VK_DRIVER_ID_MESA_TURNIP` **and** device ID `0x44050000` for automatic activation on Adreno. The measurements here cover the pair together on this Odin 3. They do not isolate either option's contribution or establish a gain on other GPUs or drivers.
+
+| Setting in `[nvn]` | When `auto` enables it | Eligible work | Environment override |
+|---|---|---|---|
+| `compact_rg_textures` | The Turnip device above or a macOS build | Cache RG8 copies of eligible single-level, host-uploaded RGBA8 textures when a looped fragment shader reads only red and green. | `NXRT_NVN_COMPACT_RG_TEXTURES` |
+| `group_cube_mips` | The Turnip device above or an Apple GPU (vendor ID `0x106b`) | Group adjacent cube-array mip draws into a layered attachment when vertex-stage layer selection is supported. | `NXRT_NVN_GROUP_CUBE_MIPS` |
+
+Set either key independently to `off` or `on` in `nxrt.ini`, or pass the corresponding environment variable with the same value for one launch. Environment values take precedence. Explicit `on` still checks eligibility. To restore the defaults, unset the environment variable and set the key to `auto`.
 
 | Goldmouth, 212–222 s | Control FPS | Candidate FPS | Candidate P95 / P99 ms | Candidate GPU / render CPU ms |
 |---|---:|---:|---:|---:|
