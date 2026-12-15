@@ -403,6 +403,32 @@ inline bool upscaler_is_spatial() {
     return up == "bilinear" || up == "spatial" || up == "nearest" || up == "none";
 }
 
+// Retail 3.0.1 uses slot zero for the display. Preview targets scale with
+// output resolution, so their dimensions cannot identify the active view.
+inline uint64_t render_pointer(uint64_t base, uint64_t offset) {
+    uint64_t ptr = 0;
+    if (base) nxrt::mem::copy_from_guest(&ptr, base + offset, sizeof ptr);
+    return ptr;
+}
+
+inline uint64_t render_context(uint64_t main_base) {
+    return render_pointer(main_base, 0x11c4090);
+}
+
+inline bool is_main_view(uint64_t ctx) {
+    uint32_t index = 0;
+    // Keep the original startup behavior until the slot is available.
+    return !ctx || !nxrt::mem::copy_from_guest(&index, ctx + 0x1d54, sizeof index) || index == 0;
+}
+
+inline bool is_main_view_object(uint64_t main_base, uint64_t obj) {
+    const uint64_t ctx = render_context(main_base);
+    if (!is_main_view(ctx)) return false;
+    // A queued preview object can outlive the switch back to slot zero.
+    const uint64_t primary = render_pointer(ctx, 0x120);
+    return !obj || !primary || obj == primary;
+}
+
 }  // namespace retail_301
 
 // [xc2] native_res = 0 (off) | 1 (native 100%, DLSS off) | 2 (DLSS/FSR 1:1 Native AA at [xc2] native_w x native_h)
@@ -411,6 +437,8 @@ inline bool upscaler_is_spatial() {
 inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
     using namespace retail_301;
     static Xc2RenderIntent ri;
+    static uint64_t render_base;
+    render_base = main_base;
     ri = resolve_xc2_render_intent(window_w, window_h);
 #ifdef XC2_NATIVE_GRAPHICS
     if (ri.mode > 0 && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale"))
@@ -424,50 +452,43 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
         static int last_rw = -1, last_rh = -1, last_bw = -1, last_bh = -1, count = 0;
         const uint64_t rtmgr = c->x[0];
         int32_t d[4] = {};
-        bool have_dims = false;
-        if (rtmgr && nxrt::mem::is_mapped(rtmgr + 8, 8)) {
-            uint64_t ctx = 0;
-            std::memcpy(&ctx, reinterpret_cast<const void*>(rtmgr + 8), 8);
-            if (ctx && nxrt::mem::is_mapped(ctx + 0x5e0, 8)) {
-                uint64_t view = 0;
-                std::memcpy(&view, reinterpret_cast<const void*>(ctx + 0x5e0), 8);
-                if (view && nxrt::mem::is_mapped(view + 0x18, 16)) {
-                    std::memcpy(d, reinterpret_cast<const void*>(view + 0x18), 16);
-                    have_dims = (d[2] > 0 && d[3] > 0);
-                    // Clamp dynamic-resolution drops BEFORE updating viewport info or logging rt_rebuild (#55),
-                    // so locked 1280x720 runs never report or publish transient 1216x684 / 960x540 rungs.
-                    if (ri.mode == 0 && ri.pin_w && d[0] > 0 && d[1] > 0 && d[0] <= 1920 && d[1] <= 1080 &&
-                        (d[0] < static_cast<int32_t>(ri.pin_w) || d[1] < static_cast<int32_t>(ri.pin_h))) {
-                        const uint32_t pinned[2] = {ri.pin_w, ri.pin_h};
-                        std::memcpy(reinterpret_cast<void*>(view + 0x18), pinned, 8);
-                        d[0] = static_cast<int32_t>(ri.pin_w);
-                        d[1] = static_cast<int32_t>(ri.pin_h);
-                    }
-#ifdef XC2_NATIVE_GRAPHICS
-                    if (have_dims && d[0] > 0 && d[1] > 0) {
-                        nxrt::nvn::set_game_viewport_info(static_cast<uint32_t>(d[0]), static_cast<uint32_t>(d[1]),
-                                                          static_cast<uint32_t>(d[2]), static_cast<uint32_t>(d[3]),
-                                                          ri.rcls > 0, ri.mode == 1);
-                    }
-#endif
-                    std::lock_guard lock(log_mutex);
-                    if (d[0] != last_rw || d[1] != last_rh || d[2] != last_bw || d[3] != last_bh || count < 3) {
-                        last_rw = d[0]; last_rh = d[1]; last_bw = d[2]; last_bh = d[3];
-                        ++count;
-                        NXLOG_I("xc2", "native_res: rt_rebuild #%d render=%dx%d base=%dx%d w1=%llu", count, d[0], d[1], d[2], d[3],
-                                static_cast<unsigned long long>(c->x[1]));
-                    }
-                }
+        const uint64_t ctx = render_pointer(rtmgr, 8);
+        if (!is_main_view(ctx)) return 0;
+        const uint64_t view = render_pointer(ctx, 0x5e0);
+        if (!view || !nxrt::mem::copy_from_guest(d, view + 0x18, sizeof d) || d[2] <= 0 || d[3] <= 0) return 0;
+        // Clamp dynamic-resolution drops before publishing or logging the main viewport (#55).
+        if (ri.mode == 0 && ri.pin_w && d[0] > 0 && d[1] > 0 && d[0] <= 1920 && d[1] <= 1080 &&
+            (d[0] < static_cast<int32_t>(ri.pin_w) || d[1] < static_cast<int32_t>(ri.pin_h))) {
+            const uint32_t pinned[2] = {ri.pin_w, ri.pin_h};
+            if (nxrt::mem::copy_to_guest(view + 0x18, pinned, sizeof pinned)) {
+                d[0] = static_cast<int32_t>(ri.pin_w);
+                d[1] = static_cast<int32_t>(ri.pin_h);
             }
         }
-        if (ri.mode == 2 && rtmgr && nxrt::mem::is_mapped(rtmgr + 0x928, 4)) {
-            const float denom = (have_dims && d[2] > 0) ? static_cast<float>(d[2]) : 3840.0f;
+#ifdef XC2_NATIVE_GRAPHICS
+        if (d[0] > 0 && d[1] > 0) {
+            nxrt::nvn::set_game_viewport_info(static_cast<uint32_t>(d[0]), static_cast<uint32_t>(d[1]),
+                                              static_cast<uint32_t>(d[2]), static_cast<uint32_t>(d[3]),
+                                              ri.rcls > 0, ri.mode == 1);
+        }
+#endif
+        {
+            std::lock_guard lock(log_mutex);
+            if (d[0] != last_rw || d[1] != last_rh || d[2] != last_bw || d[3] != last_bh || count < 3) {
+                last_rw = d[0]; last_rh = d[1]; last_bw = d[2]; last_bh = d[3];
+                ++count;
+                NXLOG_I("xc2", "native_res: rt_rebuild #%d render=%dx%d base=%dx%d w1=%llu", count, d[0], d[1], d[2], d[3],
+                        static_cast<unsigned long long>(c->x[1]));
+            }
+        }
+        if (ri.mode == 2 && nxrt::mem::is_mapped(rtmgr + 0x928, 4)) {
+            const float denom = static_cast<float>(d[2]);
             const float s = (std::min)(1.0f, static_cast<float>(ri.w) / denom);
             std::memcpy(reinterpret_cast<void*>(rtmgr + 0x928), &s, 4);
             // Switch dlss_rt+28 to XC2's direct-to-swapchain DLSS/FSR mode (0) with output = base (d[2] x d[3]),
             // so both 1:1 true native (4K/1440p/1080p) AND locked temporal upscaling (e.g. 1440p -> 4K) feed
             // FSR/TAAU cleanly into the full output swapchain without the spatial-blit black-screen bug.
-            if (have_dims && d[2] > 0 && d[3] > 0 && nxrt::mem::is_mapped(rtmgr + 2316, 28)) {
+            if (nxrt::mem::is_mapped(rtmgr + 2316, 28)) {
                 const uint32_t zero32 = 0;
                 std::memcpy(reinterpret_cast<void*>(rtmgr + 2316), &zero32, 4);
                 uint64_t dlss_rt = 0;
@@ -535,7 +556,7 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
             if (dlss_rt && nxrt::mem::is_mapped(dlss_rt, 88)) {
                 uint64_t ctx = 0;
                 std::memcpy(&ctx, reinterpret_cast<const void*>(dlss_rt), 8);
-                if (ctx && nxrt::mem::is_mapped(ctx + 0x5e0, 8)) {
+                if (ctx && is_main_view(ctx) && nxrt::mem::is_mapped(ctx + 0x5e0, 8)) {
                     uint64_t view = 0;
                     std::memcpy(&view, reinterpret_cast<const void*>(ctx + 0x5e0), 8);
                     if (view && nxrt::mem::is_mapped(view + 40, 8)) {
@@ -578,15 +599,18 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
     if (mode <= 0) return;
     if (mode == 1) {
         nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!is_main_view(render_pointer(c->x[0], 8))) return 0;
             c->x[0] = 0;
             return 1;
         });
         nxrt::hook_add_entry(main_base + 0x85f090, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!is_main_view_object(render_base, c->x[0])) return 0;
             c->x[2] = 0;
             return 0;
         });
         nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
             const uint64_t obj = c->x[0];
+            if (!is_main_view_object(render_base, obj)) return 0;
             if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
                 const float one = 1.0f;
                 std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &one, 4);
@@ -600,6 +624,7 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
         // input RT (t54), leaving DLSS reading a black t54. Keep f_710084d230 returning 1 so the
         // tonemapper always feeds DLSS cleanly, including at true native 4K (3840x2160).
         nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!is_main_view(render_pointer(c->x[0], 8))) return 0;
             c->x[0] = 1;
             return 1;
         });
@@ -610,7 +635,8 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
             const uint64_t dynres = c->x[1];
             const int32_t bw = static_cast<int32_t>(c->x[3]);
             const int32_t bh = static_cast<int32_t>(c->x[4]);
-            if (!obj || bw <= 0 || bh <= 0 || !nxrt::mem::is_mapped(obj + 0x57c, 0x40)) return 0;
+            if (!obj || bw <= 0 || bh <= 0 || !is_main_view_object(render_base, obj) ||
+                !nxrt::mem::is_mapped(obj + 0x57c, 0x40)) return 0;
             const int32_t tw = (std::min)(bw, ri.w) & ~1;
             const int32_t th = (std::min)(bh, ri.h) & ~1;
             const float sx = static_cast<float>(tw) / static_cast<float>(bw);
@@ -654,6 +680,7 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
         // (when 0x844ad0 queries mode_idx=7 -> 1920x1080), so secondary RTs [x27+0x190..0x1b0] match
         // the 2560x1440 primary RTs and preserve NVN memory-pool VkImage aliasing.
         nxrt::hook_add_entry(main_base + 0x8eab90, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!is_main_view(render_context(render_base))) return 0;
             const uint64_t out = c->x[1];
             const int32_t bw = static_cast<int32_t>(c->x[3]);
             const int32_t bh = static_cast<int32_t>(c->x[4]);
@@ -668,37 +695,32 @@ inline void arm_native_res(uint64_t main_base, int window_w, int window_h) {
         });
         nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
             const uint64_t obj = c->x[0], pw = c->x[1], ph = c->x[2];
+            if (!is_main_view_object(render_base, obj)) return 0;
             if (pw && ph && nxrt::mem::is_mapped(pw, 4) && nxrt::mem::is_mapped(ph, 4)) {
                 int32_t bw = 0, bh = 0;
                 std::memcpy(&bw, reinterpret_cast<const void*>(pw), 4);
                 std::memcpy(&bh, reinterpret_cast<const void*>(ph), 4);
-                if (bw > 0 && bh > 0) {
-                    const int32_t tw = (std::min)(bw, ri.w) & ~1;
-                    const int32_t th = (std::min)(bh, ri.h) & ~1;
-                    std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
-                    std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
-                    if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
-                        const float sx = static_cast<float>(tw) / static_cast<float>(bw);
-                        const float sy = static_cast<float>(th) / static_cast<float>(bh);
-                        std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
-                        std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
-                    }
+                if (bw <= 0 || bh <= 0) return 0;
+                const int32_t tw = (std::min)(bw, ri.w) & ~1;
+                const int32_t th = (std::min)(bh, ri.h) & ~1;
+                std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
+                std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
+                if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
+                    const float sx = static_cast<float>(tw) / static_cast<float>(bw);
+                    const float sy = static_cast<float>(th) / static_cast<float>(bh);
+                    std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
+                    std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
                 }
             }
             return 1;
         });
         nxrt::hook_add_inline(main_base + 0x7cfc2c, [](::Ctx* c, uint64_t, void*) {
+            if (!is_main_view(c->x[19])) return;
             // s0 was 0.5f; override to native_w / base_w (e.g. 2560/3840 = 0.6667f, or 1.0f at 1:1 native).
-            float denom = 3840.0f;
-            if (c->x[19] && nxrt::mem::is_mapped(c->x[19] + 1504, 8)) {
-                uint64_t view = 0;
-                std::memcpy(&view, reinterpret_cast<const void*>(c->x[19] + 1504), 8);
-                if (view && nxrt::mem::is_mapped(view + 40, 4)) {
-                    int32_t bw = 0;
-                    std::memcpy(&bw, reinterpret_cast<const void*>(view + 40), 4);
-                    if (bw > 0) denom = static_cast<float>(bw);
-                }
-            }
+            const uint64_t view = render_pointer(c->x[19], 0x5e0);
+            int32_t dims[2] = {};
+            if (view) nxrt::mem::copy_from_guest(dims, view + 40, sizeof dims);
+            const float denom = dims[0] > 0 ? static_cast<float>(dims[0]) : 3840.0f;
             c->v[0].f[0] = (std::min)(1.0f, static_cast<float>(ri.w) / denom);
         });
     }

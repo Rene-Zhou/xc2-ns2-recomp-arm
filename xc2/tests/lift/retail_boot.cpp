@@ -195,8 +195,10 @@ bool check_main_hooks() {
     const uint64_t bank = nxrt::mem::alloc_kernel(0x2000);
     if (!bank) return false;
     c.x[0] = bank;
-    if (nx_hook_entry(&c, main_base + 0x844120) != 0 ||
-        (ini && *reinterpret_cast<float*>(bank + 0x928) != 0.5f)) return false;
+    // A manager without a view has no display dimensions to override.
+    auto& scale = *reinterpret_cast<float*>(bank + 0x928);
+    scale = 0.25f;
+    if (nx_hook_entry(&c, main_base + 0x844120) != 0 || scale != 0.25f) return false;
     for (const auto offset : {0x821b40, 0x822570, 0x822600}) {
         auto& counter = *reinterpret_cast<uint16_t*>(bank + (offset == 0x822600 ? 4182 : 4184));
         counter = 3;

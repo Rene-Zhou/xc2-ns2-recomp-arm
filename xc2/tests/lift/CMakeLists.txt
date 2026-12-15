@@ -200,6 +200,13 @@ if(TARGET nxrt_shader_cache)
 endif()
 
 if(NXRT_BUILD_GRAPHICS)
+    add_executable(xc2_native_resolution_test "${runtime_tests}/test_main.cpp" native_resolution.cpp)
+    target_include_directories(xc2_native_resolution_test PRIVATE "${runtime_tests}")
+    target_compile_definitions(xc2_native_resolution_test PRIVATE XC2_NATIVE_GRAPHICS)
+    target_link_libraries(xc2_native_resolution_test PRIVATE nxrt_graphics)
+    add_test(NAME retail_native_resolution COMMAND xc2_native_resolution_test native_resolution)
+    set_tests_properties(retail_native_resolution PROPERTIES TIMEOUT 15)
+
     add_executable(xc2_play_posix_test play_posix.cpp)
     target_link_libraries(xc2_play_posix_test PRIVATE nxrt_play)
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/play-settings")
