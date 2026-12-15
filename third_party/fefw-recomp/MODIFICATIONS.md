@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Ignore returns of unacquired video slots after Flush, wake movie audio on an empty end marker and retire each stream's picture timestamp independently on replay.
+
 - 2026-12-15: Label pipeline diagnostics by replay interval and document which unsupported logic operations are counted.
 
 - 2026-12-15: Add opt-in NVN pipeline rejection and draw diagnostics for prewarm, asynchronous compilation and missing device features.

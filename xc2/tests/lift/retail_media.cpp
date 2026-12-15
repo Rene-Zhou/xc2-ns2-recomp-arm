@@ -21,6 +21,7 @@
 
 namespace nxrt::media {
 void video_test_hold_worker(uint64_t guest_decoder, std::function<void(uint64_t)> before_fallback);
+int64_t media_film_video_pts();
 }
 
 namespace {
@@ -43,6 +44,8 @@ uint64_t call(const char* symbol, std::initializer_list<uint64_t> args, uint64_t
     return ctx.x[0];
 }
 
+void audio(const std::function<void()>& advance_video = {});
+
 void video() {
     static std::function<void(uint64_t)> on_signal;
     nxrt::hle_register("_ZN2nn2os11SignalEventEPNS0_9EventTypeE", [](Ctx* c) {
@@ -58,28 +61,33 @@ void video() {
     uint64_t pool[2]{}, preference[8]{}, dec[2]{}, fence[2]{}, submitted = 0;
     call("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_9CodecModeE",
          {width, height, 0, 0, 0, 0, 0, 0, address(preference)});
-    require(call("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27VideoDecoderImagePreferenceEj",
-                 {address(pool), 0, 0, address(preference), 1}) == 0, "image pool");
-    auto initialize = [&] {
+    auto make_pool = [&](uint64_t* images) {
+        require(call("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27VideoDecoderImagePreferenceEj",
+                     {address(images), 0, 0, address(preference), 1}) == 0, "image pool");
+    };
+    auto initialize = [&](uint64_t* decoder, uint64_t* images) {
         require(call("_ZN2nn5codec34InitializeAv1DecoderByRemoteMemoryEPNS0_14Av1DecoderTypeEmttjNS0_23VideoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE",
-                     {address(dec), 0, width, height}) == 0, "AV1 initialization");
+                     {address(decoder), 0, width, height}) == 0, "AV1 initialization");
         require(call("_ZN2nn5codec24RegisterAv1DecoderBufferEPNS0_14Av1DecoderTypeEjPNS0_25VideoDecoderImagePoolTypeEj",
-                     {address(dec), 0, address(pool), 0}) == 0, "register pool image");
-        require(call("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)}) == 0, "AV1 start");
+                     {address(decoder), 0, address(images), 0}) == 0, "register pool image");
+        require(call("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {address(decoder)}) == 0, "AV1 start");
     };
-    initialize();
+    make_pool(pool);
+    initialize(dec, pool);
     const char* submit = "_ZN2nn5codec27SubmitAv1DecoderInputBufferEPmPNS0_14Av1DecoderTypeEPKvmNS_8TimeSpanEb";
-    auto send = [&](uint64_t pts) {
-        require(call(submit, {address(&submitted), address(dec), address(packet), sizeof(packet), pts, 0}) == 0, "AV1 packet");
+    auto send_to = [&](uint64_t* decoder, uint64_t pts) {
+        require(call(submit, {address(&submitted), address(decoder), address(packet), sizeof(packet), pts, 0}) == 0, "AV1 packet");
     };
+    auto send = [&](uint64_t pts) { send_to(dec, pts); };
     auto drain = [&] {
         require(call(submit, {address(&submitted), address(dec), 0, 0, 0, 1}) == 0, "AV1 drain");
     };
     uint32_t index = ~0u;
-    auto acquire = [&] {
+    auto acquire_from = [&](uint64_t* decoder, uint64_t* sync) {
         require(call("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
-                     {address(&index), address(fence), address(dec)}) == 0 && index == 0, "acquire picture");
+                     {address(&index), address(sync), address(decoder)}) == 0 && index == 0, "acquire picture");
     };
+    auto acquire = [&] { acquire_from(dec, fence); };
     auto check_output = [&](int64_t expected_pts, bool end) {
         uint16_t w = 0, h = 0;
         uint8_t eos = 0;
@@ -136,6 +144,21 @@ void video() {
     receive(0, true);
     require(nxrt::media::video_codec_stats().decode_errors == before.decode_errors, "AV1 decode error during replay");
 
+    // One slot keeps the replay's second picture waiting until the first is
+    // released. Submit enough independent pictures to cover dav1d's frame delay.
+    restart();
+    for (int i = 0; i < 8; ++i) send(5'000'000'000);
+    receive(5'000'000'000, false);
+    restart();
+    send(1000);
+    for (int i = 0; i < 7; ++i) send(1'000'000'000);
+    receive(1000, false);
+    audio([&] {
+        call("_ZN2nn5codec29ReleaseAv1DecoderOutputBufferEPNS0_14Av1DecoderTypeEjNS_2gs16NativeSyncHandleE",
+             {address(dec), index, 0, 0});
+        receive(1'000'000'000, false);
+    });
+
     // The next fence completes inside the guest's first SignalEvent, after the
     // drain has scanned this decoder. A trailing store(0) would lose that wakeup.
     alignas(16) uint8_t event[128]{};
@@ -147,16 +170,16 @@ void video() {
              {address(event), address(fence)});
         drain();
     };
-    auto wait_for_fence = [&] {
+    auto wait_for_fence = [&](uint64_t* sync) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (!call("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {address(fence)})) {
-            require(std::chrono::steady_clock::now() < until, "EOS fence never reached");
+        while (!call("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {address(sync)})) {
+            require(std::chrono::steady_clock::now() < until, "decoder fence never reached");
             std::this_thread::yield();
         }
     };
     auto arm_and_finish = [&] {
         arm_and_submit_end();
-        wait_for_fence();
+        wait_for_fence(fence);
     };
     int signals = 0;
     on_signal = [&](uint64_t evt) {
@@ -200,21 +223,43 @@ void video() {
     require(signals == 2 && !call("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {address(fence)}),
             "replacement fence completed before worker resumed");
     nxrt::media::video_test_hold_worker(address(dec), {});
-    wait_for_fence();
+    wait_for_fence(fence);
     nxrt::media::media_drain_signals(&ctx);
     require(signals == 3, "replacement EOS did not wake the guest");
     check_output(0, true);
     on_signal = {};
     call("_ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE", {address(event)});
+
+    // A second live stream can have a lower high point than the one being
+    // flushed. Its contribution must survive both that flush and a later one.
+    uint64_t other[2]{}, other_pool[2]{}, other_fence[2]{};
+    restart();
+    for (int i = 0; i < 8; ++i) send(5'000'000'000);
+    receive(5'000'000'000, false);
+    make_pool(other_pool);
+    initialize(other, other_pool);
+    for (int i = 0; i < 8; ++i) send_to(other, 3'000'000'000);
+    acquire_from(other, other_fence);
+    wait_for_fence(other_fence);
+    require(nxrt::media::media_film_video_pts() == 5'000'000'000, "lower stream moved the clock back");
+    restart();
+    require(nxrt::media::media_film_video_pts() == 3'000'000'000, "flush discarded the other stream's picture");
+    for (int i = 0; i < 8; ++i) send(1000);
+    receive(1000, false);
+    restart();
+    require(nxrt::media::media_film_video_pts() == 3'000'000'000, "flushing lower stream reset the clock");
+    call("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {address(other)});
+    require(nxrt::media::media_film_video_pts() == 0, "finalized stream still gates audio");
+    call("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {address(other_pool)});
     call("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)});
 
     // EOS already ended the first film. Flush may be teardown or the beginning
     // of a replay. Only the latter owes the next audio track an end on Finalize.
     for (bool replay : {false, true}) {
-        initialize();
+        initialize(dec, pool);
         acquire();
         drain();
-        wait_for_fence();
+        wait_for_fence(fence);
         check_output(0, true);
         require(call("_ZN2nn5codec15FlushAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)}) == 0, "flush after EOS");
 
@@ -246,7 +291,7 @@ void video() {
     call("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {address(pool)});
 }
 
-void audio() {
+void audio(const std::function<void()>& advance_video) {
     // Encode independent six-channel tones. Use the retail configuration shape (identification + setup).
     constexpr int channels = 6, frames = 4096;
     vorbis_info info{};
@@ -280,13 +325,15 @@ void audio() {
     vorbis_analysis_wrote(&dsp, 0);
     std::array<int, channels> peaks{};
     size_t samples = 0;
+    const uint64_t timestamp = advance_video ? 2'000'000'000 : 1000;
     while (vorbis_analysis_blockout(&dsp, &block) == 1) {
         require(vorbis_analysis(&block, nullptr) == 0 && vorbis_bitrate_addblock(&block) == 0, "encode tone");
         ogg_packet packet{};
         while (vorbis_bitrate_flushpacket(&dsp, &packet)) {
             auto bytes = static_cast<uint64_t>(packet.bytes);
-            uint64_t input[5] = {address(packet.packet), bytes, bytes, 1000};
+            uint64_t input[5] = {address(packet.packet), bytes, bytes, timestamp};
             call("_ZN5movie12AudioDecoder11DecodeAsyncEPKN2nn5movie6BufferE", {address(dec), address(input)});
+            if (advance_video) continue;
             uint64_t result = 0;
             int index = -1;
             if (call("_ZN5movie12AudioDecoder17AcquireAudioFrameEPPNS_10AudioFrameEPi",
@@ -300,14 +347,31 @@ void audio() {
             }
         }
     }
-    require(samples >= frames && std::all_of(peaks.begin(), peaks.end(), [](int peak) { return peak > 3000; }),
-            "six PCM channels with decoded tone");
+    if (advance_video) {
+        // The old five-second picture must not admit two-second audio on replay.
+        // At one second of video the same queued audio must wake without polling.
+        uint64_t got = 0;
+        auto acquire = [&] {
+            return call("_ZN5movie12AudioDecoder17AcquireAudioFrameEPPNS_10AudioFrameEPi",
+                        {address(dec), address(&got), 0});
+        };
+        require(!nxrt::media::adec_test_take_output_signal(address(dec)), "prior film admitted replay audio early");
+        require(acquire() != 0 && !got, "replay audio bypassed the lead gate");
+        advance_video();
+        require(nxrt::media::adec_test_take_output_signal(address(dec)), "replay picture did not wake gated audio");
+        require(acquire() == 0 && got == address(frame) && buffer[2] && buffer[3] == timestamp && !(frame[2] & 0xff),
+                "replay PCM at the one-second lead boundary");
+        call("_ZN5movie12AudioDecoder17ReleaseAudioFrameEPNS_10AudioFrameE", {address(dec), got});
+    } else {
+        require(samples >= frames && std::all_of(peaks.begin(), peaks.end(), [](int peak) { return peak > 3000; }),
+                "six PCM channels with decoded tone");
+        std::printf("AV1 48x16 Y=81 U=90 V=240, Vorbis %zu six-channel PCM frames\n", samples);
+    }
     call("_ZN5movie12AudioDecoder8FinalizeEv", {address(dec)});
     vorbis_block_clear(&block);
     vorbis_dsp_clear(&dsp);
     vorbis_comment_clear(&comment);
     vorbis_info_clear(&info);
-    std::printf("AV1 48x16 Y=81 U=90 V=240, Vorbis %zu six-channel PCM frames\n", samples);
 }
 }
 

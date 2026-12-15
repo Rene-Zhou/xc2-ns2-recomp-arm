@@ -327,13 +327,14 @@ struct Decoder {
     Dav1dContext* av1 = nullptr;
 #endif
     // The output-buffer protocol, as the SDK's own library implements it (dm/host/hle_codec_video.c in the NX profile):
-    //   register / release put the index in both queues below; Acquire pops the acquirable queue and answers Result 3604
-    //   when it is empty; the decoder writes held pictures into the buffers waiting in "pend", marks the buffer filled and
+    //   registration and a valid release leave the index waiting for a picture. Acquire pops the FIFO or answers Result 3604
+    //   when it is empty. The decoder writes held pictures into the buffers waiting in "pend", marks the buffer filled and
     //   signals that buffer's generation; properties answer 3604 until the buffer is filled. The client polls the sync handle
     //   and then reads, which is why nothing here may block or complete a fence early (2026-11-21).
     struct Slot {
         bool reg = false;
         uint64_t gen = 1;          // bumped on every release
+        bool acquired = false;     // handed to the client, independently of picture readiness
         bool filled = false;
         uint64_t filled_gen = 0;   // the generation that was filled
         uint16_t w = 0, h = 0;
@@ -521,19 +522,38 @@ Picture to_nv12(const vpx_image_t* img, int64_t pts) {
 }
 #endif
 
+// Audio follows the furthest picture delivered across live streams. Flush starts
+// a new timeline for just its decoder, even when another decoder is still active.
+// Keep this lock separate from g_reg_mu: assign already holds the decoder lock.
+std::mutex g_film_pts_mu;
+std::map<uint32_t, int64_t> g_stream_pts;
+std::atomic<int64_t> g_film_video_pts{0};
+
+void advance_film_pts(uint32_t id, int64_t pts) {
+    {
+        std::lock_guard<std::mutex> lk(g_film_pts_mu);
+        auto& latest = g_stream_pts[id];
+        latest = std::max(latest, pts);
+        if (pts <= g_film_video_pts.load(std::memory_order_relaxed)) return;
+        g_film_video_pts.store(pts, std::memory_order_relaxed);
+    }
+    movie_adec_video_advanced();
+}
+
+void reset_film_pts(uint32_t id) {
+    std::lock_guard<std::mutex> lk(g_film_pts_mu);
+    if (!g_stream_pts.erase(id)) return;
+    int64_t latest = 0;
+    for (const auto& stream : g_stream_pts) latest = std::max(latest, stream.second);
+    g_film_video_pts.store(latest, std::memory_order_relaxed);
+}
+
 // Copies `p` into the pool's image. The picture decides the pool's size: the preference the library computed is not needed for
 // the copy, and the frame properties reported to it come from the same picture, so a stale or rounded preference cannot crop it.
-// The time of the last picture actually handed to the client. The film's audio track is only its rhythm source, so it is not
-// allowed to run ahead of this: during the loading screen the picture thread is starved for seconds, and an audio clock that
-// kept going made the player skip the picture forward to catch up with it (measured 2026-11-21).
-std::atomic<int64_t> g_film_video_pts{0};
-void place(Pool& pool, uint32_t index, const Picture& p) {
+void place(uint32_t decoder_id, Pool& pool, uint32_t index, const Picture& p) {
     pool.w = p.w;
     pool.h = p.h;
-    if (p.pts > g_film_video_pts.load(std::memory_order_relaxed)) {
-        g_film_video_pts.store(p.pts, std::memory_order_relaxed);
-        movie_adec_video_advanced();
-    }
+    advance_film_pts(decoder_id, p.pts);
     const size_t pw = pool.w, ph = pool.h;
     std::vector<uint8_t>& image = pool.img(index);
     image.assign(pw * ph + pw * ph / 2, 0);
@@ -556,7 +576,7 @@ bool assign(Decoder& d) {
         Picture p = std::move(d.ready.front());
         d.ready.pop_front();
         auto it = d.pools.find(index);
-        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(*pool, index, p);
+        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(d.id, *pool, index, p);
         else note_error("decoder %u: buffer %u has no image pool", d.id, index);
         if (index < d.slot.size()) {
             Decoder::Slot& s = d.slot[index];
@@ -1206,10 +1226,8 @@ void finalize_decoder(::Ctx* c) {
             hitch_note_film_end();
 #endif
         }
-        if (no_live_decoders) {
-            g_film_video_pts.store(0, std::memory_order_relaxed);
-            set_film_active(false);
-        }
+        reset_film_pts(d->id);
+        if (no_live_decoders) set_film_active(false);
         NXLOG_I("vcodec", "decoder %u finalized after %llu pictures", d->id, (unsigned long long)d->pictures);
         s_destroyed++;
         wr64(g, 0);
@@ -1286,6 +1304,7 @@ void flush_decoder(::Ctx* c) {
         d->ready.clear();
         d->eos_queued = false;
         d->eos_pending = false;
+        reset_film_pts(d->id);
         // Rebuild from registrations once, including buffers still waiting at Flush.
         d->pend.clear();
         d->fifo.clear();
@@ -1596,6 +1615,7 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
             // Hand the buffer out as it is: the client waits on its sync handle and polls the properties, exactly as the SDK's
             // own library expects. It becomes readable once the decoder writes a picture into it (assign fills the slot).
             fences = assign(*d);
+            d->slot[index].acquired = true;
         }
     }
     g_last_acquire_ns.store(now_ns(), std::memory_order_relaxed);
@@ -1625,11 +1645,15 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
         {
             std::lock_guard<std::mutex> lk(d->mu);
             const uint32_t i = static_cast<uint32_t>(A(1));
-            if (i < d->slot.size() && d->slot[i].reg) {
+            // Flush revokes earlier acquisitions. Accept only outstanding returns,
+            // without inferring a decoder generation from the guest's pre-fence.
+            if (i < d->slot.size() && d->slot[i].reg && d->slot[i].acquired) {
                 Decoder::Slot& s = d->slot[i];
+                s.acquired = false;
                 s.gen++;                 // the next picture written here signals this generation
+                // A slot released before its fence completes is already waiting.
+                if (s.filled) d->pend.push_back(i);
                 s.filled = false;
-                if (d->pend.size() < 32) d->pend.push_back(i);
                 if (d->fifo.size() < 8) d->fifo.push_back(i);
                 gen = s.gen;
             }

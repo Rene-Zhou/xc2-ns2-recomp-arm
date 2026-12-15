@@ -566,12 +566,18 @@ void adec_decode_async(::Ctx* c) {
             // The film may already have ended this track before the demuxer's marker arrived.
             d->eos_pending = !d->eos_sent;
             // All sound chunks may already sit in d->ready when the zero-byte EOS marker arrives.
-            if (d->sound.empty() && !d->ready.empty() && !d->eos_sent) {
-                wr8(d->ready.back() + 0x10, 1);
-                d->eos_pending = false;
-                d->eos_sent = true;
-                need_out_signal = true;
-                NXLOG_I(kTag, "AudioDecoder: end of stream marked on queued audio frame");
+            if (d->sound.empty() && d->eos_pending) {
+                if (!d->ready.empty()) {
+                    wr8(d->ready.back() + 0x10, 1);
+                    d->eos_pending = false;
+                    d->eos_sent = true;
+                    need_out_signal = true;
+                    NXLOG_I(kTag, "AudioDecoder: end of stream marked on queued audio frame");
+                } else {
+                    // A sleeping client cannot poll Acquire to materialize EOS.
+                    // If every frame is lent, Release will retry delivery.
+                    need_out_signal = queue_empty_eos(*d);
+                }
             }
         }
         d->in_ready.signal();

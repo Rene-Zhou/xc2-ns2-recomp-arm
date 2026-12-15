@@ -38,7 +38,8 @@ guest player (subsdk0, movie::)          <- state machine, owns the scene
 - **Submit**: take every packet. The client never looks at the "queue full" result (`3603`) and does not retry; eight
   queued packets is only the watermark of the "submission ready" event, and that watermark is about the *input* queue.
 - **Properties**: `3604` until the buffer holds a picture, then width, height, timestamp and the end-of-stream flag.
-- **Release**: returns the buffer to the pool and bumps its generation; fences are generation-tagged.
+- **Release** returns an acquired buffer to the pool and bumps its generation. A return before the picture arrives
+  leaves the buffer in its existing queue position. A delayed return after Flush has no effect until the next Acquire.
 - **Flush** waits for any in-flight decode to publish its output, then drops old packets, decoded pictures and end flags.
   Each registered slot gets a new generation and enters the waiting queue once. The first eight slots are acquirable,
   just as at registration. An inline decode checks its slot generation before taking a packet so an old Acquire
@@ -60,13 +61,14 @@ The film's audio is a placeholder: the real sound belongs to the scene underneat
 frames this decoder hands out, so:
 
 - it must not run ahead of the picture (`time <= last delivered picture pts + 1.0 s`), or the player skips the picture
-  forward to catch up with its own clock;
+  forward to catch up with its own clock. The gate uses the highest picture timestamp across live video streams.
+  Flush and Finalize remove only that decoder's contribution so a replay can start at a lower timestamp.
 - it must still **report an end**. The player's finish condition covers every track
   (`movie::detail::ExtractorAdapterImpl::AllTracksEndOfStream`, `AudioFrame::GetEndOfStreamState`), so a track that never
   ends keeps the whole film from finishing. A zero-byte audio packet or the end of the video marks the last queued
-  frame with the flag written by `AudioFrame::SetEndOfStreamState` (one byte at `frame + 0x10`). If the guest already
-  holds every frame when the film ends, the decoder keeps the end pending. It returns the next released frame empty
-  and flagged, with the current video timestamp, and signals output readiness. An acquire that leaves more frames
+  frame with the flag written by `AudioFrame::SetEndOfStreamState` (one byte at `frame + 0x10`). With no sound
+  or frames queued, the decoder immediately flags an empty frame with the current video timestamp and signals output
+  readiness. If the guest holds every frame, the next release supplies that frame. An acquire that leaves more frames
   queued reissues the AutoClear signal so the last frame can still wake the player.
 
 ## Why an inserted film is harder than a standalone one
