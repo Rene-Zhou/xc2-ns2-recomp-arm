@@ -41,7 +41,10 @@ guest player (subsdk0, movie::)          <- state machine, owns the scene
 - **Release**: returns the buffer to the pool and bumps its generation; fences are generation-tagged.
 - **Flush** waits for any in-flight decode to publish its output, then drops old packets, decoded pictures and end flags.
   Each registered slot gets a new generation and enters the waiting queue once. The first eight slots are acquirable,
-  just as at registration. Playback can restart on the same decoder.
+  just as at registration. An inline decode checks its slot generation before taking a packet so an old Acquire
+  cannot consume the next stream's input. If EOS already ended the audio track, Flush preserves that state until
+  the decoder accepts new input. Finalize can then end an interrupted replay without ending replacement audio
+  during teardown of the previous stream.
 
 Submit signals any fences it completes on the guest thread. Worker completions wait for a guest SVC. The SVC takes
 the pending signal count before scanning decoders, so a completion during the scan can still wake the next waiter.

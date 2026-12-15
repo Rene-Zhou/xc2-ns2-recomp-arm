@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Check the video slot generation before fallback decode and preserve film-end cleanup across Flush until new input arrives.
+
 - 2026-12-15: Preserve movie audio EOS until a frame is returned, serialize decoder flush, reset stream queues and preserve fence wakeups. Adapted from weile10000/xc2-ns2-recomp b8343a86 and 45f925d8.
 
 - 2026-12-15: Integrate native 30 and 60 FPS launch settings with the existing CPU limiter and Linux present diagnostics.
