@@ -8,9 +8,9 @@ jobs:
   arm64-abi:
     name: Lift and host ABI on ${{ matrix.target }}
     env:
-      # Linux installs the Khronos layer after the first CTest pass. Keep all
-      # writer and staged-pool cases together in the validated pass.
-      VULKAN_TESTS: '^(play_posix|nvn_(mask_clear|present_pass|spatial_readback|slice_sampling|scene_clear(_variants)?|quad_visibility(_grouped)?|pass_bindings|reduced_effects|pool_import|staged_.*|writer_.*|capture_frame_batch|capture_sweep|refused_pool_import|disjoint_pool_copy|taau_output_region|taau_inputs))$'
+      # Headless pipeline tests also create Vulkan devices. Run them after
+      # Linux validation setup or the macOS Metal device check.
+      VULKAN_TESTS: '^(play_posix|nvn_(async_pipelines_.*|async_pipeline_replay|mask_clear|present_pass|spatial_readback|slice_sampling|scene_clear(_variants)?|quad_visibility(_grouped)?|pass_bindings|reduced_effects|pool_import|staged_.*|writer_.*|capture_frame_batch|capture_sweep|refused_pool_import|disjoint_pool_copy|taau_output_region|taau_inputs))$'
     strategy:
       fail-fast: false
       matrix:

@@ -32,7 +32,7 @@ Batch 5 synchronization validation covered 42 NVN tests on MoltenVK and lavapipe
 
 * **Retail 3.0.1 hardware performance**: An earlier 1080p M5 run averaged 51.80 FPS in the title cloud sea and 47.96 FPS during the opening. The [native 1080p measurements](#native-1080p-on-apple-m5) include the first fight with visible actors and Goldmouth Return Port. Later areas and boss encounters still need coverage on both platforms.
 * **Apple Silicon VAMM 2×60 GiB reservations**: XNU's commpage + GPU carve-out leave ~49–57 GiB below `0x1000000000`. Option 1 clamping of `VammManager::AllocateAddressRegion` (`xc2/src/xc2_sdk_boot.h` with `XC2_301_VAMM=1`) is verified on Apple M5 retail 3.0.1 through the opening cutscene: both `nninitStartup` and `nnMain` fit cleanly inside `nxrt::mem::alias_size()` with `0` live-pool escapes (see [ARM64.md](ARM64.md)). Linux Arm64 uses the full 128 GiB 39-bit window without clamping.
-* **Metal / MoltenVK feature differences**: The M5 driver lacks Vulkan `logicOp`, `geometryShader` and `transformFeedback`. For guest geometry pipelines, replay can link the preceding stage directly to the fragment shader when their interfaces match. Two incompatible pipelines were skipped during retail prewarm.
+* **Metal / MoltenVK feature differences**. The M5 driver lacks Vulkan `logicOp`, `geometryShader` and `transformFeedback`. For guest geometry pipelines, replay can link the preceding stage directly to the fragment shader when their interfaces match. [Pipeline diagnostics on M5](#pipeline-diagnostics-on-m5) identified two incompatible keys used during play.
 * **UMA `[nvn] pool_mirror` tuning**: The Apple M5 1080p retail walkthrough exercises `mirror_capture=on` and `present_ahead=1`. Captured pages can serve multiple draws in a submission.
 * **Desktop input, overlay & hooks**: Native SDL3 controller input, `controls.ini` keyboard/mouse remapping, the F1 Dear ImGui overlay, `XC2_PRESS` scripted input, and 60 fps / resolution / adaptive 16:10+ultrawide hooks ([`xc2_play_posix.h`](../xc2/src/xc2_play_posix.h), [`xc2_press_posix.h`](../xc2/src/xc2_press_posix.h), [`xc2_hooks_301.h`](../xc2/src/xc2_hooks_301.h)) are wired and verified on Apple Silicon macOS; the scripted input route also ran under Gamescope Wayland on Odin 3.
 * **Shader cache completeness**: Installing from `bf2.ard` alone yields 12,132 shaders (missing the 5 runtime-generated shaders); full **12,137**-shader prefill must complete on a real 3.0.1 dump to avoid a black title screen.
@@ -114,6 +114,16 @@ The 225-second route used a warm cache, native 1920×1080 scene and HDR10 swapch
 | Goldmouth Return Port | 212–222 | 600 | 60.08 | 17.42 | 18.09 |
 
 In the Goldmouth telemetry windows ending near 201 and 211 s, the presenting guest thread recorded 21,207 and 22,051 NVN records per frame in 5.28 and 5.47 ms/frame. The corresponding recording times were 7.18 and 8.25 ms/frame at `7439de5`, and 13.47 and 12.13 ms/frame at `169b125`. In the window ending near 221 s, recording took 4.21 ms/frame with 17,931 records per frame, compared with 6.62 and 12.17 ms/frame at about 19,550–19,580 records per frame in the earlier runs. All four Plan B timing windows exceeded the 16.67 ms budget at P99.
+
+### Pipeline diagnostics on M5
+
+Run `NXRT_NVN_PIPELINE_DIAGNOSTICS=1 ./xc2-play` to log pipeline lookup outcomes at exit. The diagnostic is off by default. It records up to 32 rejected keys and separates asynchronous deferrals from final lookup failures.
+
+In a 225-second retail 3.0.1 run on Apple M5 with MoltenVK, four of 686 prewarm keys failed because the fragment shader needed inputs unavailable when bypassing the geometry stage. The earlier 198-key file included two of those keys. Only those two failed during live replay. The other two were single-mip variants with no matching live lookup in this run.
+
+Replay skipped one draw attempt in each interval from present counter 10 through 9,863, for 9,854 skips and zero asynchronous deferrals. The present counter advances before acquisition. These counts alone cannot establish which pixels were affected or whether the output was visible.
+
+Another 375,616 lookups returned a usable pipeline despite unsupported nonzero, non-COPY logic state. This count excludes CLEAR (zero) and reuse without a lookup. The run recorded no transform feedback attempts. These observations apply only to this M5 route.
 
 ### Preparing the Metal pipeline cache on M5
 

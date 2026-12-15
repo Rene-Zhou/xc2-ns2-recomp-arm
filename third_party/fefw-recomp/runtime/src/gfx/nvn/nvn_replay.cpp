@@ -5283,14 +5283,20 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         key.readonly_depth_test = readonly_depth_test;
         key.single_mip_lod = single_mip;
         key.volume_layer = layered_geometry;
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, direct_count, may_defer_scene_draw); }
+        static const bool diagnose = pipeline_diagnostics_enabled();
+        bool deferred = false;
+        bool* pending = diagnose ? &deferred : nullptr;
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, direct_count, may_defer_scene_draw, pending); }
         if (key.volume_layer && !g_pipe) {
             if (first_time_key("volume layer fallback"))
                 NXLOG_I(kTag, "volume slices: using the original slice pipeline for an unavailable layered variant");
             if (!ensure_pass(nullptr, depth_layout, g_prog_writes, g_color_general, g_color_feedback, discard_draw)) return false;
             key.volume_layer = 0;
-            g_pipe = graphics_pipeline(key, *pl);
+            g_pipe = graphics_pipeline(key, *pl, 0, nullptr, pending);
         }
+        // Count only the final pipeline lookup. A rejected layered variant may still draw the original slice.
+        if (diagnose) pipeline_draw_result(key, g_pipe != VK_NULL_HANDLE, deferred,
+            S.color.logic_op && S.color.logic_op != NVN_LOGIC_OP_COPY && !device().features().logic_op);
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -6619,7 +6625,12 @@ void do_draw_xfb(const P_DrawXfb& p) {
     static bool noted = false;
     if (!noted) { noted = true; NXLOG_I("nvn.xfb", "replay: transform feedback draw (first): mode %u control %llx", p.mode, static_cast<unsigned long long>(p.control)); }
     if (!S.render_enable) return;
-    if (!device().features().transform_feedback) { note_unsupported("DrawTransformFeedback (the device has no VK_EXT_transform_feedback)"); counters().draws_skipped.fetch_add(1); return; }
+    if (!device().features().transform_feedback) {
+        if (pipeline_diagnostics_enabled()) pipeline_unsupported_xfb(true);
+        note_unsupported("DrawTransformFeedback (the device has no VK_EXT_transform_feedback)");
+        counters().draws_skipped.fetch_add(1);
+        return;
+    }
     const auto it = g_xfb_slot_of.find(p.control);
     if (!g_xfb_counter || it == g_xfb_slot_of.end() || !g_xfb_slot_written[it->second]) {
         TRACE("DrawTransformFeedback control %llx: the section wrote nothing", static_cast<unsigned long long>(p.control));   // zero bytes: zero vertices
@@ -8661,8 +8672,10 @@ void run_list(const CmdList& list, int depth, const PreparedLists* prepared) {
                             static_cast<unsigned long long>(S.xfb[0].size));
                 TRACE("%s control %llx", op_name(r.op()), static_cast<unsigned long long>(p.address));
                 if (!device().features().transform_feedback) {
-                    if (r.op() == Op::BeginXfb)
+                    if (r.op() == Op::BeginXfb) {
+                        if (pipeline_diagnostics_enabled()) pipeline_unsupported_xfb(false);
                         note_unsupported("guest began transform feedback on a device without transformFeedback");
+                    }
                     break;
                 }
                 if (r.op() == Op::BeginXfb) {
