@@ -58,6 +58,8 @@ python3 "$kit/tools/setup/xc2_setup.py" --install-arm64 \
 
 This creates a local Python virtualenv, fetches and patches `nxrecomp`, lifts and compiles the 7 modules into `xc2_boot`, extracts & translates **12,132** archive shaders from `bf2.ard` / `ndsr.pck`, and launches headless prefill to collect the **5** runtime-generated shaders (**12,137** total). Stop prefill with `Ctrl+C` once instructed; you can resume shader preparation any time with `--prepare-cache --install "$XC2_INSTALL"`.
 
+For [optional add-ons](BUILD.md#optional-add-ons), put the extracted title-ID folders in `dlc/` next to `romfs/` or append `--dlc "$XC2_DLC"` to the install command. You can also pass `--dlc "$XC2_DLC"` to `xc2-play` for one launch.
+
 ### 4. Launch
 
 ```bash

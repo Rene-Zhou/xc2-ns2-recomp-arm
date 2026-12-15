@@ -43,7 +43,7 @@ In the Batch 3 measurements on Odin 3, the handheld 720p title, flyover and King
 |---|---|
 | **Title / Application ID** | `0100E95004038000` (update `1114112`) |
 | **Recompiled Program** | **Program 1** (`0400E95004038001`) · SDK 21.4.4 ("Ounce") · NVN2 231.39 · Retail **3.0.1** |
-| **Add-on Content (DLC)** | `0100E95004039001` … `0100E95004039063` (non-contiguous IDs, optional). Set `NXRT_AOC_DIR` to the [add-on directory](docs/BUILD.md#2-game-files-layout-out-of-tree) |
+| **Add-on Content (DLC)** | `0100E95004039001` … `0100E95004039063` (non-contiguous IDs, optional). Setup discovers adjacent [add-on folders](docs/BUILD.md#optional-add-ons). Use `--dlc` to select a directory. |
 | **Target Hosts** | **Apple Silicon (`macos-arm64`)** via MoltenVK · **Linux Arm64 (`linux-arm64`)** via Vulkan 1.3 |
 
 ---

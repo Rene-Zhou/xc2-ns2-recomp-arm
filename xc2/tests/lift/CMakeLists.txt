@@ -155,6 +155,8 @@ endif()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/romfs/hello.txt" CONTENT "guest file read")
 add_test(NAME guest_fsp COMMAND nxrt_service_tests guest_fsp)
 set_tests_properties(guest_fsp PROPERTIES ENVIRONMENT "NXRT_FS_ROMFS=${CMAKE_CURRENT_BINARY_DIR}/romfs" TIMEOUT 15)
+set_tests_properties(guest_fsp svc_misc PROPERTIES ENVIRONMENT_MODIFICATION
+    "NXRT_AOC_DIR=unset:;NXRT_AOC_LIST=unset:;NXRT_PROCESS_PROGRAM_ID=unset:;NXRT_TITLE_PROGRAM_ID=unset:;NXRT_INI=unset:")
 
 if(TARGET nxrt_shader_cache)
     set(game "${runtime_tests}/../games/xc2ns2")

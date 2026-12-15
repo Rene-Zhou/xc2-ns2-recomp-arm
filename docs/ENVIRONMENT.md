@@ -60,7 +60,8 @@ export VK_LOADER_DEBUG=error,warn
 |---|---|
 | `XC2_EXEFS` / `--exefs` | Extracted 3.0.1 ExeFS directory (`main`, `sdk`, `subsdk0..3`, `rtld`, `main.npdm`) |
 | `XC2_ROMFS` / `--romfs` / `NXRT_FS_ROMFS` | Extracted 3.0.1 RomFS (~25.6 GB: `bf2.ard`, `bf2.arh`, `stream/`) |
-| `NXRT_AOC_DIR` | Optional add-on content directory |
+| `NXRT_AOC_DIR` | [Optional add-ons](BUILD.md#optional-add-ons) root containing title-ID folders. Overrides `[aoc] dir` and the installed `dlc/` directory |
+| `NXRT_AOC_LIST` | Set to `0` to disable add-on enumeration and mounting for this run |
 | `NXRT_NVN_SHADER_CACHE` | Translated `.spv` and `spirv.preload.pack` directory (append-only) |
 | `NXRT_FS_SAVE_DIR` | Save directory (defaults to `<install>/save` when launched via `xc2-play`) |
 | `NXRT_INI` | Override path to `nxrt.ini` |

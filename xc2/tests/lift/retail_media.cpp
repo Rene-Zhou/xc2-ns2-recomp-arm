@@ -61,15 +61,16 @@ void video() {
     uint64_t pool[2]{}, preference[8]{}, dec[2]{}, fence[2]{}, submitted = 0;
     call("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_9CodecModeE",
          {width, height, 0, 0, 0, 0, 0, 0, address(preference)});
-    auto make_pool = [&](uint64_t* images) {
+    auto make_pool = [&](uint64_t* images, unsigned slots = 1) {
         require(call("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27VideoDecoderImagePreferenceEj",
-                     {address(images), 0, 0, address(preference), 1}) == 0, "image pool");
+                     {address(images), 0, 0, address(preference), slots}) == 0, "image pool");
     };
-    auto initialize = [&](uint64_t* decoder, uint64_t* images) {
+    auto initialize = [&](uint64_t* decoder, uint64_t* images, unsigned slots = 1) {
         require(call("_ZN2nn5codec34InitializeAv1DecoderByRemoteMemoryEPNS0_14Av1DecoderTypeEmttjNS0_23VideoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE",
                      {address(decoder), 0, width, height}) == 0, "AV1 initialization");
-        require(call("_ZN2nn5codec24RegisterAv1DecoderBufferEPNS0_14Av1DecoderTypeEjPNS0_25VideoDecoderImagePoolTypeEj",
-                     {address(decoder), 0, address(images), 0}) == 0, "register pool image");
+        for (unsigned i = 0; i < slots; ++i)
+            require(call("_ZN2nn5codec24RegisterAv1DecoderBufferEPNS0_14Av1DecoderTypeEjPNS0_25VideoDecoderImagePoolTypeEj",
+                         {address(decoder), i, address(images), i}) == 0, "register pool image");
         require(call("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {address(decoder)}) == 0, "AV1 start");
     };
     make_pool(pool);
@@ -83,9 +84,13 @@ void video() {
         require(call(submit, {address(&submitted), address(dec), 0, 0, 0, 1}) == 0, "AV1 drain");
     };
     uint32_t index = ~0u;
-    auto acquire_from = [&](uint64_t* decoder, uint64_t* sync) {
+    auto acquire_from = [&](uint64_t* decoder, uint64_t* sync, unsigned expected = 0) {
         require(call("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
-                     {address(&index), address(sync), address(decoder)}) == 0 && index == 0, "acquire picture");
+                     {address(&index), address(sync), address(decoder)}) == 0 && index == expected, "acquire picture");
+    };
+    auto release = [&](uint64_t* decoder, uint32_t slot) {
+        require(call("_ZN2nn5codec29ReleaseAv1DecoderOutputBufferEPNS0_14Av1DecoderTypeEjNS_2gs16NativeSyncHandleE",
+                     {address(decoder), slot, 0, 0}) == 0, "release picture");
     };
     auto acquire = [&] { acquire_from(dec, fence); };
     auto check_output = [&](int64_t expected_pts, bool end) {
@@ -238,7 +243,11 @@ void video() {
     receive(5'000'000'000, false);
     make_pool(other_pool);
     initialize(other, other_pool);
-    for (int i = 0; i < 8; ++i) send_to(other, 3'000'000'000);
+    send_to(other, 3'000'000'000);
+    for (int i = 0; i < 7; ++i) send_to(other, 2'000'000'000);
+    acquire_from(other, other_fence);
+    wait_for_fence(other_fence);
+    release(other, 0);
     acquire_from(other, other_fence);
     wait_for_fence(other_fence);
     require(nxrt::media::media_film_video_pts() == 5'000'000'000, "lower stream moved the clock back");
@@ -252,6 +261,31 @@ void video() {
     require(nxrt::media::media_film_video_pts() == 0, "finalized stream still gates audio");
     call("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {address(other_pool)});
     call("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)});
+
+    // Returning slot 0 before it has a picture must leave just one pending
+    // entry. Picture 3 must wait for a real release instead of replacing 1.
+    make_pool(other_pool, 2);
+    initialize(dec, other_pool, 2);
+    acquire();
+    release(dec, 0);
+    acquire_from(dec, other_fence, 1);
+    acquire();
+    send(101);
+    send(102);
+    send(103);
+    drain();
+    wait_for_fence(fence);
+    wait_for_fence(other_fence);
+    check_output(101, false);
+    index = 1;
+    check_output(102, false);
+    release(dec, 0);
+    receive(103, false);
+    release(dec, 1);
+    acquire_from(dec, other_fence, 1);
+    check_output(0, true);
+    call("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)});
+    call("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {address(other_pool)});
 
     // EOS already ended the first film. Flush may be teardown or the beginning
     // of a replay. Only the latter owes the next audio track an end on Finalize.

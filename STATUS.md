@@ -29,7 +29,7 @@ This repository (`Rene-Zhou/xc2-ns2-recomp-arm`, branch `main`) is forked from [
 ## Current limits & pending work
 
 * **Linux Arm64 hardware coverage**. Retail testing so far covers Turnip under Gamescope Wayland on the Odin 3. Other GPUs and compositors still need hardware validation.
-* **Optional add-ons**. Arm64 setup links ExeFS and RomFS. Verify [explicit DLC directory configuration](docs/BUILD.md#2-game-files-layout-out-of-tree) and access to the supplied content in a clean retail installation.
+* **Optional add-ons**. On Apple M5, both [installed and explicitly selected DLC directories](docs/BUILD.md#optional-add-ons) exposed all seven supplied packs. All 42 storage opens across three launches succeeded. The initial DLC test build reached Torna difficulty selection and crashed after confirmation. Gameplay and progress save reload remain unverified.
 
 * **Later gameplay & boss encounters**. Apple M5 retail 3.0.1 verification covers startup, full **12,137**-shader prefill, and the scripted route through the King Crustip fight and Goldmouth Return Port. Later areas, boss encounters, and extended save and cutscene progression still need playtesting.
 * **Apple M5 1080p frame times (60 FPS target)**. On the Plan B run, the opening cutscene averaged 57.74 FPS and the other three measured scenes averaged about 60 FPS. P99 exceeded 16.67 ms in all four windows. [Apple M5 benchmark](docs/COMPATIBILITY.md#arm64-native-lifter-and-multi-range-inline-dispatch-on-m5)
