@@ -22,6 +22,8 @@ NXTEST_GROUP(media_vcodec)
 
 namespace nxrt::media {
 bool media_film_active();
+void movie_adec_film_end();
+int64_t media_film_video_pts();
 }
 
 using namespace nxrt;
@@ -245,6 +247,116 @@ NXTEST(adec_resignals_so_the_end_frame_is_not_stranded) {
 
     call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {reinterpret_cast<uint64_t>(adec_obj)});
     game::set_current(saved_info);
+}
+
+NXTEST(adec_end_waits_for_a_returned_frame) {
+    const game::Info* saved = &game::info();
+    game::Info sw2 = *saved;
+    sw2.platform = game::Platform::Switch2;
+    sw2.movie_video_decoder = true;
+    game::set_current(&sw2);
+    CHECK(media::install_audio_decoder_hle());
+
+    uint64_t decoder[2]{};
+    const auto dec = reinterpret_cast<uint64_t>(decoder);
+    uint64_t buffers[2][5] = {{0, 256, 128, 123}, {0, 256, 128, 123}};
+    uint64_t frames[2][8] = {{reinterpret_cast<uint64_t>(buffers[0])}, {reinterpret_cast<uint64_t>(buffers[1])}};
+    uint64_t list[] = {reinterpret_cast<uint64_t>(frames[0]), reinterpret_cast<uint64_t>(frames[1])};
+    call_hle("_ZN5movie12AudioDecoder10InitializeEPvmN2nn5movie13MediaMimeTypeENS_24AudioDecoderOutputFormatENS_14AudioCodecModeE",
+             {dec, 0, 0, 66, 2, 1});
+    call_hle("_ZN5movie12AudioDecoder18RegisterAudioFrameEPPNS_10AudioFrameEi", {dec, reinterpret_cast<uint64_t>(list), 2});
+    auto acquire = [&] {
+        uint64_t frame = 0;
+        call_hle("_ZN5movie12AudioDecoder17AcquireAudioFrameEPPNS_10AudioFrameEPi", {dec, reinterpret_cast<uint64_t>(&frame), 0});
+        return frame;
+    };
+    auto release = [&](uint64_t frame) {
+        call_hle("_ZN5movie12AudioDecoder17ReleaseAudioFrameEPNS_10AudioFrameE", {dec, frame});
+    };
+
+    // Both frames have already been read. The first one returned need not be the last one acquired.
+    media::adec_test_seed_ready(dec, 2);
+    CHECK(media::adec_test_take_output_signal(dec));
+    const uint64_t first = acquire();
+    CHECK(media::adec_test_take_output_signal(dec));
+    const uint64_t second = acquire();
+    CHECK(first != second && first && second);
+    media::movie_adec_film_end();
+    CHECK_EQ(acquire(), 0ull);
+    CHECK(!media::adec_test_take_output_signal(dec));
+    release(first);
+    CHECK(media::adec_test_take_output_signal(dec));
+    CHECK_EQ(acquire(), first);
+    const int returned = first == list[0] ? 0 : 1;
+    CHECK_EQ(frames[returned][2] & 0xff, 1ull);
+    CHECK_EQ(buffers[returned][2], 0ull);
+    CHECK_EQ(buffers[returned][3], static_cast<uint64_t>(media::media_film_video_pts()));
+
+    // A late demuxer marker and another film-end notification must not enqueue another end.
+    uint64_t marker[8]{};
+    call_hle("_ZN5movie12AudioDecoder11DecodeAsyncEPKN2nn5movie6BufferE", {dec, reinterpret_cast<uint64_t>(marker)});
+    media::movie_adec_film_end();
+    release(second);
+    release(first);
+    CHECK(!media::adec_test_take_output_signal(dec));
+    CHECK_EQ(acquire(), 0ull);
+    call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {dec});
+    game::set_current(saved);
+}
+
+NXTEST(av1_flush_rebuilds_queues_and_resets_end_of_stream) {
+    const game::Info* saved = &game::info();
+    game::Info sw2 = *saved;
+    sw2.platform = game::Platform::Switch2;
+    sw2.movie_video_decoder = true;
+    game::set_current(&sw2);
+    CHECK(media::install_video_codec_hle());
+    uint64_t decoder[2]{}, pool[2]{};
+    const auto dec = reinterpret_cast<uint64_t>(decoder);
+    const auto images = reinterpret_cast<uint64_t>(pool);
+    call_hle("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27VideoDecoderImagePreferenceEj",
+             {images, 0, 0, 0, 2});
+    call_hle("_ZN2nn5codec34InitializeAv1DecoderByRemoteMemoryEPNS0_14Av1DecoderTypeEmttjNS0_23VideoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE",
+             {dec, 0, 48, 16});
+    for (unsigned i = 0; i < 2; ++i)
+        call_hle("_ZN2nn5codec24RegisterAv1DecoderBufferEPNS0_14Av1DecoderTypeEjPNS0_25VideoDecoderImagePoolTypeEj", {dec, i, images, i});
+    call_hle("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {dec});
+    auto acquire = [&](uint32_t& index, uint64_t* fence) {
+        return call_hle("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
+                        {reinterpret_cast<uint64_t>(&index), reinterpret_cast<uint64_t>(fence), dec});
+    };
+    auto reached = [](uint64_t* fence) {
+        return call_hle("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {reinterpret_cast<uint64_t>(fence)});
+    };
+    uint64_t generation = 0;
+    for (int play = 0; play < 2; ++play) {
+        // Flush first with both buffers waiting, then with one filled and the other still waiting.
+        call_hle("_ZN2nn5codec15FlushAv1DecoderEPNS0_14Av1DecoderTypeE", {dec});
+        uint32_t a = ~0u, b = ~0u, extra = ~0u;
+        uint64_t fa[2]{}, fb[2]{};
+        CHECK_EQ(acquire(a, fa), 0ull);
+        CHECK_EQ(acquire(b, fb), 0ull);
+        CHECK(a != b && a < 2 && b < 2);
+        CHECK_EQ(acquire(extra, nullptr), 0x6fu | (3604u << 9));
+        CHECK((fa[1] >> 32) > generation);
+        generation = fa[1] >> 32;
+        CHECK(!reached(fa) && !reached(fb));
+        CHECK_EQ(call_hle("_ZN2nn5codec27SubmitAv1DecoderInputBufferEPNS0_14Av1DecoderTypeEPKvmNS_8TimeSpanEb",
+                          {dec, 0, 0, 0, 1}), 0ull);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!reached(fa) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(reached(fa));
+        CHECK(!reached(fb));
+        uint16_t w = 1, h = 1;
+        uint8_t eos = 0;
+        CHECK_EQ(call_hle("_ZN2nn5codec35GetAv1DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS0_14Av1DecoderTypeEj",
+                          {reinterpret_cast<uint64_t>(&w), reinterpret_cast<uint64_t>(&h), 0, 0, 0,
+                           reinterpret_cast<uint64_t>(&eos), dec, a}), 0ull);
+        CHECK(w == 0 && h == 0 && eos == 1);
+    }
+    call_hle("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {dec});
+    call_hle("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {images});
+    game::set_current(saved);
 }
 
 NXTEST(av1_delayed_frames_drain_on_eos) {
