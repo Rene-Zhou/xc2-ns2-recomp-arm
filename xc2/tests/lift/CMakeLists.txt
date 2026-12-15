@@ -74,6 +74,7 @@ add_test(NAME guest_volumes COMMAND nxrt_service_tests svc_fs_volume)
 set_tests_properties(guest_volumes PROPERTIES TIMEOUT 30)
 
 if(NXRT_BUILD_MEDIA)
+    target_compile_definitions(nxrt_media PRIVATE NXRT_MEDIA_TEST_EVENTS=1)
     add_executable(xc2_media_codec_tests "${runtime_tests}/test_main.cpp" "${runtime_tests}/test_media_vcodec.cpp")
     target_link_libraries(xc2_media_codec_tests PRIVATE nxrt_media)
     add_test(NAME media_vcodec COMMAND xc2_media_codec_tests media_vcodec)

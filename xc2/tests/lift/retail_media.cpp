@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <initializer_list>
 #include <thread>
 #include <vector>
@@ -38,6 +39,10 @@ uint64_t call(const char* symbol, std::initializer_list<uint64_t> args, uint64_t
 }
 
 void video() {
+    static std::function<void(uint64_t)> on_signal;
+    nxrt::hle_register("_ZN2nn2os11SignalEventEPNS0_9EventTypeE", [](Ctx* c) {
+        if (on_signal) on_signal(c->x[0]);
+    });
     // ffmpeg -f lavfi -i color=c=red:s=48x16 -frames:v 1 -pix_fmt yuv420p
     //        -c:v libaom-av1 -cpu-used 8 -crf 0 -b:v 0 -f obu red.obu
     constexpr uint8_t packet[] = {
@@ -56,20 +61,34 @@ void video() {
                  {address(dec), 0, address(pool), 0}) == 0, "register pool image");
     require(call("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)}) == 0, "AV1 start");
     const char* submit = "_ZN2nn5codec27SubmitAv1DecoderInputBufferEPmPNS0_14Av1DecoderTypeEPKvmNS_8TimeSpanEb";
-    require(call(submit, {address(&submitted), address(dec), address(packet), sizeof(packet), 42000, 0}) == 0, "AV1 packet");
-    require(call(submit, {address(&submitted), address(dec), 0, 0, 42000, 1}) == 0, "AV1 drain");
+    auto send = [&](uint64_t pts) {
+        require(call(submit, {address(&submitted), address(dec), address(packet), sizeof(packet), pts, 0}) == 0, "AV1 packet");
+    };
+    auto drain = [&] {
+        require(call(submit, {address(&submitted), address(dec), 0, 0, 0, 1}) == 0, "AV1 drain");
+    };
     uint32_t index = ~0u;
-    require(call("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
-                 {address(&index), address(fence), address(dec)}) == 0 && index == 0, "acquire picture");
-    uint16_t w = 0, h = 0;
-    int64_t pts = -1;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (call("_ZN2nn5codec35GetAv1DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS0_14Av1DecoderTypeEj",
-                {address(&w), address(&h), 0, 0, address(&pts), 0, address(dec), index})) {
-        require(std::chrono::steady_clock::now() < deadline, "timed out waiting for decoded picture");
-        std::this_thread::yield();
-    }
-    require(w == width && h == height && pts == 42000, "AV1 dimensions and timestamp");
+    auto acquire = [&] {
+        require(call("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
+                     {address(&index), address(fence), address(dec)}) == 0 && index == 0, "acquire picture");
+    };
+    auto receive = [&](int64_t expected_pts, bool end) {
+        acquire();
+        uint16_t w = 0, h = 0;
+        uint8_t eos = 0;
+        int64_t pts = -1;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (call("_ZN2nn5codec35GetAv1DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS0_14Av1DecoderTypeEj",
+                    {address(&w), address(&h), 0, 0, address(&pts), address(&eos), address(dec), index})) {
+            require(std::chrono::steady_clock::now() < deadline, "timed out waiting for decoder output");
+            std::this_thread::yield();
+        }
+        require(eos == end && pts == expected_pts, "AV1 timestamp and end flag");
+        require(end ? w == 0 && h == 0 : w == width && h == height, "AV1 dimensions");
+    };
+    send(42000);
+    drain();
+    receive(42000, false);
     std::array<uint8_t, width * height> y{};
     std::array<uint8_t, width * height / 2> uv{};
     uint64_t stack[] = {y.size(), address(uv.data()), width, uv.size()};
@@ -78,6 +97,63 @@ void video() {
     require(std::all_of(y.begin(), y.end(), [](uint8_t luma) { return luma == 81; }), "NV12 luma");
     for (size_t i = 0; i < uv.size(); i += 2)
         require(uv[i] == 90 && uv[i + 1] == 240, "NV12 chroma interleave");
+
+    auto restart = [&] {
+        require(call("_ZN2nn5codec14StopAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)}) == 0, "AV1 stop");
+        require(call("_ZN2nn5codec15FlushAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)}) == 0, "AV1 flush");
+        require(!call("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {address(fence)}), "stale picture after flush");
+        require(call("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)}) == 0, "AV1 restart");
+    };
+    // Skip without releasing the only picture. The first stream has an undelivered
+    // end, and the second has more real packets than the worker can decode ahead.
+    restart();
+    const auto before = nxrt::media::video_codec_stats();
+    for (unsigned i = 0; i < 64; ++i) send(50000 + i);
+    drain();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (nxrt::media::video_codec_stats().frames_decoded < before.frames_decoded + 2) {
+        require(std::chrono::steady_clock::now() < deadline, "worker did not decode ahead");
+        std::this_thread::yield();
+    }
+    receive(50000, false);
+    restart();
+    send(91000);
+    drain();
+    receive(91000, false);
+    call("_ZN2nn5codec29ReleaseAv1DecoderOutputBufferEPNS0_14Av1DecoderTypeEjNS_2gs16NativeSyncHandleE",
+         {address(dec), index, 0, 0});
+    receive(0, true);
+    require(nxrt::media::video_codec_stats().decode_errors == before.decode_errors, "AV1 decode error during replay");
+
+    // The next fence completes inside the guest's first SignalEvent, after the
+    // drain has scanned this decoder. A trailing store(0) would lose that wakeup.
+    alignas(16) uint8_t event[128]{};
+    call("_ZN2nn6syncpt3sdk20CreateSyncPointEventEPNS1_18SyncPointEventTypeE", {address(event)});
+    auto arm_and_finish = [&] {
+        restart();
+        acquire();
+        call("_ZN2nn6syncpt3sdk21RequestSyncPointEventEPNS1_18SyncPointEventTypeERKNS1_15SyncPointHandleE",
+             {address(event), address(fence)});
+        drain();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!call("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {address(fence)})) {
+            require(std::chrono::steady_clock::now() < until, "EOS fence never reached");
+            std::this_thread::yield();
+        }
+    };
+    int signals = 0;
+    on_signal = [&](uint64_t evt) {
+        require(evt == address(event), "wrong fence event");
+        if (++signals == 1) arm_and_finish();
+    };
+    arm_and_finish();
+    Ctx ctx{};
+    nxrt::media::media_drain_signals(&ctx);
+    require(signals == 1, "first fence signal");
+    nxrt::media::media_drain_signals(&ctx);
+    require(signals == 2, "fence wakeup lost during drain");
+    on_signal = {};
+    call("_ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE", {address(event)});
     call("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {address(dec)});
     call("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {address(pool)});
 }
