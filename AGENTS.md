@@ -17,6 +17,18 @@ See [docs/ARM64.md](docs/ARM64.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 3. **Single game instance managed by the operator.** `xc2-play` / `xc2_setup.py` share an advisory instance lock (`setup/prepare-cache.lock`). Automation must not forcibly kill or restart a running operator session.
 4. **Out-of-tree builds and clean root layout.** Keep all build directories, virtualenvs, downloads, and temporary test artifacts outside the repository checkout (e.g. `mktemp -d` or external paths). `python3 tools/ci/check_invariants.py` enforces a fixed set of top-level directories and files.
 5. **Never push upstream or leak local paths.** Only push to `origin` when requested; never push to upstream `weile10000`. Keep personal/absolute machine paths out of tracked files, commit messages, and PR descriptions.
+6. **Target Linux Arm64 in general, not one test device.** The AYN Odin 3 (Adreno 830, Mesa Turnip, Gamescope, 118.7 Hz panel) is currently the only Linux Arm64 test device. Use it for measurement, but do not design for it.
+   - **Gate behavior on capabilities.** Base runtime decisions on Vulkan extensions and features, the pool memory model (host import or staged), and measured runtime properties, not on vendor, device or driver IDs. An ID check is acceptable only to work around a known driver bug or to set a measured performance default. In either case, document it in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and make it overridable through config.
+   - **Keep defaults safe on unknown hardware.** That means:
+     - tile-based and immediate-mode GPUs
+     - other Mesa and vendor drivers, such as Turnip, PanVK/Panfrost, proprietary Mali, NVIDIA Tegra, and lavapipe
+     - other compositors, such as Gamescope, other Wayland compositors, and X11
+     - any panel refresh rate, resolution, or orientation
+
+     A new optimization that has been measured on only one device ships either off by default or limited to that measured configuration. In both cases it needs a config key, so other devices can opt in after validation.
+   - **Never trade correctness for device tuning.** Game time must stay real time, and audio and video must stay in sync. Do not change game speed or the guest vsync rate to fit a display's refresh rate. Prefer matching the display refresh rate to the content, VRR, or present timing.
+   - **Keep device constants out of runtime code.** No device-specific constants in runtime code paths. Benchmark and setup tooling may default to the test device's paths and environment, but every such default must be overridable.
+   - **Label device-specific results.** In reports, docs and PRs, state which device a measurement comes from and which behavior has not been tested on other hardware.
 
 ## Repository layout
 
