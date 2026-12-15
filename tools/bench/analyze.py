@@ -36,8 +36,16 @@ def read_run(path):
                 break
         else:
             raise ValueError(f"{path}: no frame CSV time origin")
+    result_path = path / "result.json"
+    result = json.loads(result_path.read_text()) if result_path.exists() else {}
+    origin = result.get("mono_log_origin")
     with (path / "frame.csv").open() as data:
-        times = [offset + float(row["end_ms"]) / 1000 for row in csv.DictReader(data)]
+        ends = [float(row["end_ms"]) / 1000 for row in csv.DictReader(data)]
+    # The marker is emitted after the first present returns. Legacy captures
+    # lack the log clock anchor, so preserve their original window convention.
+    if origin is not None and ends:
+        offset -= ends[0]
+    times = [offset + end for end in ends]
     draws = []
     if (path / "soak.jsonl").exists():
         with (path / "soak.jsonl").open() as data:
@@ -52,9 +60,15 @@ def read_run(path):
                 if row["drm_ns"]:
                     values = {k: float(v) for k, v in row.items()
                               if k.endswith((".cur_freq", ".temp")) and v}
-                    samples.append((float(row["seconds"]), int(row["drm_ns"]), values))
+                    if "monotonic_s" in row:
+                        if origin is None:
+                            raise ValueError(f"{path}: missing monotonic log origin")
+                        seconds = float(row["monotonic_s"]) - origin
+                    else:
+                        seconds = float(row["seconds"])
+                    samples.append((seconds, int(row["drm_ns"]), values))
     elif (path / "render-hw.jsonl").exists():
-        start = json.loads((path / "result.json").read_text())["mono_start"]
+        start = origin if origin is not None else result["mono_start"]
         with (path / "render-hw.jsonl").open() as data:
             for line in data:
                 row = json.loads(line)

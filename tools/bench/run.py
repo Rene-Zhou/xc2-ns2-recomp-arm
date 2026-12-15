@@ -42,24 +42,52 @@ def sensors(root=Path("/sys/class")):
     return paths
 
 
+def wait_for_log(child, path, start, deadline):
+    # log.cpp sets g_t0 immediately before opening the fresh boot.log. File
+    # creation precedes buffered output, which may take many lines to flush.
+    lower = start
+    while child.poll() is None:
+        before = time.monotonic()
+        if path.exists():
+            upper = time.monotonic()
+            return (lower + upper) / 2, upper - lower
+        if before >= deadline:
+            break
+        lower = before
+        time.sleep(0.001)
+    return None, None
+
+
+def acquire_lock(lock):
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            print("waiting for install lock", flush=True)
+            time.sleep(5)
+
+
 def measure(command, env, out, timeout, sample, lock):
     paths = sensors() if sample else {}
     with (out / "console.log").open("w") as log, (out / "samples.csv").open("w", newline="") as data:
         writer = csv.writer(data)
-        writer.writerow(["seconds", "drm_ns", *paths])
+        writer.writerow(["seconds", "monotonic_s", "drm_ns", *paths])
         start = time.monotonic()
         # Inherit the lock so an interrupted runner cannot leave an unlocked game.
         child = subprocess.Popen(command, cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT,
                                  pass_fds=(lock.fileno(),))
-        tick = start
+        origin = span = None
         reason = "interrupted"
         try:
+            origin, span = wait_for_log(child, out / "boot.log", start, start + timeout)
+            tick = time.monotonic()
             while child.poll() is None:
                 now = time.monotonic()
                 if now >= start + timeout:
                     reason = "timeout"
                     break
-                writer.writerow([now - start, gpu_ns(child.pid), *(read(p) for p in paths.values())])
+                writer.writerow([now - start, now, gpu_ns(child.pid), *(read(p) for p in paths.values())])
                 data.flush()
                 tick += 1
                 try:
@@ -77,6 +105,7 @@ def measure(command, env, out, timeout, sample, lock):
                     child.kill()
                     child.wait()
             result = dict(rc=child.returncode, stop=reason, mono_start=start,
+                          mono_log_origin=origin, log_poll_span_s=span,
                           elapsed=time.monotonic() - start)
             (out / "result.json").write_text(json.dumps(result, indent=2))
         if reason != "exit" or child.returncode:
@@ -151,25 +180,28 @@ def main():
         parser.error("cooldown must be nonnegative")
     if args.runs < 1 or not 0 < args.seconds < args.timeout or args.a == args.b:
         parser.error("use distinct labels, positive runs and 0 < seconds < timeout")
-    arms = []
-    for label, binary, settings in ((args.a, args.a_bin, args.a_env), (args.b, args.b_bin, args.b_env)):
+    arms = {}
+    for side, label, binary, settings in (("A", args.a, args.a_bin, args.a_env),
+                                          ("B", args.b, args.b_bin, args.b_env)):
         binary = (binary or args.install / "xc2_boot").resolve(strict=True)
         overrides = dict(item.split("=", 1) for item in args.env + settings)
-        arms.append((label, binary, overrides))
+        arms[side] = (label, binary, overrides)
     events = [e.strip() for e in args.route.read_text().strip().split(",") if e.strip()]
     events = [e for e in events if not e.startswith("QUIT") and
               float(e.split("@")[1].split("+")[0]) < args.seconds - 0.5]
     args.events = ",".join(events + [f"QUIT@{args.seconds}"])
     output = args.out.resolve()
     output.mkdir(parents=True)
+    args.order = ["BA" if i % 2 else "AB" for i in range(args.runs)]
     (output / "experiment.json").write_text(json.dumps(vars(args), default=str, indent=2))
-    for i in range(args.runs):
-        for side, (label, binary, overrides) in zip("AB", arms):
+    for i, order in enumerate(args.order):
+        for position, side in enumerate(order):
+            label, binary, overrides = arms[side]
             out = output / f"{side}-{i+1:03}"
-            if i or side == "B":
+            if i or position:
                 time.sleep(args.cooldown)
             with (args.install / "setup/prepare-cache.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                acquire_lock(lock)
                 if subprocess.run(["pgrep", "-x", "xc2_boot"], stdout=subprocess.DEVNULL).returncode != 1:
                     raise SystemExit("Cannot confirm xc2_boot is idle")
                 print(out, label, flush=True)

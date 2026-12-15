@@ -70,7 +70,10 @@ Include your platform (`macOS` + Apple Silicon chip or Linux distro + GPU driver
 
 ## Compare Linux Arm64 frame pacing
 
-Run from the checkout inside the device container with the game closed. The runner expects a prepared
+The defaults target the AYN Odin 3 in the xc2-dev container under Gamescope at 118.7 Hz.
+The runner sets `DISPLAY=:0`, `WAYLAND_DISPLAY=gamescope-0`, `XDG_RUNTIME_DIR=/run/user/<uid>`
+and `SDL_VIDEO_DRIVER=wayland`. Override these with `--env` on other systems.
+Run from the checkout with the game closed. The runner expects a prepared
 `~/xc2-dev/install`, a comma-separated `XC2_PRESS` route and pipeline seeds (`keys.bin`, `cache.bin`)
 under `~/xc2-dev/build/retail-runs/turnip-cache`. Use `--install`, `--route` and `--pipeline` to change
 these paths. Choose a fresh output directory outside the checkout.
@@ -84,15 +87,25 @@ python3 tools/bench/analyze.py "$out" --refresh 118.7 --target 60 \
   --window whole --window title:12:26 --window flyover:66:96 --window Goldmouth:212:222
 ```
 
-The runner alternates A and B under the install lock. Omit both binary flags to compare the installed
+The runner reverses each successive pair (AB, BA, AB for three runs per arm) and records the order
+in `experiment.json`. It releases the install lock during cooldowns and reports waits every five seconds. Omit both binary flags to compare the installed
 binary with different settings. Repeat `--env KEY=VALUE` for shared settings or use `--a-env` and
 `--b-env` for individual overrides. The default timeout is 120 seconds with scripted quit at 115.
 The default cooldown between runs is 25 seconds. Each run copies saves and caches privately. Use `--mesa DIR` to seed each Mesa cache from the same
 `mesa_shader_cache` directory. Keep the output private.
 
+New captures store absolute Linux `CLOCK_MONOTONIC` seconds in `samples.csv`. The runner estimates
+the logger origin from the midpoint of the interval in which `boot.log` appeared, polling every 1 ms.
+`result.json` records the estimate (`mono_log_origin`) and actual interval width (`log_poll_span_s`).
+The analyzer places the first present return at the frame CSV log marker and subtracts the first
+`end_ms` to recover frame zero. Allow half the polling interval plus the unmeasured delays from
+logger initialization to file creation and from first present return to the marker.
+
 For existing Batch 5 directories, replace the experiment argument with
 `--arm old DIR1 DIR2 --arm new DIR3 DIR4 --out "$out"`. The analyzer reads the frame CSV time
 origin from each boot log and uses the earlier DRM samples in `render-hw.jsonl` when available.
+Legacy captures without a log anchor retain launch-relative samples. Their unknown startup offset
+can shift GPU and sensor data across window boundaries. Prefer windows of at least 10 seconds.
 
 Read `summary.md` or `summary.csv` for median and range of run FPS and pooled present-return intervals
 (nearest-rank percentiles). A hit is within half a refresh period of the target interval. A stutter
