@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Log acquire and present calls over one second with swapchain state and add an optional one-shot Linux thread dump.
+
 - 2026-12-15: Make retirement preparation opt-in, validate snapshots copied outside the queue lock and allow independent control of the shadow chunk reserve.
 
 - 2026-12-15: Extend staged uniform uploads before merging adjacent or overlapping ranges, including mirror fallback.

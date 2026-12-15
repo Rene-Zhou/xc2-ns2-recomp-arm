@@ -10,6 +10,14 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#ifdef __linux__
+#include <cerrno>
+#include <condition_variable>
+#include <mutex>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
@@ -27,6 +35,61 @@
 namespace nxrt::gfx {
 namespace {
 constexpr const char* kTag = "gfx";
+
+#ifdef __linux__
+// Diagnostic only. Never take the renderer or queue locks from the observer.
+struct PresentWatchdog {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopping = false;
+    uint64_t completions = 0;
+    std::thread worker;
+
+    explicit PresentWatchdog(int64_t seconds) : worker([this, seconds] {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            const auto seen = completions;
+            if (!changed.wait_for(lock, std::chrono::seconds(seconds),
+                                  [&] { return stopping || completions != seen; })) break;
+            if (stopping) return;
+        }
+        const auto count = completions;
+        lock.unlock();
+        NXLOG_W(kTag, "No present completed in %lld s after %llu presents. Dumping threads once to stderr",
+                static_cast<long long>(seconds), static_cast<unsigned long long>(count));
+        // Pass the process ID as data. Bound debugger time even during shutdown.
+        const auto pid = std::to_string(getpid());
+        const char* args[] = {"timeout", "-k", "1", "8", "sh", "-c",
+            R"(if command -v eu-stack >/dev/null; then eu-stack -p "$1" >&2 && exit 0; fi
+               if command -v gdb >/dev/null; then gdb -nx -batch -p "$1" -ex "thread apply all bt" >&2 && exit 0; fi
+               for t in /proc/"$1"/task/*; do echo "$t"; cat "$t/comm" "$t/stack" "$t/wchan"; echo; done >&2)",
+            "present-watchdog", pid.c_str(), nullptr};
+        pid_t child;
+        int rc = posix_spawnp(&child, args[0], nullptr, nullptr, const_cast<char**>(args), environ);
+        if (!rc) {
+            int status = 0;
+            pid_t result;
+            do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+            rc = result < 0 ? errno : status;
+        }
+        if (rc) NXLOG_W(kTag, "Thread dump failed (status %d)", rc);
+    }) {}
+
+    void completed() {
+        std::lock_guard lock(mutex);
+        ++completions;
+        changed.notify_one();
+    }
+    ~PresentWatchdog() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+            changed.notify_one();
+        }
+        worker.join();
+    }
+};
+#endif
 
 struct ImageState {   // a barrier helper description
     VkImageLayout layout;
@@ -191,6 +254,20 @@ struct Renderer::Impl {
     std::vector<Slot> slots;
     uint32_t cur_slot = 0, cur_image = 0;
     uint64_t frame_number = 0;
+#ifdef __linux__
+    std::unique_ptr<PresentWatchdog> watchdog;
+#endif
+
+    void log_wsi_delay(const char* call, std::chrono::steady_clock::time_point start, VkResult result) const {
+        using namespace std::chrono;
+        const auto end = steady_clock::now();
+        if (end - start <= seconds(1)) return;
+        NXLOG_W(kTag, "%s blocked %.3f ms, monotonic %.6f..%.6f s frame %llu swapchain %p %ux%u images %zu "
+                "mode %s slot %u dirty %d result %d", call, duration<double, std::milli>(end - start).count(),
+                duration<double>(start.time_since_epoch()).count(), duration<double>(end.time_since_epoch()).count(),
+                static_cast<unsigned long long>(frame_number), reinterpret_cast<void*>(swapchain), extent.width,
+                extent.height, targets.size(), present_mode_name(active), cur_slot, dirty, static_cast<int>(result));
+    }
     bool in_frame = false;
     FrameInfo info;
 
@@ -689,6 +766,11 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
         if (error) *error = "could not create the swapchain";
         return nullptr;
     }
+#ifdef __linux__
+    const auto seconds = config_get_int("nvn", "present_watchdog_s", 0);
+    if (!s.headless && seconds > 0)
+        s.watchdog = std::make_unique<PresentWatchdog>(std::min<int64_t>(seconds, 86400));
+#endif
     s.last_px_w = pw;
     s.last_px_h = ph;
     return r;
@@ -755,7 +837,9 @@ bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
         VkResult r = VK_TIMEOUT;
         for (;;) {
             if (s.dev->device_lost()) { s.st.skipped++; return false; }
+            const auto acquire_start = std::chrono::steady_clock::now();
             r = vkAcquireNextImageKHR(s.vk(), s.swapchain, before_wait ? 0 : 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
+            s.log_wsi_delay("vkAcquireNextImageKHR", acquire_start, r);
             if (before_wait && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
                 before_wait();
                 before_wait = nullptr;
@@ -977,7 +1061,12 @@ void Renderer::end_frame(SubmitPrefix* prefix, void (*prepare_depth)(FrameInfo&)
                 pid.pPresentIds = &present_id;
                 pi.pNext = &pid;
             }
+            const auto present_start = std::chrono::steady_clock::now();
             const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
+            s.log_wsi_delay("vkQueuePresentKHR", present_start, pr);
+#ifdef __linux__
+            if (s.watchdog && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) s.watchdog->completed();
+#endif
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
