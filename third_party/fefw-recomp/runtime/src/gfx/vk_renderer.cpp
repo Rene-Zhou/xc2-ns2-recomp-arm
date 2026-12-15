@@ -13,8 +13,10 @@
 #ifdef __linux__
 #include <cerrno>
 #include <condition_variable>
+#include <cstdio>
 #include <mutex>
 #include <spawn.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -41,30 +43,50 @@ constexpr const char* kTag = "gfx";
 struct PresentWatchdog {
     std::mutex mutex;
     std::condition_variable changed;
-    bool stopping = false;
+    bool stopping = false, dumping = false;
     uint64_t completions = 0;
     std::thread worker;
 
     explicit PresentWatchdog(int64_t seconds) : worker([this, seconds] {
         std::unique_lock lock(mutex);
-        for (;;) {
+        changed.wait(lock, [&] { return stopping || completions; });
+        while (!stopping) {
             const auto seen = completions;
-            if (!changed.wait_for(lock, std::chrono::seconds(seconds),
-                                  [&] { return stopping || completions != seen; })) break;
-            if (stopping) return;
+            if (changed.wait_for(lock, std::chrono::seconds(seconds),
+                                 [&] { return stopping || completions != seen; })) continue;
+            dumping = true;
+            lock.unlock();
+            // Shutdown can detach us from here on. Use no renderer or logger state.
+            dump(seconds, seen);
+            return;
         }
-        const auto count = completions;
-        lock.unlock();
-        NXLOG_W(kTag, "No present completed in %lld s after %llu presents. Dumping threads once to stderr",
-                static_cast<long long>(seconds), static_cast<unsigned long long>(count));
-        // Pass the process ID as data. Bound debugger time even during shutdown.
+    }) {}
+
+    static void dump(int64_t seconds, uint64_t count) {
+        std::fprintf(stderr, "No present completed in %lld s after %llu presents. Dumping threads once to stderr\n",
+                     static_cast<long long>(seconds), static_cast<unsigned long long>(count));
+        // Inside xc2-dev the unwinder is on the host. Put the timeout next to
+        // eu-stack so a stopped target cannot prevent the shell from resuming it.
         const auto pid = std::to_string(getpid());
-        const char* args[] = {"timeout", "-k", "1", "8", "sh", "-c",
-            R"(if command -v eu-stack >/dev/null; then eu-stack -p "$1" >&2 && exit 0; fi
-               if command -v gdb >/dev/null; then gdb -nx -batch -p "$1" -ex "thread apply all bt" >&2 && exit 0; fi
-               for t in /proc/"$1"/task/*; do echo "$t"; cat "$t/comm" "$t/stack" "$t/wchan"; echo; done >&2)",
+        const char* args[] = {"sh", "-c",
+            R"(rc=1
+               if command -v eu-stack >/dev/null; then
+                   timeout -k 1 8 eu-stack -p "$1" >&2
+                   rc=$?
+               elif command -v distrobox-host-exec >/dev/null; then
+                   timeout -k 1 12 distrobox-host-exec timeout -k 1 8 eu-stack -p "$1" >&2
+                   rc=$?
+               fi
+               kill -CONT "$1" 2>/dev/null
+               if [ "$rc" -ne 0 ]; then
+                   for t in /proc/"$1"/task/*; do
+                       echo "$t"; cat "$t/comm" "$t/stack" "$t/wchan" 2>/dev/null; echo
+                   done >&2
+               fi)",
             "present-watchdog", pid.c_str(), nullptr};
         pid_t child;
+        // Yama scope 1 otherwise denies a descendant debugger attaching to us.
+        const bool allowed = prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) == 0;
         int rc = posix_spawnp(&child, args[0], nullptr, nullptr, const_cast<char**>(args), environ);
         if (!rc) {
             int status = 0;
@@ -72,17 +94,29 @@ struct PresentWatchdog {
             do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
             rc = result < 0 ? errno : status;
         }
-        if (rc) NXLOG_W(kTag, "Thread dump failed (status %d)", rc);
-    }) {}
+        if (allowed) prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+        if (rc) std::fprintf(stderr, "Thread dump failed (status %d)\n", rc);
+    }
 
     void completed() {
-        std::lock_guard lock(mutex);
-        ++completions;
-        changed.notify_one();
+        bool first;
+        {
+            std::lock_guard lock(mutex);
+            first = ++completions == 1;
+            changed.notify_one();
+        }
+        if (first) {
+            const auto stall = config_get_int("nvn", "test_present_stall_s", 0);
+            if (stall > 0) std::this_thread::sleep_for(std::chrono::seconds(std::min<int64_t>(stall, 120)));
+        }
     }
     ~PresentWatchdog() {
         {
             std::lock_guard lock(mutex);
+            if (dumping) {
+                worker.detach();
+                return;
+            }
             stopping = true;
             changed.notify_one();
         }
@@ -258,10 +292,13 @@ struct Renderer::Impl {
     std::unique_ptr<PresentWatchdog> watchdog;
 #endif
 
-    void log_wsi_delay(const char* call, std::chrono::steady_clock::time_point start, VkResult result) const {
+    std::chrono::steady_clock::time_point last_acquire_warn{}, last_present_warn{};
+    void log_wsi_delay(std::chrono::steady_clock::time_point& last_warn, const char* call,
+                       std::chrono::steady_clock::time_point start, VkResult result) const {
         using namespace std::chrono;
         const auto end = steady_clock::now();
-        if (end - start <= seconds(1)) return;
+        if (end - start <= seconds(1) || (last_warn != steady_clock::time_point{} && end - last_warn < seconds(2))) return;
+        last_warn = end;
         NXLOG_W(kTag, "%s blocked %.3f ms, monotonic %.6f..%.6f s frame %llu swapchain %p %ux%u images %zu "
                 "mode %s slot %u dirty %d result %d", call, duration<double, std::milli>(end - start).count(),
                 duration<double>(start.time_since_epoch()).count(), duration<double>(end.time_since_epoch()).count(),
@@ -839,7 +876,7 @@ bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
             if (s.dev->device_lost()) { s.st.skipped++; return false; }
             const auto acquire_start = std::chrono::steady_clock::now();
             r = vkAcquireNextImageKHR(s.vk(), s.swapchain, before_wait ? 0 : 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
-            s.log_wsi_delay("vkAcquireNextImageKHR", acquire_start, r);
+            s.log_wsi_delay(s.last_acquire_warn, "vkAcquireNextImageKHR", acquire_start, r);
             if (before_wait && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
                 before_wait();
                 before_wait = nullptr;
@@ -1063,7 +1100,7 @@ void Renderer::end_frame(SubmitPrefix* prefix, void (*prepare_depth)(FrameInfo&)
             }
             const auto present_start = std::chrono::steady_clock::now();
             const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
-            s.log_wsi_delay("vkQueuePresentKHR", present_start, pr);
+            s.log_wsi_delay(s.last_present_warn, "vkQueuePresentKHR", present_start, pr);
 #ifdef __linux__
             if (s.watchdog && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) s.watchdog->completed();
 #endif

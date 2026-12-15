@@ -7918,7 +7918,10 @@ void prepare_list(const CmdList& list, int depth, PreparedLists& plan, bool& inl
             const auto& bind = r.payload<P_BindBuffers>();
             if (bind.kind == kBufVertex || bind.kind == kBufUniform) {
                 const auto* ranges = reinterpret_cast<const NVNbufferRange*>(r.blob<P_BindBuffers>());
-                for (uint32_t i = 0; i < bind.count; ++i) input(ranges[i].address, ranges[i].size);
+                for (uint32_t i = 0; i < bind.count; ++i) {
+                    const uint64_t size = ranges[i].size;
+                    input(ranges[i].address, bind.kind == kBufUniform ? std::max(size, uniform_binding_bytes(size)) : size);
+                }
             }
         }
         if (r.op() == Op::CallCommands) {
@@ -8923,16 +8926,15 @@ void replay_begin_submit(Frame& f) {
     }
 }
 
-// This runs with queue order fixed. The previous writer is the only producer
-// that can precede us. Private fixed mappings cannot share an aliased heap
-// backing. Holes, possible overlaps and entries beyond the byte budget keep
-// their ordinary render-thread capture.
 void discard_prepared_sources(PreparedLists& plan) { plan.bytes.reset(); }
 
-void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs) {
+// Queue order may change during this copy. The submitter rechecks the writer
+// epoch and queue depth before publishing the snapshot. Aliases and queued
+// jobs require replay-time validation even if the order stayed unchanged.
+size_t capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs) {
 #ifndef _WIN32
     constexpr size_t limit = 2u << 20;
-    if (out_any() || plan.inputs.empty()) return;
+    if (out_any() || plan.inputs.empty()) return 0;
     try {
         std::sort(plan.inputs.begin(), plan.inputs.end(), [](auto a, auto b) { return a.begin < b.begin; });
         size_t n = 0;
@@ -8948,7 +8950,7 @@ void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64
             const size_t size = r.end - r.begin;
             if (size <= limit - capacity) capacity += size;
         }
-        if (!capacity) return;
+        if (!capacity) return 0;
         auto bytes = std::make_unique_for_overwrite<uint8_t[]>(capacity);
         n = 0;
         size_t used = 0;
@@ -8964,13 +8966,12 @@ void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64
         }
         plan.inputs.resize(n);
         if (used) plan.bytes = std::move(bytes);
-#ifdef NXRT_NVN_CAPTURE_COUNTERS
-        counters().prepared_input_bytes.fetch_add(used, std::memory_order_relaxed);
-#endif
+        return used;
     } catch (const std::bad_alloc&) {
         plan.bytes.reset();
     }
 #endif
+    return 0;
 }
 
 const uint8_t* prepared_source(const PreparedLists& plan, uint64_t addr, size_t size) {

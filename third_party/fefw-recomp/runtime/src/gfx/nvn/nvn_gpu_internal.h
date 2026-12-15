@@ -48,7 +48,7 @@ struct Counters {
     std::atomic<uint64_t> whole_pipeline_draws_deferred{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
-    std::atomic<uint64_t> prepared_lists{0}, prepared_input_bytes{0}, reused_input_bytes{0}, prefetched_chunks{0};
+    std::atomic<uint64_t> prepared_lists{0}, prepared_input_bytes{0}, discarded_input_bytes{0}, reused_input_bytes{0}, prefetched_chunks{0};
     std::atomic<uint64_t> staged_snapshots{0}, staged_budget_waits{0}, staged_prefixes{0}, staged_async_writers{0};
     std::atomic<uint64_t> unreported_occlusion_resets{0};
 };
@@ -410,7 +410,9 @@ TexStats tex_stats();
 // order (state persists across lists and submissions), end_submit ends the open render pass and emits the closing barrier.
 void replay_begin_submit(Frame& f);
 void discard_prepared_sources(PreparedLists& plan);
-void capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs);
+// Available only in capture-counter builds. Install before starting the submitter.
+extern std::function<void()> after_capture_for_test;
+size_t capture_prepared_sources(PreparedLists& plan, uint64_t writer_begin, uint64_t writer_end, bool queued_jobs);
 const uint8_t* prepared_source(const PreparedLists& plan, uint64_t addr, size_t size);
 std::shared_ptr<PreparedLists> prepare_lists(const std::vector<Ref<CmdList>>& lists, bool& inline_only);
 void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists, const PreparedLists* prepared = nullptr);

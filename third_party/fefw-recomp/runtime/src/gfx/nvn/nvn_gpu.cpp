@@ -1415,6 +1415,10 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
     g->ctr.submits.fetch_add(1);
 }
 
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+std::function<void()> after_capture_for_test;
+#endif
+
 enum class SubmitWait { None, Captured, Recorded, Complete };
 
 uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::unique_lock<std::mutex> capture_order = {},
@@ -1435,12 +1439,19 @@ uint64_t queue_submit(std::function<void(Frame&)> record, SubmitWait wait, std::
             const auto begin = g->writer_begin, end = g->writer_end;
             const auto queued = g->queue.size();
             lk.unlock();
-            capture_prepared_sources(*prepared, begin, end, queued != 0);
+            [[maybe_unused]] const auto bytes = capture_prepared_sources(*prepared, begin, end, queued != 0);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+            if (after_capture_for_test) after_capture_for_test();
+#endif
             lk.lock();
             // The renderer cannot dequeue while retiring this serial. A different
             // depth therefore means a callback or present joined ahead of us.
-            if (epoch != g->retiring_serial || epoch != g->reserved.load() || queued != g->queue.size())
-                discard_prepared_sources(*prepared);
+            const bool stale = epoch != g->retiring_serial || epoch != g->reserved.load() || queued != g->queue.size();
+            if (stale) discard_prepared_sources(*prepared);
+#ifdef NXRT_NVN_CAPTURE_COUNTERS
+            auto& counter = stale ? g->ctr.discarded_input_bytes : g->ctr.prepared_input_bytes;
+            counter.fetch_add(bytes, std::memory_order_relaxed);
+#endif
         }
         serial = g->reserved.fetch_add(1) + 1;
         g->queue.push_back([record = std::move(record), serial, done, wait] {
@@ -1916,7 +1927,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
 const char* const kCounterGauges[] = {"nvn.cnt.draws", "nvn.cnt.passes", "nvn.cnt.pass_breaks", "nvn.cnt.dispatches", "nvn.cnt.clears", "nvn.cnt.copies",
                                       "nvn.cnt.submits", "nvn.cnt.descriptor_sets", "nvn.cnt.staged_snapshots", "nvn.cnt.staged_budget_waits",
 #ifdef NXRT_NVN_CAPTURE_COUNTERS
-                                      "nvn.cnt.prepared_lists", "nvn.cnt.prepared_input_bytes", "nvn.cnt.reused_input_bytes", "nvn.cnt.prefetched_chunks",
+                                      "nvn.cnt.prepared_lists", "nvn.cnt.prepared_input_bytes", "nvn.cnt.discarded_input_bytes", "nvn.cnt.reused_input_bytes", "nvn.cnt.prefetched_chunks",
 #endif
                                       "nvn.cnt.staged_prefixes", "nvn.cnt.staged_async_writers", "nvn.cnt.whole_pipeline_draws_deferred"};
 
@@ -1934,6 +1945,7 @@ void register_counter_gauges() {
 #ifdef NXRT_NVN_CAPTURE_COUNTERS
     reg("nvn.cnt.prepared_lists", &Counters::prepared_lists);
     reg("nvn.cnt.prepared_input_bytes", &Counters::prepared_input_bytes);
+    reg("nvn.cnt.discarded_input_bytes", &Counters::discarded_input_bytes);
     reg("nvn.cnt.reused_input_bytes", &Counters::reused_input_bytes);
     reg("nvn.cnt.prefetched_chunks", &Counters::prefetched_chunks);
 #endif

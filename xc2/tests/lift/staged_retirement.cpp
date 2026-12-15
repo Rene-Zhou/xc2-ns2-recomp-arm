@@ -153,11 +153,12 @@ void exercise(Observe observe) {
     mem::shutdown();
 }
 
-enum class CopyCase { Independent, Overlap, QueuedPresent, ChangedByPresent, DefaultPreparation, NoReserve };
+enum class CopyCase { Independent, Overlap, QueuedPresent, ChangedByPresent, DuringCapture, Uniform, DefaultPreparation, NoReserve };
 uint32_t* present_input = nullptr;
 void rewrite_present_input() { std::fill_n(present_input, 4, 0x33333333u); }
 
 void copy_during_retirement(CopyCase mode) {
+    const bool drop = mode == CopyCase::DuringCapture;
     const bool overlap = mode == CopyCase::Overlap;
     const bool prepare = mode != CopyCase::DefaultPreparation;
     const bool reserve = mode != CopyCase::NoReserve;
@@ -192,6 +193,10 @@ void copy_during_retirement(CopyCase mode) {
     api.nvnCommandBufferClearBuffer(c, overlap ? address + 8 : result.address, 4, 0xabcdef01u);
     const auto writer = api.nvnCommandBufferEndRecording(c);
     api.nvnCommandBufferBeginRecording(c);
+    // The copy lies inside the uniform. Preparation should merge both into
+    // one 112-byte range including the descriptor's 64-byte tail.
+    if (mode == CopyCase::Uniform)
+        api.nvnCommandBufferBindUniformBuffer(c, NVN_SHADER_STAGE_FRAGMENT, 0, address, 48);
     api.nvnCommandBufferCopyBufferToBuffer(c, address, result.address, 16, NVN_COPY_FLAGS_NONE);
     const auto copy = api.nvnCommandBufferEndRecording(c);
 
@@ -204,30 +209,39 @@ void copy_during_retirement(CopyCase mode) {
         if (!captured) gate.open();
         write.get();
         const auto old_tick = present_movie_tick.load();
+        if (drop) {
+            present_input = src;
+            present_movie_tick.store(rewrite_present_input);
+            gpu::after_capture_for_test = [&] { api.nvnQueuePresentTexture(app.queue.get(), app.window.get(), 0); };
+        }
         if (queued_present) {
             present_input = src;
             if (mode == CopyCase::ChangedByPresent) present_movie_tick.store(rewrite_present_input);
             api.nvnQueuePresentTexture(app.queue.get(), app.window.get(), 0);
         }
         auto& ctr = gpu::counters();
+        const auto discarded = ctr.discarded_input_bytes.load();
         const auto before = ctr.prepared_input_bytes.load();
         const auto used = ctr.reused_input_bytes.load();
         const auto serial = gpu::last_serial();
         auto copy_submit = std::async(std::launch::async, [&]{ api.nvnQueueSubmitCommands(app.queue.get(), 1, &copy); });
         // Serial assignment follows capture, including its disjointness check.
         CHECK(until([&]{ return gpu::last_serial() > serial; }));
-        CHECK_EQ(ctr.prepared_input_bytes.load() - before, !prepare || overlap ? 0u : 16u);
+        const auto expected = mode == CopyCase::Uniform ? 112u : 16u;
+        CHECK_EQ(ctr.prepared_input_bytes.load() - before, !prepare || drop || overlap ? 0u : expected);
+        CHECK_EQ(ctr.discarded_input_bytes.load() - discarded, drop ? 16u : 0u);
         if (mode == CopyCase::Independent) std::fill_n(src, 4, 0x22222222u);
         gate.open();
         copy_submit.get();
+        gpu::after_capture_for_test = {};
         app.finish();
         CHECK_EQ(ctr.prefetched_chunks.load() > taken, reserve);
         if (!reserve) CHECK_EQ(gpu::ready_shadow_chunks_for_test(), 0u);
-        CHECK_EQ(ctr.reused_input_bytes.load() - used, !prepare || overlap || mode == CopyCase::ChangedByPresent ? 0u : 16u);
+        CHECK_EQ(ctr.reused_input_bytes.load() - used, !prepare || drop || overlap || mode == CopyCase::ChangedByPresent ? 0u : 16u);
         present_movie_tick.store(old_tick);
         present_input = nullptr;
         for (int i = 0; i < 4; ++i) {
-            const uint32_t value = mode == CopyCase::ChangedByPresent ? 0x33333333u : 0x11111111u;
+            const uint32_t value = drop || mode == CopyCase::ChangedByPresent ? 0x33333333u : 0x11111111u;
             CHECK_EQ(reinterpret_cast<uint32_t*>(result.ptr)[i], overlap && i == 2 ? 0xabcdef01u : value);
         }
     }
@@ -253,3 +267,5 @@ NXTEST(input) { copy_during_retirement(CopyCase::Independent); }
 NXTEST(overlap) { copy_during_retirement(CopyCase::Overlap); }
 NXTEST(queued_present) { copy_during_retirement(CopyCase::QueuedPresent); }
 NXTEST(changed_by_present) { copy_during_retirement(CopyCase::ChangedByPresent); }
+NXTEST(during_capture) { copy_during_retirement(CopyCase::DuringCapture); }
+NXTEST(uniform) { copy_during_retirement(CopyCase::Uniform); }
