@@ -85,6 +85,14 @@ Retail 3.0.1 at revision `7439de5`, with a warm cache, 1920×1080 scene and swap
 
 The first fight uses normal GPU visibility queries. A separate run at the same resolution measured 59.93 FPS and an 18.24 ms P99 for that fight. The route advances with A every three seconds from 12 s, skips the opening at 100 s and later cutscenes at 168 and 190 s, then moves Rex at the port from 204 s.
 
+### Torna opening on M5
+
+In one instrumented retail 3.0.1 run at `f5ceac2` (1080p, 60 FPS target, periodic captures), Torna New Game passed difficulty confirmation with automatic arena sizing. The AV1 decoder finalized after 2,396 decoded pictures. The game advanced without a skip to an in-engine scene with changing shots and subtitled dialogue.
+
+At film end the decoder discarded 49 queued chunks from the [movie timing track](MEDIA.md#the-audio-track-is-a-clock) and signaled end of stream. SDL reported no underruns or drops. Neither counter establishes audible sync. After the transition, pipeline creation accounted for 10.36 s of a 10.46 s frame. Presentation then resumed.
+
+The run exited normally after 324 s, before player control was confirmed. The temporary save directory contained only account metadata and the base and Torna options files. There was no progress save to reload.
+
 ### Layered cube rendering on M5
 
 Revision `169b125` completed the same 225-second route with a warm cache, native 1920×1080 scene and HDR10 swapchain, immediate presentation and a 60 FPS target. The production build ran without validation or per-pass GPU probes. Screen captures fell outside the four timing windows. Rex and King Crustip were visible in combat, and Rex reached Goldmouth Return Port.
