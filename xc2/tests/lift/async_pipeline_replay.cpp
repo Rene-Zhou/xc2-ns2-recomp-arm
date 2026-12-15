@@ -2,6 +2,7 @@
 #include "quad_draw.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
+#include "nxrt/log.h"
 #include <algorithm>
 
 NXTEST_GROUP(gfx_nvn_async_replay)
@@ -98,6 +99,37 @@ NXTEST(scene_draws_resume_and_required_draws_render_on_first_use) {
     }
     CHECK(gpu::prewarm_stats().requested_at_draw == 1);
     CHECK(gpu::counters().whole_pipeline_draws_deferred == 1);
+    // A missing logic op still admits a pipeline. An unsupported feedback draw exits before pipeline lookup.
+    const auto& features = app.dev->features();
+    if (!features.logic_op || !features.transform_feedback) api.nvnCommandBufferBeginRecording(c);
+    if (!features.logic_op) {
+        const auto* target = scene->obj.get();
+        api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
+        quad_draw::bind_quad_state(api, c, &guest, vb.address, vb.size);
+        NVNcolorState color{};
+        api.nvnColorStateSetDefaults(&color);
+        api.nvnColorStateSetLogicOp(&color, NVN_LOGIC_OP_XOR);
+        api.nvnCommandBufferBindColorState(c, &color);
+        api.nvnCommandBufferDrawElements(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_BYTE, 3, ib.address);
+    }
+    if (!features.transform_feedback) {
+        api.nvnCommandBufferBeginTransformFeedback(c, rb.address);
+        api.nvnCommandBufferEndTransformFeedback(c, rb.address);
+        api.nvnCommandBufferDrawTransformFeedback(c, NVN_DRAW_PRIMITIVE_TRIANGLES, rb.address);
+    }
+    if (!features.logic_op || !features.transform_feedback) {
+        app.end_and_submit(*cmd);
+        app.finish();
+    }
+    std::string log;
+    nxrt::log_set_sink([](nxrt::LogLevel, const char* line, void* user) {
+        static_cast<std::string*>(user)->append(line).push_back('\n');
+    }, &log);
+    gpu::flush_caches();
+    nxrt::log_set_sink(nullptr, nullptr);
+    CHECK(log.find("pipeline diagnostics: skipped=0 deferred=1") != std::string::npos);
+    if (!features.logic_op) CHECK(log.find("unsupported_logic_ready=1 unsupported_logic_null=0") != std::string::npos);
+    if (!features.transform_feedback) CHECK(log.find("unsupported_xfb_begin=1 unsupported_xfb_draw=1") != std::string::npos);
     CHECK_EQ(app.validation().errors, 0ull);
     unbind_guest(&guest);
     app.shutdown();

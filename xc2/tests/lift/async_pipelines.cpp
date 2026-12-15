@@ -4,6 +4,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
 #include "nxrt/config.h"
+#include "nxrt/log.h"
 
 #include <chrono>
 #include <cstdio>
@@ -105,7 +106,10 @@ struct Scene {
             key.color_format[0] = VK_FORMAT_R8G8B8A8_UNORM;
             key.write_mask[0] = mask;
             key.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-            result = gpu::graphics_pipeline(key, *layout, may_defer ? 9 : 3, [](const gpu::GraphicsKey&, uint32_t count) { return count > 6; });
+            bool deferred = false;
+            result = gpu::graphics_pipeline(key, *layout, may_defer ? 9 : 3,
+                [](const gpu::GraphicsKey&, uint32_t count) { return count > 6; }, &deferred);
+            if (gpu::pipeline_diagnostics_enabled()) gpu::pipeline_draw_result(key, result != VK_NULL_HANDLE, deferred, false);
         });
         return result;
     }
@@ -152,6 +156,52 @@ void adopted_retry(Scene& scene, nxrt::gfx::Device& dev) {
     const auto pipe = required.get();
     CHECK(pipe && scene.lookup(1) == pipe && gpu::prewarm_stats().claimed == 1);
     CHECK(on_worker == 1 && on_render == 2);  // the required draw compiled the live retry
+}
+
+// Three recorded keys have identical stages, differing only by write mask. With no on-disk shaders all three
+// stand-ins fail. Only the first key loses draws. The second recovers and the third is never requested.
+void diagnostics(Scene& scene, nxrt::gfx::Device& dev) {
+    CHECK(scene.lookup(2, false) && scene.lookup(3, false));
+    gpu::shutdown_for_test();
+    nxrt::config_set("nvn", "prewarm_boot", "1");
+    CHECK(gpu::init_for_test(dev));
+    CHECK(gpu::prewarm_init());
+    await([] { return gpu::prewarm_stats().failed == 3; });
+    fail_pipeline = true;
+    CHECK(!scene.lookup(1, false) && !scene.lookup(1));
+    CHECK(!scene.lookup(2) && scene.lookup(2, false));
+
+#ifdef __APPLE__
+    if (!dev.features().geometry_shader) {
+        ShaderInfo gs, fs;
+        fs.refl.inputs.push_back({.location = 31});
+        gpu::GraphicsKey key{};
+        key.stage[0] = &scene.vs;
+        key.stage[1] = &fs;
+        key.stage[2] = &gs;
+        gpu::StageModules modules;
+        CHECK(!gpu::resolve_stage_modules(key, &modules));
+        CHECK(std::string(modules.failure) == "geometry-missing-varying");
+    }
+#endif
+    // Fill the remaining 29 detail slots and overflow by one, varying only the sampler bitmask.
+    gpu::GraphicsKey variant{};
+    variant.stage[0] = &scene.vs;
+    for (int i = 0; i < 30; ++i) {
+        variant.uint_samplers = 1ull << i;
+        gpu::pipeline_live_failure(variant, "shader-module");
+    }
+    std::string log;
+    nxrt::log_set_sink([](nxrt::LogLevel, const char* line, void* user) {
+        static_cast<std::string*>(user)->append(line).push_back('\n');
+    }, &log);
+    gpu::flush_caches();
+    nxrt::log_set_sink(nullptr, nullptr);
+    CHECK(log.find("pipeline diagnostics: skipped=2 deferred=1") != std::string::npos);
+    CHECK(log.find("omitted_builds=1") != std::string::npos);
+    CHECK(log.find("record=1 prewarm=shader-cache live=vk-create ready=0 deferred=0 skipped=2") != std::string::npos);
+    CHECK(log.find("record=2 prewarm=shader-cache live=- ready=1 deferred=1 skipped=0") != std::string::npos);
+    CHECK(log.find("record=3 prewarm=shader-cache live=- ready=0 deferred=0 skipped=0") != std::string::npos);
 }
 
 void async_builds(Scene& scene) {
@@ -232,6 +282,10 @@ int main(int argc, char** argv) {
     nxrt::config_set("nvn", "prewarm_boot", "0");
     nxrt::config_set("nvn", "gpl", "0");
 
+    if (mode == "diagnostics") {
+        nxrt::config_set("nvn", "pipeline_diagnostics", "1");
+        nxrt::config_set("nvn", "shader_cache", directory.c_str());
+    }
     Scene scene;
     if (mode == "adopted_retry") {
         const auto shaders = std::filesystem::path(directory) / "spirv";
@@ -264,6 +318,8 @@ int main(int argc, char** argv) {
         queued_preemption(scene);
     } else if (mode == "adopted_retry") {
         adopted_retry(scene, *dev);
+    } else if (mode == "diagnostics") {
+        diagnostics(scene, *dev);
     } else if (async) {
         async_builds(scene);
     } else {

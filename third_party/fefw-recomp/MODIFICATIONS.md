@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Add opt-in NVN pipeline rejection and draw diagnostics for prewarm, asynchronous compilation and missing device features.
+
 - 2026-12-15: Integrate native 30 and 60 FPS launch settings with the existing CPU limiter and Linux present diagnostics.
 
 - 2026-12-15: Explain the native 30 Hz launch option in play settings.
