@@ -4,12 +4,14 @@
 #include "nxrt/controller.h"
 #include <unistd.h>
 #include "nxrt/dispatch.h"
+#include "play_language.h"
 #include "../../../third_party/fefw-recomp/runtime/src/services/hid_shm.h"
 #include <SDL3/SDL.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 
 using namespace nxrt;
 namespace {
@@ -35,6 +37,85 @@ bool settings_roundtrip(const std::string& path) {
     factory.mouse.stick_scale = 23.0;
     return play::save_settings(path, factory, &error) && play::load_settings(path, &saved, &error) &&
            saved.mouse.stick_scale == 23 && play::format_settings(saved) == play::format_settings(factory);
+}
+
+bool language_roundtrip(const std::string& path) {
+    using Lang = services::Language;
+    using Choices = play::GameLanguageChoices;
+    unsetenv("NXRT_SYSTEM_LANGUAGE");
+    unsetenv("NXRT_TITLE_SUPPORTED_LANGUAGES");
+    config_set("title", "supported_languages", "BritishEnglish,Chinese,SimplifiedChinese,Taiwanese,Japanese");
+    config_set("system", "language", "Auto");
+    services::profile_reload();
+    const auto& title = services::profile();
+    const Choices choices(title, "");
+    // Only one Simplified Chinese row, plus Traditional via the legacy Taiwanese code.
+    if (title.language_override || choices.count != 5 || choices.selected ||
+        Choices(title, "zh-CN").selected != 1 || Choices(title, "TraditionalChinese").selected != 2 ||
+        Choices(title, "en-US").selected != 4) return false;
+    play::Settings settings;
+    std::string error;
+    if (!play::load_settings(path, &settings, &error)) return false;
+    settings.fps.menu_lang = "en";
+    settings.fastboot.language = choices.keys[1];
+    if (!play::save_settings(path, settings, &error) || !play::load_settings(path, &settings, &error) ||
+        settings.fastboot.language != "SimplifiedChinese" || settings.fps.menu_lang != "en") return false;
+    services::profile_reload();
+    if (title.language != Lang::SimplifiedChinese) return false;
+    config_set("system", "language", "Japanese");
+    services::profile_reload();
+    if (!title.language_override || title.language != Lang::Japanese ||
+        Choices(title, settings.fastboot.language).selected != 3) return false;
+    settings.fastboot.language = choices.keys[0];
+    config_set("system", "language", "auto");
+    if (!play::save_settings(path, settings, &error) || !play::load_settings(path, &settings, &error) ||
+        !settings.fastboot.language.empty()) return false;
+    const std::string commented = path + ".commented";
+    std::ofstream(commented) << "\xEF\xBB\xBF[ tweaks ] ; retained\nlanguage = auto # retained\n";
+    settings.fastboot.language = choices.keys[2];
+    if (!play::save_settings(commented, settings, &error)) return false;
+    config_set("play", "controls", commented.c_str());
+    services::profile_reload();
+    if (title.language_override || title.language != Lang::Taiwanese) return false;
+    config_set("play", "controls", path.c_str());
+    services::profile_reload();
+    return !title.language_override && Choices(title, "").selected == 0;
+}
+
+bool face_layouts(const std::string& path) {
+    play::Settings original;
+    std::string error;
+    if (!play::load_settings(path, &original, &error) || original.pad.label_abxy ||
+        original.pad.swap_ab || original.pad.swap_xy) return false;
+    // South, East, West, North. SDL may report a virtual Xbox pad even on a Switch-layout handheld.
+    for (bool labels : {false, true}) for (bool ab : {false, true}) for (bool xy : {false, true}) {
+        auto settings = original;
+        settings.pad.label_abxy = labels;
+        settings.pad.swap_ab = ab;
+        settings.pad.swap_xy = xy;
+        play::Settings saved;
+        if (!play::save_settings(path, settings, &error) || !play::load_settings(path, &saved, &error) ||
+            saved.pad.label_abxy != labels || saved.pad.swap_ab != ab || saved.pad.swap_xy != xy) return false;
+        for (bool nintendo : {false, true}) for (int pos = 0; pos < 4; ++pos) {
+            platform::GamepadRaw raw{};
+            raw.buttons = 1u << pos;
+            raw.face_label[pos] = nintendo ? (pos ^ 1) : pos;
+            const int base = (labels && !nintendo) ? pos : (pos ^ 1);
+            const int expected = base ^ (pos < 2 ? ab : xy);
+            hid::NpadInput mapped{};
+            play::map_pad(raw, saved.pad, &mapped);
+            if (mapped.buttons != (1ull << expected)) return false;
+            if (!nintendo && play::pad_default_buttons(static_cast<play::PadSrc>(pos), labels, ab, xy) != mapped.buttons)
+                return false;
+        }
+        settings.pad.remap[0] = hid::btn(hid::kBtnX);
+        platform::GamepadRaw raw{};
+        raw.buttons = 1u | (1u << SDL_GAMEPAD_BUTTON_START) | (1u << SDL_GAMEPAD_BUTTON_BACK);
+        hid::NpadInput mapped{};
+        play::map_pad(raw, settings.pad, &mapped);
+        if (mapped.buttons != (hid::btn(hid::kBtnX) | hid::btn(hid::kBtnPlus) | hid::btn(hid::kBtnMinus))) return false;
+    }
+    return play::save_settings(path, original, &error);
 }
 
 bool key(SDL_Scancode sc, bool down) {
@@ -235,6 +316,20 @@ int exercise(gfx::Device& device, gfx::Renderer& renderer) {
     pump();
     NpadCommonState pad{};
     if (!read_pad(pad) || !(pad.buttons & hid::btn(hid::kBtnPlus))) return fail("SDL gamepad was not mapped");
+    xc2::play_posix::LiveInput live;
+    play::Settings swapped;
+    swapped.pad.swap_ab = swapped.pad.swap_xy = true;
+    if (!SDL_SetJoystickVirtualButton(joystick.get(), SDL_GAMEPAD_BUTTON_START, false)) return fail(SDL_GetError());
+    for (int pos = 0; pos < 4; ++pos) {
+        if (!SDL_SetJoystickVirtualButton(joystick.get(), pos, true)) return fail(SDL_GetError());
+        pump();
+        live.update(swapped, false);
+        const auto sample = live.get();
+        for (auto slot : {0u, hid::kNpadSlotHandheld})
+            if (sample.npad[slot].buttons != (1ull << pos)) return fail("swapped SDL face button missed Npad");
+        if (!SDL_SetJoystickVirtualButton(joystick.get(), pos, false)) return fail(SDL_GetError());
+    }
+    pump();
     if (!key(SDL_SCANCODE_F1, true)) return fail(SDL_GetError());
     pump();
     if (!play::overlay_blocks_game()) return fail("F1 did not open the settings overlay");
@@ -267,9 +362,12 @@ int main() {
     if (!mkdtemp(dir)) return fail("cannot create test directory");
     ControlsDir controls{std::filesystem::absolute(dir)};
     const auto path = (controls.path / "controls.ini").string();
+    unsetenv("NXRT_PLAY_CONTROLS");
     config_set("play", "controls", path.c_str());
     config_set("play", "quit_on_close", "0");  // Observe the quit flag and validate teardown in this process.
     if (!xc2::play_posix::load() || !settings_roundtrip(path)) return fail("controls.ini defaults or round-trip failed");
+    if (!face_layouts(path)) return fail("face layout, swaps, overrides or persistence failed");
+    if (!language_roundtrip(path)) return fail("game language choices, override or controls.ini round-trip failed");
 
     gfx::DeviceDesc desc;
     desc.headless = 1;

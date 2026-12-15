@@ -10,6 +10,29 @@ There are two settings systems in this build, and they are read by different cod
 `nxrt.ini` is documented key by key in `third_party/fefw-recomp/runtime/docs/CONFIG.md`. `controls.ini` is written by
 the settings page and read back at start; it is not documented per key, which is why the symmetry check exists.
 
+## Handheld controls and language
+
+Press **Minus + Plus** (Select + Start) together or **F1** to open or close settings.
+Use **L/R** to change tabs, the D-pad to move and adjust values, and **ZR** to apply and save.
+The default chord can be changed with `[gfx] overlay_pad` in `nxrt.ini`.
+
+Under **Controls**, **ABXY layout** defaults to Switch positions (right A, bottom B, top X,
+left Y). **Button labels** uses the labels SDL reports, which may belong to a virtual pad.
+If a controller layer already swapped buttons, turn on **Swap A / B** or **Swap X / Y**
+independently. The settings apply to the game and overlay after saving. They correspond
+to `[pad] label_abxy`, `swap_ab` and `swap_xy` in `controls.ini`. Each defaults to `0`.
+Explicit `[padmap]` bindings take precedence. Keyboard and scripted inputs are unchanged.
+
+Under **Overlay**, **Menu language** changes the settings page immediately. **Game text language**
+uses the languages supported by the title. Save and restart the game for this choice to take effect.
+It is stored as `[tweaks] language` in `controls.ini`. A fixed `[system] language` in `nxrt.ini`
+or an `NXRT_SYSTEM_LANGUAGE` override locks this choice. Set the former to `auto`, remove the
+override and restart to enable selection.
+
+On Linux, the overlay looks for Chinese glyphs using Fontconfig, common Noto Sans CJK locations
+and the bundled font when available. Without suitable glyphs it displays English and preserves
+the saved menu preference. Install Noto Sans CJK and restart to enable the Chinese menu.
+
 ## Launch frame rate
 
 Pass `--fps 30` to Arm64 setup with `--install-arm64` or `--prepare-cache` to save the original 30 Hz

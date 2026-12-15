@@ -22,6 +22,14 @@ constexpr hid::NpadButtonBit kLabelBtn[4] = {hid::kBtnA, hid::kBtnB, hid::kBtnX,
 // By position: the bottom button is Switch B, right is A, left is Y, top is X.
 constexpr hid::NpadButtonBit kPosBtn[4] = {hid::kBtnB, hid::kBtnA, hid::kBtnY, hid::kBtnX};
 
+hid::NpadButtonBit face_button(hid::NpadButtonBit button, bool swap_ab, bool swap_xy) {
+    if (swap_ab && button == hid::kBtnA) return hid::kBtnB;
+    if (swap_ab && button == hid::kBtnB) return hid::kBtnA;
+    if (swap_xy && button == hid::kBtnX) return hid::kBtnY;
+    if (swap_xy && button == hid::kBtnY) return hid::kBtnX;
+    return button;
+}
+
 struct ButtonMap {
     int sdl;
     PadSrc src;
@@ -83,7 +91,8 @@ void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadI
         const uint8_t label = raw.face_label[pos];
         // An out-of-range label has no meaning; fall back to the position.
         const bool by_label = cfg.label_abxy && label < 4;
-        press(static_cast<PadSrc>(pos), hid::btn(by_label ? kLabelBtn[label] : kPosBtn[pos]));
+        const auto button = by_label ? kLabelBtn[label] : kPosBtn[pos];
+        press(static_cast<PadSrc>(pos), hid::btn(face_button(button, cfg.swap_ab, cfg.swap_xy)));
     }
     for (const ButtonMap& m : kOtherButtons) {
         if (raw.buttons & (1u << m.sdl)) press(m.src, hid::btn(m.btn));
@@ -110,14 +119,14 @@ hid::StickValue adjust_look_stick(hid::StickValue right, const PadSettings& cfg)
     return {to_stick(x), to_stick(y)};
 }
 
-uint64_t pad_default_buttons(PadSrc src, bool label_abxy) {
+uint64_t pad_default_buttons(PadSrc src, bool label_abxy, bool swap_ab, bool swap_xy) {
     switch (src) {
         case PadSrc::South:
         case PadSrc::East:
         case PadSrc::West:
         case PadSrc::North: {
             const int pos = static_cast<int>(src);
-            return hid::btn(label_abxy ? kLabelBtn[pos] : kPosBtn[pos]);
+            return hid::btn(face_button(label_abxy ? kLabelBtn[pos] : kPosBtn[pos], swap_ab, swap_xy));
         }
         case PadSrc::LeftTrigger: return hid::btn(hid::kBtnZL);
         case PadSrc::RightTrigger: return hid::btn(hid::kBtnZR);

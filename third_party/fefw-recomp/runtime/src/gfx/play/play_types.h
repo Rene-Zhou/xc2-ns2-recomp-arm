@@ -141,6 +141,7 @@ constexpr uint64_t kPadDefault = ~0ull;                  // PadSettings::remap v
 struct PadSettings {
     uint64_t remap[kPadSrcCount] = {kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault,
                                     kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault};
+    bool swap_ab = false, swap_xy = false;  // Swap built-in face outputs only. Explicit [padmap] entries win.
     bool label_abxy = false;       // false: by position (the bottom button is the bottom prompt on every pad); true: by the printed label (Xbox A = Switch A, which answers the wrong Arts slot on a pad, issue 14)
     // Left-stick centre measured by the F1 calibration, in raw axis units (-32767..32767). A worn stick rests off zero,
     // and a radial dead zone cannot fix that: it removes the small signal but the axis still leans one way, which is why
@@ -366,7 +367,7 @@ const char* key_alt_sens();
 //              yaw_source / pitch_source = 2.0 are accepted as well (Source scale); when both forms appear the last one wins
 //              alt_camera = 1 (the alternate body's camera follows the mouse and the right stick), alt_sensitivity = 2.0 (its sensitivity, Source
 //              scale, both directions; alt_yaw / alt_pitch in radians per count set one direction each)
-//   [pad]      label_abxy deadzone stick_max trigger_threshold gyro gyro_scale rumble rumble_scale alt_orbit
+//   [pad]      label_abxy swap_ab swap_xy deadzone stick_max trigger_threshold gyro gyro_scale rumble rumble_scale alt_orbit
 //   [timing]   tap_ms hold_ms double_ms pulse_ms
 //   [display]  window_mode vsync fps_limit (number, 0 = unlimited, auto = refresh rate; fps_cap is read too) width height keep_aspect render_scale render_width render_height aspect fov_offset
 //              dynamic_resolution anisotropy lod_bias bloom chromatic_aberration fast_gpu_memory fewer_gpu_waits shader_prewarm astc_quality (fast high uncompressed)

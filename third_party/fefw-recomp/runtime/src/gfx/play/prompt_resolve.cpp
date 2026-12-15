@@ -53,7 +53,8 @@ bool source_for_button(const PadSettings& pad, bool label_abxy, uint64_t bit, Pa
         }
     }
     for (int i = 0; i < kPadSrcCount; ++i) {
-        if (pad.remap[i] == kPadDefault && pad_default_buttons(static_cast<PadSrc>(i), label_abxy) == bit) {
+        if (pad.remap[i] == kPadDefault &&
+            pad_default_buttons(static_cast<PadSrc>(i), label_abxy, pad.swap_ab, pad.swap_xy) == bit) {
             *out = static_cast<PadSrc>(i);
             return true;
         }

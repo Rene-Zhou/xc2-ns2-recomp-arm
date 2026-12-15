@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Add independent face-button swaps and layout selection, a game language selector, and Linux CJK font discovery for the settings overlay.
+
 - 2026-12-15: Try valid nested POSIX add-on images when a preferred candidate fails and select a single image per content index.
 
 - 2026-12-15: Integrate POSIX add-on storage with replay and movie lifecycle changes. Exercise early buffer returns and overlapping decoder timestamps.

@@ -32,6 +32,7 @@
 #include "nxrt/platform.h"
 #include "play_game.h"
 #include "play_hints.h"
+#include "play_language.h"
 
 namespace nxrt::play {
 
@@ -56,6 +57,12 @@ const ImU32 kColDim = IM_COL32(150, 170, 190, 255);
 const ImU32 kColGrey = IM_COL32(105, 120, 136, 255);
 
 // ---- Language state -----------------------------------------------------------------------------------------------------------------
+// A missing system font must not strand the user in an unreadable menu.
+// Keep the saved preference so installing the font restores Chinese next launch.
+bool can_show_chinese() {
+    auto* font = ImGui::GetFont();
+    return font->IsGlyphInFont(0x8bbe) && font->IsGlyphInFont(0x7f6e);
+}
 bool g_zh = true;
 const char* tr(const char* zh, const char* en) { return g_zh ? zh : en; }
 
@@ -1459,7 +1466,29 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
 
     pane_begin("tab_controls", bottom_h);
 
-    card_group("手柄参数设置 (实时生效)", "Gamepad Tuning (Live)");
+    card_group("手柄按键布局", "Gamepad layout");
+    {
+        static const char* const kLayoutZh[] = {"按位置 (Switch)", "按手柄标签"};
+        static const char* const kLayoutEn[] = {"Position (Switch)", "Button labels"};
+        int layout = pad.label_abxy ? 1 : 0;
+        if (card_choice("face_layout", "ABXY 布局", "ABXY layout",
+                        "按位置时右侧为 A、下方为 B、上方为 X、左侧为 Y。按标签时使用系统报告的字母。按 ZR 应用并保存。",
+                        "Position maps right to A, bottom to B, top to X and left to Y. Labels use the letters reported by the system. Press ZR to apply and save.",
+                        &layout, kLayoutZh, kLayoutEn, 2)) {
+            pad.label_abxy = layout == 1;
+            mark(p);
+        }
+    }
+    if (card_toggle("swap_ab", "对调 A / B", "Swap A / B",
+                    "确认与取消键相反时开启。按 ZR 应用并保存，游戏与本菜单同时生效。自定义按键映射优先。",
+                    "Use when confirm and cancel are reversed. ZR applies this to the game and overlay. Custom button bindings take priority.",
+                    &pad.swap_ab)) mark(p);
+    if (card_toggle("swap_xy", "对调 X / Y", "Swap X / Y",
+                    "仅对调 X 和 Y。按 ZR 应用并保存。自定义按键映射优先。",
+                    "Exchange X and Y independently. Press ZR to apply and save. Custom button bindings take priority.",
+                    &pad.swap_xy)) mark(p);
+
+    card_group("手柄参数设置", "Gamepad tuning");
     {
         static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation"};
         static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation"};
@@ -1470,16 +1499,14 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             case PromptStyle::PlayStation: ps_idx = 3; break;
             default:                       ps_idx = 0; break;
         }
-        if (card_choice("prompt_style", "手柄类型", "Controller",
-                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示，切换立即生效。",
-                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat.",
+        if (card_choice("prompt_style", "按键提示样式", "Button prompts",
+                        "选择按键提示的图标样式。实际按键由上面的布局与对调设置控制。",
+                        "Choose the button icon style. The layout and swap settings above control input.",
                         &ps_idx, kPromptZh, kPromptEn, 4, false, true)) {
             static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation};
             p.edit.prompts.style = kMap[ps_idx];
-            p.edit.pad.label_abxy = false;
             Settings cur = host.settings();
             cur.prompts.style = p.edit.prompts.style;
-            cur.pad.label_abxy = false;
             host.apply(cur);
         }
     }
@@ -1718,8 +1745,12 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
         }
     }
 
-    card_group("菜单外观与语言", "Menu & Language");
-    {
+    card_group("游戏与菜单语言", "Game & Menu Language");
+    if (!can_show_chinese()) {
+        draw_card_raw("menu_lang", "Menu language", "English",
+                      "Install a Chinese font such as Noto Sans CJK and restart to enable Simplified Chinese.",
+                      false, false, false, false, true);
+    } else {
         static const char* const kLangs[] = {"简体中文", "English"};
         int lang = g_zh ? 0 : 1;
         if (card_choice("menu_lang", "菜单界面语言", "Menu language",
@@ -1733,9 +1764,28 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
         }
     }
 
+    {
+        const auto& title = services::profile();
+        auto& language = p.edit.fastboot.language;
+        GameLanguageChoices choices(title, language);
+        if (title.language_override) {
+            draw_card_raw("game_lang", tr("游戏文字语言（已锁定）", "Game text (locked)"),
+                          tr(choices.zh[choices.selected], choices.en[choices.selected]),
+                          tr("请将 nxrt.ini 的 [system] language 设为 auto，取消 NXRT_SYSTEM_LANGUAGE 覆盖后重启。",
+                             "Set [system] language to auto in nxrt.ini, remove any NXRT_SYSTEM_LANGUAGE override and restart."),
+                          false, false, false, false, true);
+        } else if (card_choice("game_lang", "游戏文字语言", "Game text language",
+                               "选择游戏文字语言，按 ZR 或「应用并保存」后重启游戏。设置菜单语言独立调整。",
+                               "Choose the game text language. Press ZR or Apply & Save, then restart the game. Menu language is separate.",
+                               &choices.selected, choices.zh, choices.en, choices.count, true)) {
+            language = choices.keys[choices.selected];
+            mark(p);
+        }
+    }
+
     card_group("常用快捷键速查", "Hotkeys Reference");
     card_button("hk_f1", "打开 / 关闭系统设置菜单", "Toggle settings menu",
-                "随时唤出或隐藏本设置菜单；菜单打开期间自动屏蔽游戏内按键输入，防止误操作。手柄按 - + + 也可呼出。",
+                "同时按减号和加号键打开或关闭设置。菜单打开时会屏蔽游戏输入。",
                 "Opens or closes this menu while blocking game input. Gamepad: Minus + Plus.", "F1 / Esc");
     card_button("hk_f10", "开关帧率性能监控", "Toggle FPS counter",
                 "随时在右上角显示或隐藏实时帧率与帧时间监控。",
@@ -1826,7 +1876,7 @@ void draw_settings_page(UiHost& host) {
     if (!p.loaded) {
         p.edit = host.settings();
         p.edit.fps = host.settings().fps;
-        g_zh = (p.edit.fps.menu_lang != "en");
+        g_zh = can_show_chinese() && p.edit.fps.menu_lang != "en";
         refresh_out_text(p);
         p.loaded = true;
     }
@@ -1886,13 +1936,13 @@ void draw_settings_page(UiHost& host) {
         ImGui::TextColored(kGold, "%s", tr("请按下要绑定的按键，按 Esc 取消...", "Press a key to bind, Esc to cancel..."));
     } else if (p.dirty) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(kOrange, "%s", tr("● 有未保存的修改（点「应用并保存」保存）", "● Unsaved changes (click Apply & Save)"));
+        ImGui::TextColored(kOrange, "%s", tr("有未保存的修改，按 ZR 应用并保存", "Unsaved changes. ZR applies and saves."));
     } else if (!p.notice.empty()) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(p.notice_warn ? kOrange : kEmerald, "%s", p.notice.c_str());
     } else {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(kDimText, "%s", tr("提示：鼠标点左侧标签换页、点条目修改，滑块可以直接拖；手柄方向键与 L/R 同样可用。", "Tip: click a tab on the left and a row to edit, drag a slider; the gamepad d-pad and L/R also work."));
+        ImGui::TextColored(kDimText, "%s", tr("L/R 切换页面   方向键调整   ZR 保存   Select + Start 关闭", "L/R tabs   D-pad adjust   ZR save   Minus + Plus close"));
     }
 }
 
@@ -1900,7 +1950,7 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
     static bool lang_init = false;
     if (!lang_init) {
         lang_init = true;
-        g_zh = (host.settings().fps.menu_lang != "en");
+        g_zh = can_show_chinese() && host.settings().fps.menu_lang != "en";
     }
     static int last_frame = -2;
     const int frame = ImGui::GetFrameCount();
@@ -1979,13 +2029,16 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
             ImGui::EndPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(g_zh ? "EN / 中文" : "中文 / EN", ImVec2(lang_w, 0.0f))) {
+        const bool has_zh = can_show_chinese();
+        ImGui::BeginDisabled(!has_zh);
+        if (ImGui::Button(has_zh ? (g_zh ? "EN / 中文" : "中文 / EN") : "English", ImVec2(lang_w, 0.0f))) {
             g_zh = !g_zh;
             FpsSettings f = host.settings().fps;
             f.menu_lang = g_zh ? "zh" : "en";
             set_fps_live(host, f);
         }
         const bool lang_foc = ImGui::IsItemFocused();
+        ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button(tr("关闭 (F1)", "Close (F1)"), ImVec2(close_w, 0.0f))) ov.request_hide();
         const bool close_foc = ImGui::IsItemFocused();

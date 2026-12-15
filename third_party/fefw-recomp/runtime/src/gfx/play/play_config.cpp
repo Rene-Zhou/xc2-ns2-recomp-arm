@@ -360,6 +360,8 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
         }
         case Sec::Pad:
             if (k == "label_abxy") return set_bool(&s->pad.label_abxy);
+            if (k == "swap_ab") return set_bool(&s->pad.swap_ab);
+            if (k == "swap_xy") return set_bool(&s->pad.swap_xy);
             if (k == "deadzone") return set_real(0.0, 0.5, &s->pad.stick_deadzone);
             if (k == "ls_center_x") return set_int(-32767, 32767, &s->pad.ls_center_x);
             if (k == "ls_center_y") return set_int(-32767, 32767, &s->pad.ls_center_y);
@@ -937,6 +939,8 @@ std::string format_settings(const Settings& s) {
 
     o += "\n[pad]\n";
     kv("label_abxy", flag(s.pad.label_abxy));
+    kv("swap_ab", flag(s.pad.swap_ab));
+    kv("swap_xy", flag(s.pad.swap_xy));
     kv("deadzone", num(s.pad.stick_deadzone));
     if (s.pad.ls_center_x != 0) kv("ls_center_x", std::to_string(s.pad.ls_center_x));
     if (s.pad.ls_center_y != 0) kv("ls_center_y", std::to_string(s.pad.ls_center_y));

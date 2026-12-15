@@ -66,6 +66,8 @@ For [optional add-ons](BUILD.md#optional-add-ons), put the extracted title-ID fo
 "$XC2_INSTALL/xc2-play"
 ```
 
+Press **Select + Start** (Minus + Plus) or **F1** for [controller layout and language settings](SETTINGS.md#handheld-controls-and-language).
+
 Passes `--gfx window` by default (use `--gfx headless` for headless testing). Saves land in `$XC2_INSTALL/save/` and logs in `$XC2_INSTALL/logs/player.log`.
 
 ---
