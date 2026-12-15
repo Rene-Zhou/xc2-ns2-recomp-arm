@@ -25,6 +25,9 @@ std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<v
 void vibration_dispatch(uint32_t npad_slot, int hand, const nxrt::hid::VibrationValue& v);
 
 void register_fs();          void fs_reset();          // fs.cpp          fsp-srv (+ fsp-ldr, fsp-pr stubs)
+#ifndef _WIN32
+std::string aoc_storage_path(uint64_t id);              // misc.cpp        same resolution as aoc:u
+#endif
 void register_settings();    void settings_reset();    // settings.cpp    set, set:sys
 void register_time();        void time_reset();        // time.cpp        time:u, time:a, time:s, time:r
 void register_power();       void power_reset();       // power.cpp       apm, apm:p, apm:am, psm

@@ -1,7 +1,6 @@
 # section	key	where it is read
 # Settings the code reads but docs/CONFIG.md does not describe yet. Add a row to the page instead when you
 # touch one; a key that is read and absent from both files fails tools/ci/config_table.py --check.
-aoc	list	
 boot	guest_relinks	
 debug	dump_at	
 debug	dump_ptrs	

@@ -55,6 +55,9 @@ constexpr uint32_t kUnsupportedWrite = fs::rc::kReadOnlyFileSystem;
 struct FsState {
     std::mutex mu;
     std::shared_ptr<fs::RomfsImage> rom;
+#ifndef _WIN32
+    std::map<std::string, std::shared_ptr<fs::RomfsImage>> addons;
+#endif
     bool rom_failed = false;
     std::map<std::string, std::weak_ptr<Volume>> saves;   // key -> open volume (one at a time per save)
     std::map<uint64_t, std::string> ids;                  // SaveDataId -> key, for the commands that name a save by id
@@ -571,6 +574,23 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
 // The RomFS of an add-on content: [aoc] dir (default game/dlc) / <16 hex data id> / romfs, the layout the Switch 2
 // package extracts to (HANDOVER 63). Built on first use, one image per content.
 std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
+#ifndef _WIN32
+    const auto dir = aoc_storage_path(id);
+    if (dir.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(st().mu);
+    auto& img = st().addons[dir];
+    if (!img) {
+        std::string err;
+        img = std::make_shared<fs::RomfsImage>();
+        if (!img->build(dir, &err)) {
+            NXLOG_W("aoc", "cannot serve %s: %s", dir.c_str(), err.c_str());
+            img.reset();
+        } else {
+            NXLOG_I("aoc", "add-on content %016llx served from %s", static_cast<unsigned long long>(id), dir.c_str());
+        }
+    }
+    return img;
+#else
     static std::mutex mu;
     static std::map<uint64_t, std::shared_ptr<fs::RomfsImage>> cache;
     std::lock_guard<std::mutex> lk(mu);
@@ -606,6 +626,7 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
     NXLOG_I("aoc", "add-on content %s served from %s", name.c_str(), dir.c_str());
     cache[id] = img;
     return img;
+#endif
 }
 
 std::shared_ptr<Service> make_event_notifier() {
@@ -972,6 +993,9 @@ void register_fs() {
 void fs_reset() {
     std::lock_guard<std::mutex> lk(st().mu);
     st().rom.reset();
+#ifndef _WIN32
+    st().addons.clear();
+#endif
     st().rom_failed = false;
     st().saves.clear();
     st().ids.clear();

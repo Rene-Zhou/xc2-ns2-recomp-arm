@@ -2215,9 +2215,19 @@ def launch_env(install, fps=None):
     env = dict(GAME_ENV)
     # Cache prefill and a later rebuild also regenerate this file. Keep a
     # previous native 30 Hz choice unless setup explicitly selects 60.
-    if fps is None and path.is_file():
+    native = sys.platform in ("linux", "darwin")
+    if path.is_file() and (fps is None or native):
         previous = path.read_text(encoding="utf-8").splitlines()
-        if "NXRT_XC2_FPS=0" in previous and "NXRT_NVN_PRESENT_INTERVAL_HZ=30" in previous:
+        if native:
+            # Keep user-supplied launch settings (including NXRT_AOC_DIR,
+            # NXRT_AOC_LIST and NXRT_INI) across install and cache preparation.
+            for line in previous:
+                key, sep, value = line.partition("=")
+                if fps is not None and key in ("NXRT_XC2_FPS", "NXRT_NVN_PRESENT_INTERVAL_HZ"):
+                    continue
+                if sep and key.isidentifier():
+                    env[key] = value
+        elif "NXRT_XC2_FPS=0" in previous and "NXRT_NVN_PRESENT_INTERVAL_HZ=30" in previous:
             fps = 30
     if fps == 30:
         env["NXRT_XC2_FPS"] = "0"  # keep the original simulation step
@@ -2658,7 +2668,12 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     else:
         r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
     full = os.environ.copy()
-    full.update(launch_env(install))
+    defaults = launch_env(install)
+    if native:
+        for key, value in defaults.items():
+            full.setdefault(key, value)
+    else:
+        full.update(defaults)
     full.update(env)
     # The runtime writes its own log file; stderr carries what cannot reach it, which is exactly the fatal line a
     # start-up failure prints (die(): "module file not found: <exefs>\\rtld"). It used to go to DEVNULL, so a crash
@@ -3028,7 +3043,56 @@ def restart_from_payload(repo, argv):
         return 2
 
 
-def native_build(r, kit, install, exefs, romfs, jobs):
+def native_dlc(r, install, explicit):
+    """Link add-on RomFS directories without writing into a dump or an existing title."""
+    dest = install / "dlc"
+    if explicit:
+        candidates = [explicit.resolve(strict=True)]
+    else:
+        # Resolve installed links too, so a rebuild without --romfs/--exefs
+        # still picks up newly supplied add-ons next to the original dump.
+        roots = [(install / name).resolve().parent for name in ("romfs", "exefs")]
+        candidates = [root / "dlc" for root in roots if root != install] + roots
+    for root in dict.fromkeys(candidates):
+        # Both data-ID bases accepted by aoc:u, for this application only.
+        addons = [(tid, path) for tid, path in discover_dlc_romfs(root)
+                  if 0x0100E95004038000 < int(tid, 16) < 0x0100E9500403A000
+                  and tid != "0100e95004038063"]  # alternate base + index 98
+        if addons:
+            break
+    else:
+        if explicit:
+            raise ValueError(f"no compatible XC2 add-on RomFS directories in {explicit}")
+        r.log("  dlc: no adjacent add-ons found; keeping existing settings")
+        return
+
+    if dest.is_symlink() or dest == root:
+        if explicit and dest.resolve() != root:
+            raise ValueError(f"{dest} already points to another dump")
+        r.log(f"  dlc: using existing {dest}")
+        return
+    existing = {p.name.lower(): p for p in dest.iterdir()} if dest.is_dir() else {}
+    links = [(existing.get(tid, dest / tid) / "romfs", path.resolve(strict=True)) for tid, path in addons]
+    if (root / "indices.txt").is_file():
+        links.append((dest / "indices.txt", (root / "indices.txt").resolve(strict=True)))
+    # Check the whole batch first. Never replace an existing folder, symlink
+    # (including a broken one), or an operator's indices.txt.
+    pending = []
+    for link, target in links:
+        if (link.parent != dest and os.path.lexists(link.parent)) or os.path.lexists(link):
+            if link.resolve() != target:
+                if explicit:
+                    raise ValueError(f"{link} already exists with a different target")
+                r.log(f"  dlc: keeping existing {link}")
+            continue
+        pending.append((link, target))
+    for link, target in pending:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+    r.log(f"  dlc: found {len(addons)} add-on(s) in {root}, created {len(pending)} link(s) in {dest}")
+
+
+def native_build(r, kit, install, exefs, romfs, jobs, dlc=None):
     started = r.step("ingest")
     inputs = {"exefs": (exefs, MODULES), "romfs": (romfs, ["bf2.ard"])}
     try:
@@ -3043,6 +3107,7 @@ def native_build(r, kit, install, exefs, romfs, jobs):
                     raise ValueError(str(dest) + " already points to another dump")
             else:
                 dest.symlink_to(source, target_is_directory=True)
+        native_dlc(r, install, dlc)
     except (ValueError, OSError) as error:
         return r.end_step("ingest", started, False, str(error))
     r.end_step("ingest", started, True)
@@ -3080,13 +3145,14 @@ def native_setup():
     cli.add_argument("--install", type=Path, required=True, help="local installation directory")
     cli.add_argument("--exefs", type=Path, help="3.0.1 ExeFS (default: exefs in the installation)")
     cli.add_argument("--romfs", type=Path, help="3.0.1 RomFS (default: romfs in the installation)")
+    cli.add_argument("--dlc", type=Path, help="optional root containing add-on title-ID directories")
     cli.add_argument("--jobs", type=int, default=2, help="parallel build and translation jobs")
     cli.add_argument("--fps", type=int, choices=(30, 60), help="save the launch rate (native 30 or default 60)")
     args = cli.parse_args()
     if sys.platform not in ("linux", "darwin") or args.jobs < 1:
         cli.error("native setup requires Linux or macOS and at least one job")
-    if args.prepare_cache and (args.exefs or args.romfs):
-        cli.error("--exefs and --romfs apply to --install-arm64")
+    if args.prepare_cache and (args.exefs or args.romfs or args.dlc):
+        cli.error("--exefs, --romfs and --dlc apply to --install-arm64")
     import fcntl
     runner = Runner(args.install.resolve(), False)
     prepare_metal = sys.platform == "darwin"
@@ -3099,7 +3165,7 @@ def native_setup():
             print("This installation is in use by another player or setup process.", file=sys.stderr)
             return 1
         runner.pass_fds = (lock.fileno(),)
-        if args.install_arm64 and not native_build(runner, kit, runner.install, args.exefs, args.romfs, args.jobs):
+        if args.install_arm64 and not native_build(runner, kit, runner.install, args.exefs, args.romfs, args.jobs, args.dlc):
             runner.write_status(state="failed")
             return 1
         if args.install_arm64 or args.fps is not None:

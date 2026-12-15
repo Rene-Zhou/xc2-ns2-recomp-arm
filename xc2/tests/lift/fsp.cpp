@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "svc_test_util.h"
+#include "nxrt/config.h"
 
 #include <array>
 #include <cstdlib>
@@ -9,6 +10,87 @@
 #include <unistd.h>
 
 NXTEST_GROUP(guest_fsp)
+
+NXTEST(list_mount_and_read_sparse_addons) {
+    namespace fs = std::filesystem;
+    using nxsvc::Args;
+    std::string dir = (fs::temp_directory_path() / "xc2-dlc-XXXXXX").string();
+    REQUIRE(mkdtemp(dir.data()));
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            nxrt::config_clear();
+            nxrt::services::profile_reload();
+            std::error_code ec;
+            fs::remove_all(root, ec);
+        }
+    } temp{dir};
+    const auto root = temp.root / "dlc";
+    const auto dump = temp.root / "source";
+    fs::create_directories(dump);
+    std::ofstream(dump / "file") << "linked";
+    fs::create_directories(root / "0100e95004039001");
+    fs::create_directory_symlink(dump, root / "0100e95004039001/romfs");
+    for (const auto& [folder, data] : {
+             std::pair{"0100E95004039063/0/data/0/romfs", "old"},
+             std::pair{"0100E95004039063/0/updates/65536/data/0/RomFS", "new"},
+             std::pair{"0100e95004039062/romfs", "upgrade"},
+             std::pair{"0100e95004038008/0/romfs", "alternate"},
+             std::pair{"0100e95004038000/romfs", "base"}}) {
+        fs::create_directories(root / folder);
+        std::ofstream(root / folder / "file") << data;
+    }
+    nxsvc::Env env;
+    nxrt::config_set("process", "program_id", "0x0100E95004038000");
+    nxrt::config_set("aoc", "dir", root.c_str());
+    nxrt::services::profile_reload();
+    auto aoc = nxsvc::connect("aoc:u");
+    auto fsp = nxsvc::connect("fsp-srv");
+    REQUIRE(aoc.valid() && fsp.valid());
+    auto& ids = nxsvc::guest_array<4, uint32_t>();
+    auto list = aoc.call(3, Args().u32(0).u32(4).buf_b(ids, sizeof ids));
+    REQUIRE(list.ok() && list.get<int32_t>(0) == 3);
+    REQUIRE(ids[0] == 1 && ids[1] == 7 && ids[2] == 99);
+    auto base = aoc.call(5, Args().with_pid());
+    REQUIRE(base.ok());
+    auto open = [&](uint32_t index) {
+        return fsp.call(202, Args().u64(0).u64(base.get<uint64_t>(0) + index));
+    };
+    auto& buffer = nxsvc::guest_array<32, char>();
+    const char* expected[] = {"linked", "alternate", "new"};
+    for (size_t i = 0; i < 3; ++i) {
+        auto storage = fsp.sub(open(ids[i]));
+        REQUIRE(storage.valid());
+        const auto size = std::strlen(expected[i]);
+        REQUIRE(storage.call(0, Args().i64(0x200).i64(size).buf_b(buffer, size)).ok());
+        CHECK(std::memcmp(buffer, expected[i], size) == 0);
+    }
+    CHECK(!open(98).ok());
+    CHECK(!open(2).ok());
+    auto page = aoc.call(3, Args().u32(1).u32(1).buf_b(ids, sizeof ids));
+    CHECK(page.ok() && page.get<int32_t>(0) == 1 && ids[0] == 7);
+    auto end = aoc.call(3, Args().u32(3).u32(4).buf_b(ids, sizeof ids));
+    CHECK(end.ok() && end.get<int32_t>(0) == 0);
+
+    nxrt::config_set("aoc", "list", "0");
+    auto disabled = aoc.call(2, Args().with_pid());
+    CHECK(disabled.ok() && disabled.get<int32_t>(0) == 0);
+    CHECK(!open(1).ok());
+    std::ofstream(root / "indices.txt") << "99\n98\n2\n99\n";
+    nxrt::config_set("aoc", "list", "1");
+    auto filtered = aoc.call(3, Args().u32(0).buf_b(ids, sizeof ids));
+    CHECK(filtered.ok() && filtered.get<int32_t>(0) == 1 && ids[0] == 99);
+    CHECK(!open(1).ok());
+
+    const auto other = temp.root / "other";
+    fs::create_directories(other / "0100e95004039001/romfs");
+    std::ofstream(other / "0100e95004039001/romfs/file") << "second";
+    nxrt::config_set("aoc", "dir", other.c_str());
+    auto storage = fsp.sub(open(1));
+    REQUIRE(storage.valid());
+    REQUIRE(storage.call(0, Args().i64(0x200).i64(6).buf_b(buffer, 6)).ok());
+    CHECK(std::memcmp(buffer, "second", 6) == 0);
+}
 
 NXTEST(read_romfs_through_service_manager) {
     REQUIRE(nxrt::mem::init());

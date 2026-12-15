@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Resolve POSIX add-on RomFS paths consistently for enumeration and storage reads, preserving title ID casing and sparse indices.
+
 - 2026-12-15: Integrate native 30 and 60 FPS launch settings with the existing CPU limiter and Linux present diagnostics.
 
 - 2026-12-15: Explain the native 30 Hz launch option in play settings.
