@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Explain the native 30 Hz launch option in play settings.
+
 - 2026-12-09: Compile staged preparation and pool-prefetch counters only in diagnostics and the graphics test build.
 
 - 2026-12-09: Seed the coherent chunk reserve at large-pool registration and prioritize the first buffer on its background worker.
