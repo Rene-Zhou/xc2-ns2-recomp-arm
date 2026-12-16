@@ -1,5 +1,25 @@
 # Modifications to fefw-recomp
 
+- 2026-12-15: Add independent face-button swaps and layout selection, a game language selector, and Linux CJK font discovery for the settings overlay.
+
+- 2026-12-15: Try valid nested POSIX add-on images when a preferred candidate fails and select a single image per content index.
+
+- 2026-12-15: Integrate POSIX add-on storage with replay and movie lifecycle changes. Exercise early buffer returns and overlapping decoder timestamps.
+
+- 2026-12-15: Ignore returns of unacquired video slots after Flush, wake movie audio on an empty end marker and retire each stream's picture timestamp independently on replay.
+
+- 2026-12-15: Label pipeline diagnostics by replay interval and document which unsupported logic operations are counted.
+
+- 2026-12-15: Add opt-in NVN pipeline rejection and draw diagnostics for prewarm, asynchronous compilation and missing device features.
+
+- 2026-12-15: Check the video slot generation before fallback decode and preserve film-end cleanup across Flush until new input arrives.
+
+- 2026-12-15: Preserve movie audio EOS until a frame is returned, serialize decoder flush, reset stream queues and preserve fence wakeups. Adapted from weile10000/xc2-ns2-recomp b8343a86 and 45f925d8.
+
+- 2026-12-15: Validate and cache POSIX add-on images before listing them and use the XC2 application ID for Switch 2 add-on requests.
+
+- 2026-12-15: Resolve POSIX add-on RomFS paths consistently for enumeration and storage reads, preserving title ID casing and sparse indices.
+
 - 2026-12-15: Integrate native 30 and 60 FPS launch settings with the existing CPU limiter and Linux present diagnostics.
 
 - 2026-12-15: Explain the native 30 Hz launch option in play settings.

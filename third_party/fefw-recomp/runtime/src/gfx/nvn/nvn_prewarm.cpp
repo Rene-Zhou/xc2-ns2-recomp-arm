@@ -79,6 +79,7 @@ struct DrawBuild {
 struct PrewarmJob {
     Rec rec{};
     uint64_t digest = 0;
+    uint32_t record = 0;                    // one-based position among unique loaded keys, for diagnostics
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
     bool in_queue = false, promoted = false;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -144,9 +145,61 @@ bool rec_of(const GraphicsKey& key, Rec* r) {
     return true;
 }
 
+// Only failed keys need detail. Match the same bytes as prewarm_take, including state and sampler variants.
+// The exit path can flush while replay or a worker is still running. Never take g_mu while holding this lock.
+struct Rejection {
+    Rec rec;
+    uint32_t record = 0;  // zero for live-only failures
+    const char* prewarm = "-", *live = "-";
+    unsigned long long ready = 0, deferred = 0, skipped = 0, presents = 0, first = 0, last = 0;
+};
+struct PipelineDiagnostics {
+    std::array<Rejection, 32> rows{};
+    size_t used = 0;
+    unsigned long long omitted = 0, deferred = 0, skipped = 0, geometry_ready = 0;
+    unsigned long long logic_ready = 0, logic_missing = 0, xfb_begin = 0, xfb_draw = 0;
+};
+std::mutex g_diag_mu;
+PipelineDiagnostics g_diag;
+
+void note_failure(const Rec& rec, uint32_t record, const char* reason) {
+    std::lock_guard lock(g_diag_mu);
+    size_t i = 0;
+    while (i < g_diag.used && std::memcmp(&rec, &g_diag.rows[i].rec, sizeof rec)) ++i;
+    if (i == g_diag.rows.size()) { ++g_diag.omitted; return; }
+    auto& row = g_diag.rows[i];
+    if (i == g_diag.used) {
+        ++g_diag.used;
+        row.rec = rec;
+    }
+    if (record) {
+        row.record = record;
+        row.prewarm = reason;
+    } else {
+        row.live = reason;
+    }
+}
+
+void report_diagnostics(bool reset) {
+    if (!pipeline_diagnostics_enabled()) return;
+    std::lock_guard lock(g_diag_mu);
+    NXLOG_I(kTag, "pipeline diagnostics: skipped=%llu deferred=%llu geometry_direct_ready=%llu "
+                  "unsupported_logic_ready=%llu unsupported_logic_null=%llu "
+                  "unsupported_xfb_begin=%llu unsupported_xfb_draw=%llu omitted_builds=%llu",
+            g_diag.skipped, g_diag.deferred, g_diag.geometry_ready, g_diag.logic_ready, g_diag.logic_missing, g_diag.xfb_begin, g_diag.xfb_draw, g_diag.omitted);
+    for (size_t i = 0; i < g_diag.used; ++i) {
+        const auto& r = g_diag.rows[i];
+        NXLOG_I(kTag, "pipeline rejection: record=%u prewarm=%s live=%s ready=%llu deferred=%llu skipped=%llu "
+                      "replay_intervals=%llu first=%llu last=%llu",
+                r.record, r.prewarm, r.live, r.ready, r.deferred, r.skipped, r.presents, r.first, r.last);
+    }
+    if (reset) g_diag = {};
+}
+
 // The key of a record with stand-in shaders from the shader cache, and its layout (the shared one of the same descriptors, so the same
 // VkPipelineLayout the game's program gets). Any thread; takes no lock of this file.
-bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl) {
+bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl, const char** failure = nullptr) {
+    if (failure) *failure = "shader-cache";
     if (!shader_cache().is_open()) return false;
     std::memset(&k, 0, sizeof k);
     for (int i = 0; i < 3; ++i) {
@@ -155,10 +208,12 @@ bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl) {
         if (!k.stage[i]) return false;
     }
     std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
+    if (failure) *failure = "volume-layer";
     if (k.volume_layer > 1 || (k.volume_layer && !device().features().vertex_layer_ext)) return false;
     k.uint_samplers = r.uint_samplers;
     const ShaderInfo* st6[6] = {k.stage[0], k.stage[1], k.stage[2], nullptr, nullptr, nullptr};
     pl = prog_layout(st6);
+    if (failure) *failure = pl ? "no-handle" : "layout";
     return pl != nullptr;
 }
 
@@ -235,15 +290,20 @@ void worker_main() {
             draw = std::move(j->draw);
         }
         VkPipeline p = VK_NULL_HANDLE;
+        const char* failure = "no-handle";
         {
             NXFT("prewarm.build");
             GraphicsKey k;
             const ProgLayout* pl = nullptr;
-            if (draw) p = build_graphics_pipeline(draw->key, *draw->layout);
-            else if (stub_key(j->rec, k, pl)) p = build_graphics_pipeline(k, *pl);
+            if (draw) p = build_graphics_pipeline(draw->key, *draw->layout, &failure);
+            else if (stub_key(j->rec, k, pl, &failure)) p = build_graphics_pipeline(k, *pl, &failure);
         }
         {
             std::lock_guard<std::mutex> lk(g_mu);
+            if (!p && pipeline_diagnostics_enabled()) {
+                if (draw) pipeline_live_failure(draw->key, failure);
+                else note_failure(j->rec, j->record, failure);
+            }
             if (!p && !draw && j->draw && !g_stop) {
                 // A draw adopted an in-flight record whose stand-in shaders failed. Try its live stages exactly once.
                 if (j->draw->retry_at_draw) {
@@ -343,6 +403,51 @@ void saver_main() {
 
 }  // namespace
 
+bool pipeline_diagnostics_enabled() {
+    static const bool enabled = config_get_bool("nvn", "pipeline_diagnostics", false);
+    return enabled;
+}
+
+void pipeline_live_failure(const GraphicsKey& key, const char* reason) {
+    Rec rec;
+    if (rec_of(key, &rec)) note_failure(rec, 0, reason);
+    else {
+        std::lock_guard lock(g_diag_mu);
+        ++g_diag.omitted;
+    }
+}
+
+void pipeline_draw_result(const GraphicsKey& key, bool ready, bool deferred, bool missing_logic_op) {
+    std::lock_guard lock(g_diag_mu);
+#ifdef __APPLE__
+    if (ready && key.stage[2] && !key.xfb && !device().features().geometry_shader) ++g_diag.geometry_ready;
+#endif
+    if (missing_logic_op) ++(ready ? g_diag.logic_ready : g_diag.logic_missing);
+    if (!ready) ++(deferred ? g_diag.deferred : g_diag.skipped);
+    if (!g_diag.used) return;
+    Rec rec;
+    if (!rec_of(key, &rec)) return;
+    for (size_t i = 0; i < g_diag.used; ++i) {
+        auto& row = g_diag.rows[i];
+        if (std::memcmp(&rec, &row.rec, sizeof rec)) continue;
+        if (ready) ++row.ready;
+        else if (deferred) ++row.deferred;
+        else {
+            const auto present = counters().presents.load(std::memory_order_relaxed);
+            if (!row.skipped || row.last != present) ++row.presents;
+            if (!row.skipped) row.first = present;
+            row.last = present;
+            ++row.skipped;
+        }
+        break;
+    }
+}
+
+void pipeline_unsupported_xfb(bool draw) {
+    std::lock_guard lock(g_diag_mu);
+    ++(draw ? g_diag.xfb_draw : g_diag.xfb_begin);
+}
+
 bool prewarm_init() {
     // Read [nvn] gpl before anything is queued. It used to be consulted lazily by the first draw, which is after the prewarm has
     // already queued every recorded key: on a machine that dies during the first-frame pipeline batch, the "pipeline libraries off"
@@ -368,6 +473,7 @@ bool prewarm_init() {
         g_rec_jobs.resize(g_recs.size());
         for (size_t i = 0; i < g_recs.size(); ++i) {
             auto j = std::make_shared<PrewarmJob>();
+            j->record = static_cast<uint32_t>(i + 1);
             j->rec = g_recs[i];
             j->digest = digest_of(j->rec);
             g_rec_jobs[i] = j;
@@ -581,6 +687,7 @@ void prewarm_shutdown() {
             static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_stats.failed), static_cast<unsigned long long>(g_stats.taken),
             static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms, static_cast<unsigned long long>(g_stats.linked_meanwhile),
             static_cast<unsigned long long>(g_stats.claimed));
+    report_diagnostics(true);
     g_inited = false;
     g_stats = PrewarmStats{};
     g_recs.clear();
@@ -619,7 +726,10 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
     gpl_program(stages, prewarm_program(stages) != 0);
 }
 
-void flush_caches() { pipeline_cache_flush(); }
+void flush_caches() {
+    report_diagnostics(false);  // windowed play exits without prewarm_shutdown
+    pipeline_cache_flush();
+}
 
 // Gauges (nxrt/gauge.h). The callbacks take g_mu; they are removed before the containers they read are destroyed.
 namespace {

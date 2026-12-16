@@ -49,6 +49,9 @@
 #include "extras/nav_ribbon.h"
 #include "extras/overlay_composite.h"
 #include "fps_stats.h"
+#if defined(__linux__)
+#include "linux_overlay_font.h"
+#endif
 
 namespace nxrt::gfx {
 namespace {
@@ -754,12 +757,22 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     {
         bool font_loaded = false;
         std::error_code ec;
+        auto load_system_font = [&](const char* path, int index) {
+            if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+            ImFontConfig fc;
+            fc.Flags |= ImFontFlags_NoLoadError;
+            fc.FontNo = index;
+            if (!io.Fonts->AddFontFromFileTTF(path, 0.0f, &fc)) return false;
+            NXLOG_I(kTag, "overlay font loaded: %s face=%d", path, index);
+            return true;
+        };
+#if defined(__linux__)
+        font_loaded = detail::load_linux_overlay_face(detail::match_overlay_face(), load_system_font);
+#else
         static const char* const kCjkFonts[] = {
 #if defined(__APPLE__)
             "/System/Library/Fonts/PingFang.ttc",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
-#elif defined(__linux__)
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 #else
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
@@ -767,16 +780,12 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
 #endif
         };
         for (const char* path : kCjkFonts) {
-            if (std::filesystem::exists(path, ec) && !ec) {
-                ImFontConfig fc;
-                fc.FontNo = 0;
-                if (io.Fonts->AddFontFromFileTTF(path, 0.0f, &fc) != nullptr) {
-                    NXLOG_I(kTag, "overlay font loaded: %s", path);
-                    font_loaded = true;
-                    break;
-                }
+            if (load_system_font(path, 0)) {
+                font_loaded = true;
+                break;
             }
         }
+#endif
         // The face this build ships (Source Han Sans SC, SIL OFL-1.1): one pan-CJK font covers Latin, kana, Hangul and
         // the CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of
         // '?'. It is the primary font when no system CJK face was found, and merged last otherwise - a glyph the system
@@ -1708,7 +1717,7 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
 void Overlay::Impl::draw_perf_hud(const FrameInfo& f, double now_s) {
     refresh_perf_hud(now_s);
     ImFont* font = ImGui::GetFont();
-    const bool zh = counter_lang_zh.load(std::memory_order_relaxed);
+    const bool zh = counter_lang_zh.load(std::memory_order_relaxed) && font->IsGlyphInFont(0x8bbe);
     const float sz = std::clamp(std::round(static_cast<float>(f.extent.height) / 68.f), 12.f, 26.f);
     const float line_h = sz * 1.24f;
     const float pad_x = sz * 0.75f;

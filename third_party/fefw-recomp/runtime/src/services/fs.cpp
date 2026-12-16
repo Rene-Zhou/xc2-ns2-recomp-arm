@@ -568,6 +568,7 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     return img;
 }
 
+#ifdef _WIN32
 // The RomFS of an add-on content: [aoc] dir (default game/dlc) / <16 hex data id> / romfs, the layout the Switch 2
 // package extracts to (HANDOVER 63). Built on first use, one image per content.
 std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
@@ -607,6 +608,7 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
     cache[id] = img;
     return img;
 }
+#endif
 
 std::shared_ptr<Service> make_event_notifier() {
     auto ev = std::make_shared<ServiceEvent>(false);

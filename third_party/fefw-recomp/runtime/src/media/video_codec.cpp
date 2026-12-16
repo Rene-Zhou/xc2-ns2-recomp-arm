@@ -33,6 +33,9 @@
 #endif
 #include <condition_variable>
 #include <fstream>
+#ifdef NXRT_MEDIA_TEST_EVENTS
+#include <functional>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -222,7 +225,12 @@ const OsFns& os() {
     static const OsFns f = [] {
         OsFns o{};
         o.init_event = module_find_symbol("_ZN2nn2os15InitializeEventEPNS0_9EventTypeEbNS0_14EventClearModeE");
-        o.signal_event = module_find_symbol("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
+        constexpr const char* signal_event = "_ZN2nn2os11SignalEventEPNS0_9EventTypeE";
+        o.signal_event = module_find_symbol(signal_event);
+#ifdef NXRT_MEDIA_TEST_EVENTS
+        // The synthetic player has no SDK module. Let it observe guest fence wakeups.
+        if (!o.signal_event && hle_lookup(signal_event)) o.signal_event = hle_address(signal_event);
+#endif
         o.clear_event = module_find_symbol("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
         o.finalize_event = module_find_symbol("_ZN2nn2os13FinalizeEventEPNS0_9EventTypeE");
         o.trywait_event = module_find_symbol("_ZN2nn2os12TryWaitEventEPNS0_9EventTypeE");
@@ -319,13 +327,14 @@ struct Decoder {
     Dav1dContext* av1 = nullptr;
 #endif
     // The output-buffer protocol, as the SDK's own library implements it (dm/host/hle_codec_video.c in the NX profile):
-    //   register / release put the index in both queues below; Acquire pops the acquirable queue and answers Result 3604
-    //   when it is empty; the decoder writes held pictures into the buffers waiting in "pend", marks the buffer filled and
+    //   registration and a valid release leave the index waiting for a picture. Acquire pops the FIFO or answers Result 3604
+    //   when it is empty. The decoder writes held pictures into the buffers waiting in "pend", marks the buffer filled and
     //   signals that buffer's generation; properties answer 3604 until the buffer is filled. The client polls the sync handle
     //   and then reads, which is why nothing here may block or complete a fence early (2026-11-21).
     struct Slot {
         bool reg = false;
         uint64_t gen = 1;          // bumped on every release
+        bool acquired = false;     // handed to the client, independently of picture readiness
         bool filled = false;
         uint64_t filled_gen = 0;   // the generation that was filled
         uint16_t w = 0, h = 0;
@@ -347,6 +356,9 @@ struct Decoder {
     std::atomic<uint32_t> completed_early{0};             // acquires that completed their fence with no picture to pair (a film's first acquire)
     std::condition_variable cv;
     bool stop = false;
+#ifdef NXRT_MEDIA_TEST_EVENTS
+    std::function<void(uint64_t)> before_fallback;
+#endif
     bool worker_started = false;
     uint64_t next_seq = 1;
     std::atomic<uint64_t> done_seq{0};
@@ -356,9 +368,9 @@ struct Decoder {
     bool started = false;                                 // between Start*Decoder and Stop*Decoder: only then is input "ready"
     bool eos_pending = false;                             // end of stream seen, but the pictures before it have not all gone
     bool eos_queued = false;                              // the end-of-stream marker is already queued: the client resubmits it endlessly
-    bool film_end_signaled = false;                       // end-of-stream cleanup already ran (EOS packet or finalize)
+    bool film_end_signaled = false;                       // protected by mu, survives Flush until new input
 
-    uint64_t pictures = 0;
+    std::atomic<uint64_t> pictures{0};                     // updated during decode, also read by guest diagnostics
 };
 
 void worker_loop(Decoder& d);   // decodes pending packets ahead of the player (defined with the codec handlers below)
@@ -510,19 +522,38 @@ Picture to_nv12(const vpx_image_t* img, int64_t pts) {
 }
 #endif
 
+// Audio follows the furthest picture delivered across live streams. Flush starts
+// a new timeline for just its decoder, even when another decoder is still active.
+// Keep this lock separate from g_reg_mu: assign already holds the decoder lock.
+std::mutex g_film_pts_mu;
+std::map<uint32_t, int64_t> g_stream_pts;
+std::atomic<int64_t> g_film_video_pts{0};
+
+void advance_film_pts(uint32_t id, int64_t pts) {
+    {
+        std::lock_guard<std::mutex> lk(g_film_pts_mu);
+        auto& latest = g_stream_pts[id];
+        latest = std::max(latest, pts);
+        if (pts <= g_film_video_pts.load(std::memory_order_relaxed)) return;
+        g_film_video_pts.store(pts, std::memory_order_relaxed);
+    }
+    movie_adec_video_advanced();
+}
+
+void reset_film_pts(uint32_t id) {
+    std::lock_guard<std::mutex> lk(g_film_pts_mu);
+    if (!g_stream_pts.erase(id)) return;
+    int64_t latest = 0;
+    for (const auto& stream : g_stream_pts) latest = std::max(latest, stream.second);
+    g_film_video_pts.store(latest, std::memory_order_relaxed);
+}
+
 // Copies `p` into the pool's image. The picture decides the pool's size: the preference the library computed is not needed for
 // the copy, and the frame properties reported to it come from the same picture, so a stale or rounded preference cannot crop it.
-// The time of the last picture actually handed to the client. The film's audio track is only its rhythm source, so it is not
-// allowed to run ahead of this: during the loading screen the picture thread is starved for seconds, and an audio clock that
-// kept going made the player skip the picture forward to catch up with it (measured 2026-11-21).
-std::atomic<int64_t> g_film_video_pts{0};
-void place(Pool& pool, uint32_t index, const Picture& p) {
+void place(uint32_t decoder_id, Pool& pool, uint32_t index, const Picture& p) {
     pool.w = p.w;
     pool.h = p.h;
-    if (p.pts > g_film_video_pts.load(std::memory_order_relaxed)) {
-        g_film_video_pts.store(p.pts, std::memory_order_relaxed);
-        movie_adec_video_advanced();
-    }
+    advance_film_pts(decoder_id, p.pts);
     const size_t pw = pool.w, ph = pool.h;
     std::vector<uint8_t>& image = pool.img(index);
     image.assign(pw * ph + pw * ph / 2, 0);
@@ -545,7 +576,7 @@ bool assign(Decoder& d) {
         Picture p = std::move(d.ready.front());
         d.ready.pop_front();
         auto it = d.pools.find(index);
-        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(*pool, index, p);
+        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(d.id, *pool, index, p);
         else note_error("decoder %u: buffer %u has no image pool", d.id, index);
         if (index < d.slot.size()) {
             Decoder::Slot& s = d.slot[index];
@@ -640,6 +671,18 @@ void after_change(::Ctx* c, Decoder& d, bool fences) {
 
 }  // namespace
 
+#ifdef NXRT_MEDIA_TEST_EVENTS
+// Keep the worker in its wait predicate until the test releases the stale Acquire.
+void video_test_hold_worker(uint64_t guest_decoder, std::function<void(uint64_t)> before_fallback) {
+    auto d = dec_of(guest_decoder);
+    {
+        std::lock_guard<std::mutex> lk(d->mu);
+        d->before_fallback = std::move(before_fallback);
+    }
+    d->cv.notify_all();
+}
+#endif
+
 int64_t media_film_video_pts() { return g_film_video_pts.load(std::memory_order_relaxed); }
 
 bool media_decoder_has_backlog() {
@@ -692,12 +735,14 @@ void media_dump_state(const char* why) {
 // context, which is the only place a guest event may be signalled.
 void media_drain_signals(::Ctx* c) {
     if (!c || g_signals_owed.load(std::memory_order_relaxed) <= 0) return;
+    // Claim the current work before scanning. A worker may complete another fence
+    // after its decoder has been visited, so leave that wakeup for the next SVC.
+    if (g_signals_owed.exchange(0, std::memory_order_acq_rel) <= 0) return;
     std::vector<std::shared_ptr<Decoder>> decs;
     {
         std::lock_guard<std::mutex> lk(g_reg_mu);
         for (auto& e : g_decoders) decs.push_back(e.second);
     }
-    bool any = false;
     for (auto& d : decs) {
         for (uint64_t evt : take_reached(d->id, 0)) {
             gcall(c, os().signal_event, evt);
@@ -705,7 +750,6 @@ void media_drain_signals(::Ctx* c) {
                 static std::atomic<uint32_t> n{0};
                 if (n.fetch_add(1, std::memory_order_relaxed) < 20) NXLOG_I("vcodec", "signal event %llx (decoder %u)", (unsigned long long)evt, d->id);
             }
-            any = true;
         }
         // The submission-ready event too: the client stops feeding packets when the decoder holds too many pictures and
         // waits for this, and a client that stops feeding also stops calling, so it has to be raised from another thread's
@@ -720,12 +764,8 @@ void media_drain_signals(::Ctx* c) {
                 d->want_submit_signal = false;
             }
         }
-        if (signal) {
-            gcall(c, os().signal_sysevent, reinterpret_cast<uint64_t>(d->submit_event));
-            any = true;
-        }
+        if (signal) gcall(c, os().signal_sysevent, reinterpret_cast<uint64_t>(d->submit_event));
     }
-    if (any) g_signals_owed.store(0, std::memory_order_relaxed);
 }
 
 namespace {
@@ -1165,9 +1205,12 @@ void finalize_decoder(::Ctx* c) {
         }
         d->cv.notify_all();
         if (d->worker.joinable()) d->worker.join();
+        bool signal_film_end;
         {
             std::lock_guard<std::mutex> dlk(d->dec_mu);
             std::lock_guard<std::mutex> lk(d->mu);
+            signal_film_end = !d->film_end_signaled;
+            d->film_end_signaled = true;
             vpx_close(*d);
 #if NXRT_HAVE_DAV1D
             av1_close(*d);
@@ -1177,17 +1220,14 @@ void finalize_decoder(::Ctx* c) {
             if (d->ff) { ffdec_destroy(d->ff); d->ff = nullptr; }
 #endif
         }
-        if (!d->film_end_signaled) {
-            d->film_end_signaled = true;
+        if (signal_film_end) {
             movie_adec_film_end();
 #ifdef _WIN32
             hitch_note_film_end();
 #endif
         }
-        if (no_live_decoders) {
-            g_film_video_pts.store(0, std::memory_order_relaxed);
-            set_film_active(false);
-        }
+        reset_film_pts(d->id);
+        if (no_live_decoders) set_film_active(false);
         NXLOG_I("vcodec", "decoder %u finalized after %llu pictures", d->id, (unsigned long long)d->pictures);
         s_destroyed++;
         wr64(g, 0);
@@ -1255,27 +1295,33 @@ void flush_decoder(::Ctx* c) {
     auto d = dec_of(A(0));
     if (!d) { RET(0); return; }
     {
+        // Match decode_one and Finalize. An in-flight packet must finish publishing
+        // before we discard its output and close the codec it was using.
+        std::lock_guard<std::mutex> dlk(d->dec_mu);
         std::lock_guard<std::mutex> lk(d->mu);
-        // Flush: decoded pictures are dropped; every registered buffer goes back to waiting for a picture (the release path
-        // bumps the generation, so an old fence handle does not read a stale image).
+        if (d->stop) { RET(0); return; }
+        d->pending.clear();
+        d->ready.clear();
+        d->eos_queued = false;
+        d->eos_pending = false;
+        reset_film_pts(d->id);
+        // Rebuild from registrations once, including buffers still waiting at Flush.
+        d->pend.clear();
+        d->fifo.clear();
         for (uint32_t i = 0; i < d->slot.size(); ++i) {
             Decoder::Slot& s = d->slot[i];
             if (!s.reg) continue;
-            s.filled = false;
-            s.gen++;
-            s.w = s.h = 0;
-            s.ts = 0;
-            s.eos = false;
-            if (d->pend.size() < 32) d->pend.push_back(i);
+            s = Decoder::Slot{true, s.gen + 1};
+            d->pend.push_back(i);
             if (d->fifo.size() < 8) d->fifo.push_back(i);
         }
-        d->ready.clear();
         vpx_close(*d);
 #if NXRT_HAVE_DAV1D
         av1_close(*d);   // the next packet after a flush starts at a key frame and carries the sequence header again
 #endif
         d->want_submit_signal = true;
     }
+    d->cv.notify_all();
     if (g_log) NXLOG_I("vcodec", "decoder %u flushed", d->id);
     after_change(c, *d, true);
     RET(0);
@@ -1328,44 +1374,45 @@ void submission_event_ret(::Ctx* c) {   // (dec) -> SystemEventType*
 }
 // Decodes one queued packet into pictures (no d.mu held while the decode runs, so the player's Acquire never waits on it).
 // Holding d.dec_mu before popping from d.pending preserves strict packet order whenever both the worker and Acquire call decode_one.
-void decode_one(Decoder& d) {
+void decode_one(Decoder& d, uint64_t acquire_seq = 0) {
     std::vector<Picture> out;
-    bool is_eos = false;
     {
         std::lock_guard<std::mutex> dlk(d.dec_mu);   // serialize pop + decode so packets never overtake each other
         Pending p;
         {
             std::lock_guard<std::mutex> lk(d.mu);
-            if (d.pending.empty()) return;
+            // Flush may have recycled the slot while Acquire waited for dec_mu. Leave
+            // the new stream's packets for its worker, even if only EOS remains.
+            if (d.stop || d.pending.empty()) return;
+            if (acquire_seq && d.slot[static_cast<uint32_t>(acquire_seq)].gen != (acquire_seq >> 32)) return;
             p = std::move(d.pending.front());
             d.pending.pop_front();
+            // Input can become writable without producing a picture (e.g. dav1d
+            // frame delay), even if an earlier SVC already scanned the full queue.
+            if (d.pending.size() == kRefuseAt - 1 && d.want_submit_signal)
+                g_signals_owed.fetch_add(1, std::memory_order_relaxed);
         }
-        is_eos = p.eos;
         if (!p.data.empty()) decode_into(d, p.data.data(), p.data.size(), p.pts, out);
         if (p.eos) {
-            d.film_end_signaled = true;
             player_trace_eos();   // from here no new picture is expected: the dump that follows is the hand-back, or its absence
             movie_adec_film_end();   // the placeholder audio track ends with the picture; the player's finish covers every track
             if (d.vpx_ok || d.av1) decode_into(d, nullptr, 0, p.pts, out);   // drain
-            d.eos_pending = true;
-            NXLOG_I("vcodec", "decoder %u: end of stream after %llu pictures (%zu still queued)", d.id,
-                    (unsigned long long)d.pictures, d.pending.size());
 #ifdef _WIN32
             hitch_note_film_end();   // the hitch summaries say how long ago this was, so a slow stretch after a cutscene is visible
 #endif
         }
-        if (out.empty()) {
-            if (is_eos) {
-                std::lock_guard<std::mutex> lk(d.mu);
-                d.eos_pending = true;
-                NXLOG_I("vcodec", "decoder %u: end of stream waiting for the drain (%zu pictures in hand, %llu read so far)", d.id,
-                        d.ready.size(), (unsigned long long)s_read.load());
-            }
-            return;
-        }
+        if (out.empty() && !p.eos) return;
         {
             std::lock_guard<std::mutex> lk(d.mu);
-            if (d.first_picture_ms < 0 && d.t_first_packet.time_since_epoch().count() != 0) {
+            // Publish EOS together with drained pictures so a concurrent assign()
+            // cannot put the marker in a buffer ahead of the last picture.
+            if (p.eos) {
+                d.film_end_signaled = true;
+                d.eos_pending = true;
+                NXLOG_I("vcodec", "decoder %u: end of stream after %llu pictures (%zu still queued)", d.id,
+                        (unsigned long long)d.pictures, d.pending.size());
+            }
+            if (!out.empty() && d.first_picture_ms < 0 && d.t_first_packet.time_since_epoch().count() != 0) {
                 d.first_picture_ms = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - d.t_first_packet).count());
                 NXLOG_I("vcodec", "decoder %u: first picture %lld ms after its first packet", d.id, d.first_picture_ms);
@@ -1401,6 +1448,9 @@ void worker_loop(Decoder& d) {
             const bool fresh = std::chrono::steady_clock::now() - born < std::chrono::seconds(10);
             const size_t ahead = fresh ? kAheadStartup : kAhead;
             if (d.stop || d.pending.empty()) return d.stop;
+#ifdef NXRT_MEDIA_TEST_EVENTS
+            if (d.before_fallback) return false;
+#endif
             // The end-of-stream marker is metadata, not a picture: decoding it marks the last picture already waiting. Holding it
             // behind the preload deadlocked the film - the client waited for the mark before reading, and the decoder waited for
             // the client to read before reaching the mark (measured 2026-11-22: the marker only appeared at teardown). So a
@@ -1448,11 +1498,12 @@ void submit_packet(::Ctx* c, uint64_t dec, const uint8_t* data, size_t size, int
     film_trace("submit", size, static_cast<unsigned long long>(pts), eos ? 1 : 0);
     auto d = dec_of(dec);
     if (!d) { RET(0); return; }
-    if (d->t_first_packet.time_since_epoch().count() == 0) d->t_first_packet = std::chrono::steady_clock::now();
     s_packets++;
     bool fences = false;
     {
         std::unique_lock<std::mutex> lk(d->mu);
+        if (d->stop) { RET(0); return; }
+        if (d->t_first_packet.time_since_epoch().count() == 0) d->t_first_packet = std::chrono::steady_clock::now();
         // Never block: this runs on the player's own thread (the library submits from it), and waiting here froze the player
         // (2026-11-18: one frame read, green picture, no VideoFrame after that). The queue holds the film's packets instead.
         Pending p;
@@ -1488,13 +1539,16 @@ void submit_packet(::Ctx* c, uint64_t dec, const uint8_t* data, size_t size, int
             RET(0);
             return;
         }
+        // Flush may just be teardown after EOS. Rearm Finalize only when a
+        // new stream actually submits input, even if the worker has yet to run.
+        if (!d->eos_queued) d->film_end_signaled = false;
         if (eos) d->eos_queued = true;
         d->pending.push_back(std::move(p));
         // Never decode here: the adapter thread submits the whole movie ahead, and a decode per submit (23 ms) left it no time to
         // service the player (the acquire-to-read gap was 48-69 ms with the copies at 1.1-1.7 ms, 2026-11-18). The worker decodes
         // ahead instead; this only wakes it.
         d->cv.notify_all();
-        assign(*d);
+        fences = assign(*d);   // signal fences completed by this Submit on the calling guest thread
         d->want_submit_signal = true;
         g_signals_owed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1514,6 +1568,11 @@ void submit_av1(::Ctx* c) {   // (dec, data, size, pts, eos): SDK 3.0.1
 }
 void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
     film_trace("acquire", 0, 0, 0);
+    auto no_buffer = [&] {
+        if (A(0)) wr32(A(0), 0);
+        if (A(1)) { wr64(A(1), 0); wr64(A(1) + 8, 0); }
+        RET(kResultNoBuffer);
+    };
     auto d = dec_of(A(2));
     uint32_t index = 0;
     uint64_t seq = 0;
@@ -1530,10 +1589,7 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
             if (qk < 24)
                 NXLOG_I("vcodec", "acquire -> 3604 (no buffer): pend %zu fifo 0 held %zu pending %zu | the client has to come back later",
                         n_pend, n_held, n_pending);
-            if (A(0)) wr32(A(0), 0);
-            if (A(1)) { wr64(A(1), 0); wr64(A(1) + 8, 0); }
-            RET(kResultNoBuffer);
-            return;
+            return no_buffer();
         } else {
             index = d->fifo.front();
             d->fifo.pop_front();
@@ -1544,14 +1600,22 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
             // lock, so the picture exists before the client arms anything. main has this first-frame fallback; the protocol
             // rewrite dropped it, and without it the player stalls on runs where the other acquire path gets through.
             for (int tries = 0; d->ready.empty() && !d->pending.empty() && !d->stop && tries < 8; ++tries) {
+#ifdef NXRT_MEDIA_TEST_EVENTS
+                auto before_fallback = d->before_fallback;
+#endif
                 lk.unlock();
-                decode_one(*d);
+#ifdef NXRT_MEDIA_TEST_EVENTS
+                if (before_fallback) before_fallback(seq);
+#endif
+                decode_one(*d, seq);
                 lk.lock();
+                // Flush may have returned this slot to the FIFO while the lock was dropped.
+                if (d->slot[index].gen != (seq >> 32) || d->stop) return no_buffer();
             }
             // Hand the buffer out as it is: the client waits on its sync handle and polls the properties, exactly as the SDK's
             // own library expects. It becomes readable once the decoder writes a picture into it (assign fills the slot).
-            if (d->slot[index].filled && !d->ready.empty()) assign(*d);
             fences = assign(*d);
+            d->slot[index].acquired = true;
         }
     }
     g_last_acquire_ns.store(now_ns(), std::memory_order_relaxed);
@@ -1563,10 +1627,12 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
     if (d) {
         // Always, first 16: the film's first second decides whether it plays, and this is what says why (2026-11-21).
         static std::atomic<uint32_t> n{0};
-        if (n.fetch_add(1, std::memory_order_relaxed) < 16)
+        if (n.fetch_add(1, std::memory_order_relaxed) < 16) {
+            std::lock_guard<std::mutex> lk(d->mu);
             NXLOG_I("vcodec", "decoder %u: acquire -> index %u gen %llu (held %zu, pending %zu, pend %zu, fifo %zu, pool %u)",
                     d->id, index, static_cast<unsigned long long>(seq >> 32), d->ready.size(), d->pending.size(), d->pend.size(),
                     d->fifo.size(), [&] { auto it = d->pools.find(index); Pool* p = it == d->pools.end() ? nullptr : pool_of(it->second); return p ? p->count() : 0u; }());
+        }
     }
     if (d) after_change(c, *d, fences);
     RET(0);
@@ -1579,11 +1645,15 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
         {
             std::lock_guard<std::mutex> lk(d->mu);
             const uint32_t i = static_cast<uint32_t>(A(1));
-            if (i < d->slot.size() && d->slot[i].reg) {
+            // Flush revokes earlier acquisitions. Accept only outstanding returns,
+            // without inferring a decoder generation from the guest's pre-fence.
+            if (i < d->slot.size() && d->slot[i].reg && d->slot[i].acquired) {
                 Decoder::Slot& s = d->slot[i];
+                s.acquired = false;
                 s.gen++;                 // the next picture written here signals this generation
+                // A slot released before its fence completes is already waiting.
+                if (s.filled) d->pend.push_back(i);
                 s.filled = false;
-                if (d->pend.size() < 32) d->pend.push_back(i);
                 if (d->fifo.size() < 8) d->fifo.push_back(i);
                 gen = s.gen;
             }

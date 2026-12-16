@@ -29,7 +29,8 @@ hid::StickValue adjust_look_stick(hid::StickValue right, const PadSettings& cfg)
 // The Switch button bits the built-in mapping gives a physical source (the kPadDefault case of map_pad), for a pad with the printed labels
 // A B X Y on SOUTH EAST WEST NORTH (label_abxy true: South A, East B, West X, North Y; false: South B, East A, West Y, North X).
 // LEFT_TRIGGER -> ZL, RIGHT_TRIGGER -> ZR, the other sources as in map_pad. Returns 0 for kCount.
-uint64_t pad_default_buttons(PadSrc src, bool label_abxy);
+// Apply optional pair swaps after resolving labels or positions, before explicit per-source overrides.
+uint64_t pad_default_buttons(PadSrc src, bool label_abxy, bool swap_ab = false, bool swap_xy = false);
 
 // Gyro and accelerometer in SDL axes (m/s^2, rad/s) to the six-axis sample the hid service stores (G, revolutions per second), the
 // mapping that smo-recomp uses: accel = (-ax, ay, -az) / 9.80665, gyro = (-gx, gy, -gz) / (2 pi) * cfg.gyro_scale. A pad lying still, face up

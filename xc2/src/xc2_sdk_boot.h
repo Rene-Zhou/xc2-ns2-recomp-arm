@@ -14,11 +14,10 @@
 #include <string_view>
 
 namespace xc2 {
-// nninitStartup and nnMain each reserve a region from the same alias window.
-// Because VammManager places each reservation at a random offset inside the
-// alias window alongside small MapSharedMemory views, capping at a quarter of
-// a reduced window leaves room for both reservations (while exceeding the
-// console's 10.5 GiB physical memory pool).
+// nninitStartup and nnMain each request a 60 GiB virtual arena. Size for the
+// virtual block advances, which can exceed the bytes physically committed.
+// Leave a third of a reduced window for SDK metadata, guards, alignment gaps
+// and smaller reservations. Explicit caps still apply independently of auto.
 inline uint64_t clamp_vamm_region_size(uint64_t requested, uint64_t usable_alias, int64_t override_gb) {
     if (override_gb < 0) return requested;
     if (override_gb > 0) {
@@ -26,9 +25,10 @@ inline uint64_t clamp_vamm_region_size(uint64_t requested, uint64_t usable_alias
         if (gib > (UINT64_MAX >> 30)) return requested;
         return (std::min)(requested, gib << 30);
     }
-    if (usable_alias >= nxrt::mem::kAliasSize) return requested;
+    constexpr uint64_t arena_request = 60ull << 30;
+    if (requested != arena_request || usable_alias >= nxrt::mem::kAliasSize) return requested;
     constexpr uint64_t alignment = 0x200000;
-    return (std::min)(requested, (usable_alias / 4) & ~(alignment - 1));
+    return (std::min)(requested, (usable_alias / 3) & ~(alignment - 1));
 }
 
 inline int64_t vamm_region_override(const char* value) {
@@ -44,6 +44,17 @@ inline int64_t vamm_region_override(const char* value) {
     return result.ec == std::errc{} ? gib : 0;
 }
 
+inline uint64_t vamm_region_size(uint64_t requested, const char* source) {
+    const auto alias = nxrt::mem::alias_size();
+    const auto size = clamp_vamm_region_size(requested, alias,
+        vamm_region_override(std::getenv("XC2_301_VAMM_REGION_GB")));
+    if (size < requested)
+        NXLOG_W("boot", "VAMM region clamped: requested 0x%llx, clamped 0x%llx, alias_size() 0x%llx (%s)",
+                static_cast<unsigned long long>(requested), static_cast<unsigned long long>(size),
+                static_cast<unsigned long long>(alias), source);
+    return size;
+}
+
 inline void install_rtld_flag_hook(uint64_t rtld_base) {
     nxrt::hook_add_entry(rtld_base + 0x1470, [](Ctx*, uint64_t site, void*) -> int {
         const auto flag = site - 0x1470 + 0x3000;
@@ -53,7 +64,7 @@ inline void install_rtld_flag_hook(uint64_t rtld_base) {
     });
 }
 
-inline void install_retail_sdk_boot(uint64_t sdk_base, uint32_t main_handle) {
+inline void install_retail_sdk_boot(uint64_t sdk_base, uint32_t main_handle, uint64_t main_base = 0) {
     // The retail SDK compares this boot parameter with the thread handle returned by Horizon.
     // Install after adopting the main guest thread, before its ThreadManager constructor runs.
     if (std::getenv("XC2_301_BOOTPARAM")) {
@@ -77,6 +88,15 @@ inline void install_retail_sdk_boot(uint64_t sdk_base, uint32_t main_handle) {
     // The retail module set omits the startup call that initializes its virtual-address
     // allocator. Invoke the SDK initializer before AllocateAddressRegion uses manager+0x40.
     if (std::getenv("XC2_301_VAMM")) {
+        // The 3.0.1 arena initializer saves x1 in x20, forwards it to the
+        // reservation call and stores it at arena+0x20 on success. Adjust it
+        // before the save so the guest owns both the limit and failure path.
+        if (main_base) {
+            nxrt::hook_add_entry(main_base + 0xb78f80, [](Ctx* c, uint64_t, void*) -> int {
+                c->x[1] = vamm_region_size(c->x[1], "main arena");
+                return 0;
+            });
+        }
         nxrt::hook_add_entry(sdk_base + 0x16dcc0, [](Ctx* c, uint64_t site, void*) -> int {
             const uint64_t mgr = c->x[0];
             uint64_t inited = 0;
@@ -103,16 +123,8 @@ inline void install_retail_sdk_boot(uint64_t sdk_base, uint32_t main_handle) {
                             static_cast<unsigned long long>(mgr), static_cast<unsigned long long>(inited),
                             static_cast<unsigned long long>(after));
             }
-            const uint64_t alias = nxrt::mem::alias_size();
-            const uint64_t requested = c->x[2];
-            const uint64_t size = clamp_vamm_region_size(requested, alias,
-                vamm_region_override(std::getenv("XC2_301_VAMM_REGION_GB")));
-            if (size < requested) {
-                NXLOG_W("boot", "VAMM region clamped: requested 0x%llx, clamped 0x%llx, alias_size() 0x%llx",
-                        static_cast<unsigned long long>(requested), static_cast<unsigned long long>(size),
-                        static_cast<unsigned long long>(alias));
-                c->x[2] = size;
-            }
+            // Already sized arena requests pass through unchanged.
+            c->x[2] = vamm_region_size(c->x[2], "SDK");
             return 0;
         }, nullptr);
         NXLOG_W("boot", "VAMM init hook armed at sdk+0x16dcc0 (XC2_301_VAMM)");

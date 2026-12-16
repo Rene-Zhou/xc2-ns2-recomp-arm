@@ -447,6 +447,25 @@ void adec_flush(::Ctx* c) {
     if (resume_in) d->in_ready.signal();
     RET(0);
 }
+
+// Caller holds d.mu. If the guest has already read every frame, leave EOS pending
+// until ReleaseAudioFrame returns one. The empty frame follows the picture clock.
+bool queue_empty_eos(AudioDecoder& d) {
+    if (d.free_.empty()) return false;
+    const uint64_t f = d.free_.back();
+    d.free_.pop_back();
+    if (const uint64_t buf = rd64(f + kAfBuffer)) {
+        wr64(buf + kBufFilled, 0);
+        wr64(buf + kBufTime, static_cast<uint64_t>(media_film_video_pts()));
+    }
+    wr8(f + 0x10, 1);
+    d.ready.push_back(f);
+    d.last_delivered = f;
+    d.eos_pending = false;
+    d.eos_sent = true;
+    return true;
+}
+
 // Moves decoded sound into free frames (caller holds the lock): PCM into the nn::movie::Buffer the AudioFrame carries, then the
 // output-ready event. A chunk larger than the frame's buffer is cut, which the player hears as a click but never as a stall.
 void deliver_sound(AudioDecoder& d) {
@@ -506,6 +525,9 @@ void deliver_sound(AudioDecoder& d) {
         d.eos_sent = true;
         any = true;
         NXLOG_I(kTag, "AudioDecoder: end of stream marked on the last audio frame");
+    } else if (d.eos_pending && d.sound.empty() && queue_empty_eos(d)) {
+        any = true;
+        NXLOG_I(kTag, "AudioDecoder: end of stream delivered on a returned frame");
     }
     if (any) signal_output_ready(d);
     constexpr size_t kSoundLowWater = 32;
@@ -541,14 +563,21 @@ void adec_decode_async(::Ctx* c) {
         bool need_out_signal = false;
         {
             std::lock_guard<std::mutex> lk(d->mu);
-            d->eos_pending = true;
+            // The film may already have ended this track before the demuxer's marker arrived.
+            d->eos_pending = !d->eos_sent;
             // All sound chunks may already sit in d->ready when the zero-byte EOS marker arrives.
-            if (d->sound.empty() && !d->ready.empty() && !d->eos_sent) {
-                wr8(d->ready.back() + 0x10, 1);
-                d->eos_pending = false;
-                d->eos_sent = true;
-                need_out_signal = true;
-                NXLOG_I(kTag, "AudioDecoder: end of stream marked on queued audio frame");
+            if (d->sound.empty() && d->eos_pending) {
+                if (!d->ready.empty()) {
+                    wr8(d->ready.back() + 0x10, 1);
+                    d->eos_pending = false;
+                    d->eos_sent = true;
+                    need_out_signal = true;
+                    NXLOG_I(kTag, "AudioDecoder: end of stream marked on queued audio frame");
+                } else {
+                    // A sleeping client cannot poll Acquire to materialize EOS.
+                    // If every frame is lent, Release will retry delivery.
+                    need_out_signal = queue_empty_eos(*d);
+                }
             }
         }
         d->in_ready.signal();
@@ -793,27 +822,14 @@ void movie_adec_film_end() {
                 d->eos_sent = true;
                 to_signal.push_back(d);
                 NXLOG_I(kTag, "AudioDecoder: end of stream signaled on queued frame at the film's end (%zu chunk(s) dropped)", dropped);
-            } else if (!d->free_.empty()) {
-                const uint64_t f = d->free_.back();
-                d->free_.pop_back();
-                const uint64_t buf = rd64(f + kAfBuffer);
-                if (buf) {
-                    wr64(buf + kBufFilled, 0);
-                    wr64(buf + kBufTime, static_cast<uint64_t>(media_film_video_pts()));
-                }
-                wr8(f + 0x10, 1);
-                d->ready.push_back(f);
-                d->last_delivered = f;
-                d->eos_pending = false;
-                d->eos_sent = true;
+            } else if (queue_empty_eos(*d)) {
                 to_signal.push_back(d);
                 NXLOG_I(kTag, "AudioDecoder: end of stream pushed as empty audio frame at the film's end (%zu chunk(s) dropped)", dropped);
-            } else if (const uint64_t target = d->last_acquired ? d->last_acquired : d->last_delivered) {
-                wr8(target + 0x10, 1);
-                d->eos_pending = false;
-                d->eos_sent = true;
-                NXLOG_I(kTag, "AudioDecoder: end of stream marked on the last audio frame at the film's end (%zu chunk(s) dropped)", dropped);
             } else {
+                // Preserve the flag for a guest that re-reads its last frame. A guest that
+                // already consumed it still needs a fresh output and wakeup on release.
+                if (const uint64_t target = d->last_acquired ? d->last_acquired : d->last_delivered)
+                    wr8(target + 0x10, 1);
                 d->eos_pending = true;
             }
         }

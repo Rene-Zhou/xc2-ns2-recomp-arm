@@ -322,6 +322,14 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     }
     if (!nxrt::config_has("fs", "save_dir"))
         nxrt::config_set("fs", "save_dir", std::filesystem::absolute(exefs.parent_path() / "save").string().c_str());
+    if (!nxrt::config_has("aoc", "dir")) {
+        // Both prefill and xc2-play pass the installed ExeFS link. Keep the
+        // runtime's game/dlc fallback when no native add-ons are installed.
+        std::error_code ec;
+        const auto dlc = exefs.parent_path() / "dlc";
+        if (std::filesystem::is_directory(dlc, ec))
+            nxrt::config_set("aoc", "dir", std::filesystem::absolute(dlc).c_str());
+    }
     nxrt::mem::Config memory_config;
     memory_config.heap_section = nxrt::config_get_str("memory", "heap_section", "auto");
     if (!nxrt::mem::init(memory_config)) {
@@ -407,9 +415,10 @@ extern "C" int xc2_rt_main(int argc, char** argv) {
     const auto main_handle = nxrt::kernel::main_thread_adopt(1024 * 1024, "main");
     if (!main_handle) return 1;
     xc2::install_rtld_flag_hook(rtld->base());
+    const auto* main_module = nxrt::module_by_name("main");
     if (const auto* sdk = nxrt::module_by_name("sdk"))
-        xc2::install_retail_sdk_boot(sdk->base(), main_handle);
-    if (const auto* main_module = nxrt::module_by_name("main")) {
+        xc2::install_retail_sdk_boot(sdk->base(), main_handle, main_module ? main_module->base() : 0);
+    if (main_module) {
         nxrt::FrameLimiter* limiter = nullptr;
         void (*on_boundary)() = nullptr;
 #ifdef XC2_NATIVE_GRAPHICS

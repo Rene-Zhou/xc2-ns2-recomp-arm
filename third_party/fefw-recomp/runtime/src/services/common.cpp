@@ -249,7 +249,7 @@ bool supported_or_sibling(Language want, uint32_t mask, Language& out) {
     return false;
 }
 
-// The player's pick in the play-mode settings file ([tweaks] language of controls.ini, set from the launcher), or "" when there is none. Read
+// The player's pick in the play-mode settings file ([tweaks] language of controls.ini), or "" when there is none. Read
 // here with the plain ini reader so the language is known before the play-mode settings are loaded.
 std::string controls_language() {
     const std::string rel = config_get_str("play", "controls", "controls.ini");
@@ -261,17 +261,23 @@ std::string controls_language() {
     return trim(buf);
 #else
     std::ifstream input(rel);
-    std::string line;
+    std::string line, selected;
     bool tweaks = false;
     while (std::getline(input, line)) {
-        line = trim(line);
+        // The settings writer preserves inline comments. Neither a language code
+        // nor a section name contains a comment delimiter.
+        if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+        line = trim(line.substr(0, line.find_first_of(";#")));
         if (line.empty()) continue;
-        if (line.front() == '[') tweaks = lower(line) == "[tweaks]";
+        if (line.front() == '[') {
+            tweaks = line.back() == ']' && lower(trim(line.substr(1, line.size() - 2))) == "tweaks";
+            continue;
+        }
         const auto eq = line.find('=');
         if (tweaks && eq != std::string::npos && lower(trim(line.substr(0, eq))) == "language")
-            return trim(line.substr(eq + 1));
+            selected = trim(line.substr(eq + 1));
     }
-    return {};
+    return selected;
 #endif
 }
 
@@ -330,12 +336,13 @@ TitleProfile load_profile() {
     p.main_thread_core = static_cast<int>(config_get_int("title", "main_thread_core", p.main_thread_core));
     p.system_resource_size = static_cast<uint64_t>(config_get_int("title", "system_resource_size", static_cast<int64_t>(p.system_resource_size)));
 
-    // Language: [system] language of the game ini, else the player's pick in controls.ini, else the Windows display language; "auto" or empty
+    // Language: [system] language of the game ini, else the player's pick in controls.ini, else the host language; "auto" or empty
     // passes to the next. A language the title lacks falls to its nearest sibling, else American English.
     {
         std::string from = "[system] language";
         std::string want = trim(config_get_str("system", "language", ""));
-        if (want.empty() || lower(want) == "auto") want = controls_language(), from = "controls.ini [tweaks] language";
+        p.language_override = !want.empty() && lower(want) != "auto";
+        if (!p.language_override) want = controls_language(), from = "controls.ini [tweaks] language";
         Language l = Language::AmericanEnglish, pick;
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
         if (!named) from = host_language(l) ? "host" : "default";
@@ -387,6 +394,18 @@ const char* language_code(Language l) {
     for (const LangName& n : kLangs)
         if (n.lang == l) return n.code;
     return "en-US";
+}
+
+const char* language_name(Language l) {
+    for (const LangName& n : kLangs)
+        if (n.lang == l) return n.name;
+    return "";
+}
+
+Language title_language(const std::string& name, uint32_t supported) {
+    Language requested, picked;
+    if (parse_language(name, requested) && supported_or_sibling(requested, supported, picked)) return picked;
+    return Language::Count;
 }
 
 uint64_t language_code_u64(Language l) {

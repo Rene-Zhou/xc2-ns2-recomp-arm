@@ -38,7 +38,17 @@ guest player (subsdk0, movie::)          <- state machine, owns the scene
 - **Submit**: take every packet. The client never looks at the "queue full" result (`3603`) and does not retry; eight
   queued packets is only the watermark of the "submission ready" event, and that watermark is about the *input* queue.
 - **Properties**: `3604` until the buffer holds a picture, then width, height, timestamp and the end-of-stream flag.
-- **Release**: returns the buffer to the pool and bumps its generation; fences are generation-tagged.
+- **Release** returns an acquired buffer to the pool and bumps its generation. A return before the picture arrives
+  leaves the buffer in its existing queue position. A delayed return after Flush has no effect until the next Acquire.
+- **Flush** waits for any in-flight decode to publish its output, then drops old packets, decoded pictures and end flags.
+  Each registered slot gets a new generation and enters the waiting queue once. The first eight slots are acquirable,
+  just as at registration. An inline decode checks its slot generation before taking a packet so an old Acquire
+  cannot consume the next stream's input. If EOS already ended the audio track, Flush preserves that state until
+  the decoder accepts new input. Finalize can then end an interrupted replay without ending replacement audio
+  during teardown of the previous stream.
+
+Submit signals any fences it completes on the guest thread. Worker completions wait for a guest SVC. The SVC takes
+the pending signal count before scanning decoders, so a completion during the scan can still wake the next waiter.
 
 The end of a stream is **its own output**: every picture goes out unflagged, then one output with no picture (`w=h=0`)
 carries the flag. Players drop an output that carries the flag instead of showing it and then wait for the picture they
@@ -50,12 +60,16 @@ this (`nxnative`, `dm/host/hle_codec_video.c`).
 The film's audio is a placeholder: the real sound belongs to the scene underneath. The player still paces itself on the
 frames this decoder hands out, so:
 
-- it must not run ahead of the picture (`time <= last delivered picture pts + 0.5 s`), or the player skips the picture
-  forward to catch up with its own clock;
+- it must not run ahead of the picture (`time <= last delivered picture pts + 1.0 s`), or the player skips the picture
+  forward to catch up with its own clock. The gate uses the highest picture timestamp across live video streams.
+  Flush and Finalize remove only that decoder's contribution so a replay can start at a lower timestamp.
 - it must still **report an end**. The player's finish condition covers every track
   (`movie::detail::ExtractorAdapterImpl::AllTracksEndOfStream`, `AudioFrame::GetEndOfStreamState`), so a track that never
-  ends keeps the whole film from finishing. A zero-byte packet is that end, and the last frame gets the flag the SDK's own
-  `AudioFrame::SetEndOfStreamState` writes (one byte at `frame + 0x10`).
+  ends keeps the whole film from finishing. A zero-byte audio packet or the end of the video marks the last queued
+  frame with the flag written by `AudioFrame::SetEndOfStreamState` (one byte at `frame + 0x10`). With no sound
+  or frames queued, the decoder immediately flags an empty frame with the current video timestamp and signals output
+  readiness. If the guest holds every frame, the next release supplies that frame. An acquire that leaves more frames
+  queued reissues the AutoClear signal so the last frame can still wake the player.
 
 ## Why an inserted film is harder than a standalone one
 

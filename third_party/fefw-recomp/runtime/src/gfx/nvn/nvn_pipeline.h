@@ -121,10 +121,18 @@ struct GraphicsKey {
 };
 
 // Consult replay's draw policy only on a miss or a pending whole build. Required draws take over queued work.
+// On a null result, deferred distinguishes an outstanding build from a settled failure.
 using MayDeferDraw = bool (*)(const GraphicsKey&, uint32_t count);
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count = 0, MayDeferDraw may_defer = nullptr);
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count = 0, MayDeferDraw may_defer = nullptr,
+                             bool* deferred = nullptr);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
-VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, const char** failure = nullptr);
+
+// Optional diagnostics use recorded content rather than shader pointers, which differ between workers and replay.
+bool pipeline_diagnostics_enabled();
+void pipeline_live_failure(const GraphicsKey& key, const char* reason);
+void pipeline_draw_result(const GraphicsKey& key, bool ready, bool deferred, bool missing_logic_op);
+void pipeline_unsupported_xfb(bool draw);
 
 // The fragment shader with its Location outputs declared as unsigned integers and the stored values bitcast (nvn_spirv_patch.h):
 // for a draw whose colour target has an integer format and whose state asks for a logic op. Null when the shader cannot be rewritten.
@@ -133,7 +141,7 @@ bool fs_int_outputs_available(const ShaderInfo* fs);
 // The shader module each stage of a key runs (the translated one or a patched variant: varyings the next stage reads, integer attributes,
 // stream-out, dual-source, private outputs, HDR tone map), by stage slot as in GraphicsKey::stage, then 3 tessellation control and 4 evaluation
 // (GraphicsKey::tess); null = no such stage. False on a Vulkan error.
-struct StageModules { VkShaderModule m[5] = {}; };
+struct StageModules { VkShaderModule m[5] = {}; const char* failure = "shader-module"; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
 // The vertex inputs the vertex shader declares as floats that this key feeds with integer attributes (the shader module is then a patched variant).
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key);

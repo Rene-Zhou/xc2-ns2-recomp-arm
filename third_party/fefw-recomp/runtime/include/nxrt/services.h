@@ -121,6 +121,7 @@ struct TitleProfile {
                                                            // Non-zero turns on the SDK's virtual address memory manager (nn::os VAMM).
     // console
     Language language = Language::AmericanEnglish;         // [system] language (name, e.g. AmericanEnglish)
+    bool language_override = false;                       // [system] or environment takes precedence over controls.ini
     int region = 1;                                        // [system] region: Japan 0, USA 1, Europe 2, Australia 3, HongKongTaiwanKorea 4, China 5 (name or number; Switchbrew RegionCode)
     std::string firmware = "12.1.0";                       // [system] firmware  (set:sys GetFirmwareVersion)
     std::string device_nickname = "nxrt";                  // [system] nickname
@@ -132,6 +133,9 @@ uint64_t program_id_now();               // [process] program_id if set, else [t
 const TitleProfile& profile();           // loaded from the config on first use
 void profile_reload();                   // tests: re-read the config
 const char* language_code(Language l);   // "en-US", "ja", ... (the 8-byte LanguageCode string)
+const char* language_name(Language l);   // canonical ini spelling, or "" for automatic selection
+// Accept the same names, codes and regional fallbacks as the settings service. Count means automatic or unsupported.
+Language title_language(const std::string& name, uint32_t supported);
 uint64_t language_code_u64(Language l);  // the same string as the little-endian u64 the settings services return
 
 // The host folder game data is served from ([fs] romfs, default "game/romfs" relative to the working directory, resolved at first

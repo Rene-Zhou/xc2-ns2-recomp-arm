@@ -1097,8 +1097,10 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
     // input on devices without geometryShader. Keep the same executable stages
     // for linkable programs and reject a missing varying before calling Metal.
     const bool omit_geometry = key.stage[2] && !key.xfb && !device().features().geometry_shader;
-    if (omit_geometry && !missing_outputs(key.tess[1] ? key.tess[1] : key.stage[0], key.stage[1]).empty())
+    if (omit_geometry && !missing_outputs(key.tess[1] ? key.tess[1] : key.stage[0], key.stage[1]).empty()) {
+        out->failure = "geometry-missing-varying";
         return false;
+    }
 #else
     constexpr bool omit_geometry = false;
 #endif
@@ -1111,7 +1113,7 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
         if (key.xfb && i != 0) continue;     // stream-out draws run the vertex stage only
         if (key.xfb) {
             VkShaderModule m = xfb_variant(key.stage[0], int_slots).first;
-            if (!m) return false;
+            if (!m) { out->failure = "xfb-variant"; return false; }
             out->m[0] = m;
             continue;
         }
@@ -1233,7 +1235,7 @@ void configure_guest_subgroup(VkPipelineShaderStageCreateInfo& stage,
     }
 }
 
-VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, const char** failure) {
     ensure_cache();
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -1242,7 +1244,10 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     const VkShaderStageFlagBits bits[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
                                            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
     StageModules sm;
-    if (!resolve_stage_modules(key, &sm)) return VK_NULL_HANDLE;
+    if (!resolve_stage_modules(key, &sm)) {
+        if (failure) *failure = sm.failure;
+        return VK_NULL_HANDLE;
+    }
     for (int i = 0; i < 5; ++i) {
         if (!sm.m[i]) continue;
         stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
@@ -1345,6 +1350,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     const VkResult r = create_graphics_pipeline_tracked(vkdev(), g_cache, &gi, &pipe);
     const double ms_taken = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (r != VK_SUCCESS) {
+        if (failure) *failure = "vk-create";
         NXLOG_E(kTag, "graphics pipeline failed (%d): vs %s fs %s, %u colour targets", static_cast<int>(r), key.stage[0] ? key.stage[0]->hash.c_str() : "-",
                 key.stage[1] ? key.stage[1]->hash.c_str() : "-", key.color_count);
         pipe = VK_NULL_HANDLE;
@@ -1371,12 +1377,19 @@ void PipeUpgrade::publish(VkPipeline result) {
 
 static VkPipeline build_at_draw(const GraphicsKey& key, const ProgLayout& layout) {
     NXFT("pipe.create");
-    VkPipeline pipe = build_graphics_pipeline(key, layout);
+    const char* failure = "no-handle";
+    VkPipeline pipe = build_graphics_pipeline(key, layout, &failure);
+    if (!pipe && pipeline_diagnostics_enabled()) pipeline_live_failure(key, failure);
     if (pipe) g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
     return pipe;
 }
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count, MayDeferDraw may_defer) {
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, uint32_t count, MayDeferDraw may_defer, bool* deferred) {
+    if (deferred) *deferred = false;
+    const auto pending_draw = [&]() -> VkPipeline {
+        if (deferred) *deferred = true;
+        return VK_NULL_HANDLE;
+    };
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1396,7 +1409,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, u
                 if (e.up->state.load(std::memory_order_acquire) == 0) {
                     if (can_defer()) {
                         counters().whole_pipeline_draws_deferred.fetch_add(1, std::memory_order_relaxed);
-                        return VK_NULL_HANDLE;
+                        return pending_draw();
                     }
                     if (prewarm_claim_draw(*e.up)) e.up->publish(build_at_draw(key, layout));
                     else e.up->state.wait(0, std::memory_order_acquire);
@@ -1417,6 +1430,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, u
                 fs.pipe = e.second;
                 fs.key = key;
             }
+            if (!e.second && e.up) return pending_draw();
             return e.second;
         }
     const bool async_whole = prewarm_init();
@@ -1432,14 +1446,14 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, u
         }
         g_gfx_keys.add(1);
         bucket.push_back({key, pipe, VK_NULL_HANDLE, std::move(later), !pipe});
-        return pipe;
+        return pipe ? pipe : pending_draw();
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
     pipe = gpl_link(key, layout, later ? nullptr : &up, async_whole && !defer_layout ? nullptr : &pending);
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
-    if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
+    if (pending && !later) return pending_draw();   // its parts are compiling in the background: the draw is skipped, the next one asks again
     g_gfx_keys.add(1);                           // every path below adds one entry to the bucket
     if (pipe) {
         ++g_pipeline_count;
@@ -1453,12 +1467,12 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, u
     }
     if (pending) {                               // (rare) parts gone missing between the check and the link: skipped until the whole pipeline is in
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
-        return VK_NULL_HANDLE;
+        return pending_draw();
     }
     pipe = build_at_draw(key, layout);
     if (pipe) ++g_pipeline_count;
     bucket.push_back({key, pipe, VK_NULL_HANDLE, up});   // up: the key file's build, when one is under way, replaces this one (same pipeline)
-    return pipe;
+    return !pipe && up ? pending_draw() : pipe;
 }
 
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
