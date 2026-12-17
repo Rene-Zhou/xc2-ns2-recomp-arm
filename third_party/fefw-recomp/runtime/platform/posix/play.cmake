@@ -18,6 +18,7 @@ set(nxrt_play_sources
     "${nxrt_root}/src/gfx/play/play_selftest.cpp"
     "${nxrt_root}/src/gfx/play/play_types.cpp"
     "${nxrt_root}/src/gfx/play/play_ui.cpp"
+    "${nxrt_root}/src/gfx/play/play_ui_style.cpp"
     "${nxrt_root}/src/gfx/play/play_ui_about.cpp"
     "${nxrt_root}/src/gfx/play/play_ui_fastboot.cpp"
     "${nxrt_root}/src/gfx/play/play_vpad.cpp"

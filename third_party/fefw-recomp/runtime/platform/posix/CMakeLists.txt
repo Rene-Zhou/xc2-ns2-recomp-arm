@@ -188,7 +188,14 @@ endif()
 if(NXRT_BUILD_GRAPHICS)
     include("${nxrt_root}/cmake/imgui.cmake")
     include(play.cmake)
-    add_library(nxrt_play STATIC ${nxrt_play_sources})
+    set(menu_fonts "${CMAKE_CURRENT_BINARY_DIR}/menu_fonts.inc")
+    set(font_dir "${nxrt_root}/assets/fonts")
+    add_custom_command(OUTPUT "${menu_fonts}"
+        COMMAND "${CMAKE_COMMAND}" "-Dfont_dir=${font_dir}" "-Doutput=${menu_fonts}" -P "${nxrt_root}/cmake/menu_fonts.cmake"
+        DEPENDS "${nxrt_root}/cmake/menu_fonts.cmake" "${font_dir}/SkyMenu.ttf"
+                "${font_dir}/SkyMenuItalic.ttf" "${font_dir}/SkyMenuHan.otf" VERBATIM)
+    add_library(nxrt_play STATIC ${nxrt_play_sources} "${menu_fonts}")
+    target_include_directories(nxrt_play PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_include_directories(nxrt_play PUBLIC "${nxrt_root}/src/gfx/play" PRIVATE "${nxrt_root}/src/gfx")
     target_link_libraries(nxrt_play PUBLIC nxrt_graphics SDL3::SDL3-static PRIVATE nxrt_input nxrt_audio nxrt_imgui)
 endif()

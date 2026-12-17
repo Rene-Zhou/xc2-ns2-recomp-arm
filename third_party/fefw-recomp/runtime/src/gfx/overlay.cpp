@@ -364,6 +364,10 @@ struct Overlay::Impl {
     std::mutex hud_tex_mu;
     VkSampler hud_tex_sampler = VK_NULL_HANDLE;
     std::vector<HudTex> hud_textures;
+    HudTex menu_thumbnail;
+    bool thumbnail_failed = false;
+    std::atomic<bool> defer_close{false}, close_requested{false};
+    std::atomic<uint64_t> menu_buttons{0};
     std::mutex picker_mu;
     PickerCallbacks picker_cb;
     std::atomic<bool> picker_open{false};
@@ -896,6 +900,8 @@ Overlay::~Overlay() {
     if (!impl_) return;
     impl_->shutdown_perf_hud();
     if (impl_->ctx.device) impl_->ctx.device->wait_idle();
+    if (impl_->menu_thumbnail.ds) ImGui_ImplVulkan_RemoveTexture(impl_->menu_thumbnail.ds);
+    if (impl_->menu_thumbnail.img) impl_->ctx.device->destroy_image(impl_->menu_thumbnail.img);
     {
         std::lock_guard<std::mutex> tlk(impl_->hud_tex_mu);
         for (auto& ht : impl_->hud_textures) {
@@ -919,6 +925,9 @@ void Overlay::set_visible(bool v) {
     Impl& s = *impl_;
     if (s.visible == v) return;
     s.visible = v;
+    s.menu_buttons.store(0);
+    s.defer_close.store(false);
+    s.close_requested.store(false);
     if (v) {
         s.restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.restore_relative) platform::set_relative_mouse(false);
@@ -938,7 +947,10 @@ void Overlay::set_visible(bool v) {
 }
 
 bool Overlay::visible() const { return impl_->visible; }
-void Overlay::toggle() { set_visible(!impl_->visible); }
+void Overlay::toggle() {
+    if (impl_->visible && impl_->defer_close.load()) impl_->close_requested.store(true);
+    else set_visible(!impl_->visible);
+}
 int Overlay::toggle_scancode() const { return impl_->toggle_sc; }
 void Overlay::set_toggle_scancode(int sc) { impl_->toggle_sc = sc; }
 uint64_t Overlay::frames_drawn() const { return impl_->drawn; }
@@ -1265,6 +1277,29 @@ bool Overlay::wants_keyboard() const { return impl_->visible && imgui_wants(impl
 
 void Overlay::add_panel(const std::string& title, std::function<void()> fn) { impl_->panels.push_back({title, std::move(fn)}); }
 void Overlay::set_menu(std::function<void()> fn) { impl_->menu = std::move(fn); }
+void Overlay::defer_menu_close(bool defer) { impl_->defer_close.store(defer); }
+bool Overlay::take_menu_close() { return impl_->close_requested.exchange(false); }
+uint64_t Overlay::take_menu_buttons() { return impl_->menu_buttons.exchange(0); }
+uint64_t Overlay::menu_preview() {
+    auto& s = *impl_;
+    if (s.thumbnail_failed || s.ctx.renderer->output_kind() != extras::OutputKind::Sdr8) return 0;
+    auto& t = s.menu_thumbnail;
+    if (!t.img) {
+        ImageDesc desc;
+        desc.width = 640;
+        desc.height = 360;
+        desc.format = VK_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        desc.name = "F1 scene thumbnail";
+        if (!s.ctx.device->image_supported(desc) || s.ctx.device->create_image(desc, &t.img) != VK_SUCCESS) {
+            s.thumbnail_failed = true;
+            return 0;
+        }
+        t.ds = ImGui_ImplVulkan_AddTexture(t.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (!t.ds || !s.ctx.renderer->blit_overlay_preview(t.img)) return 0;
+    return reinterpret_cast<uint64_t>(t.ds);
+}
 void Overlay::request_hide() { impl_->want_hide.store(true); }
 const Overlay::Context& Overlay::context() const { return impl_->ctx; }
 
@@ -1310,6 +1345,8 @@ uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly) {
         }
     }
     if (s.visible || p_open) {
+        const uint64_t actions = fresh & ~s.menu_mask & (hid::btn(hid::kBtnX) | hid::btn(hid::kBtnY));
+        if (actions && s.visible && !p_open) s.menu_buttons.fetch_or(actions);
         // ImGui's gamepad keys, by the Switch button's meaning: A activates, B goes back (the game's own convention, after the player's
         // mapping); L / R and ZL / ZR are the shoulders (the menu switches its tabs with them). X, Y, + and - are not given to ImGui (Y would
         // be its windowing mode).

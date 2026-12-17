@@ -17,8 +17,28 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | dav1d (movie decoding) | `third_party/fefw-recomp/runtime/third_party/dav1d` | BSD-2-Clause (see its `COPYING`) |
 | DejaVu Sans (fonts) | `third_party/fefw-recomp/runtime/assets/fonts` | Bitstream Vera / public domain additions |
 | Source Han Sans SC Regular (the HUD and overlay text face, shipped as `fonts\SourceHanSansSC-Regular.otf`) | `third_party/fefw-recomp/runtime/assets/fonts` | SIL OFL-1.1 (see `licenses/OFL-1.1.txt`); unmodified |
+| Chill Duan Hei Song Pro and Exo 2 ([settings menu subsets](#settings-menu-fonts)) | `third_party/fefw-recomp/runtime/assets/fonts/SkyMenu*` | [SIL OFL-1.1](licenses/OFL-1.1.txt) |
 | Kenney input prompts | `third_party/fefw-recomp/runtime/assets/prompts` | CC0 |
 | nxnative Opus HLE (ported into `x2_opus301.cpp`) | `xc2/src/x2_opus301.cpp` | **MIT** (see `LICENSE.nxnative.MIT`) |
+
+## Settings menu fonts
+
+The F1 menu embeds renamed, subsetted fonts with a common baseline. The binary fonts
+retain the copyright and licence text in their name tables.
+
+- [Chill Duan Hei Song Pro 1.2](https://github.com/Warren2060/ChillDuanHeiSong) © 2023 ChillType,
+  reserved name “DuanHei”. Based on Source Han Serif © 2017–2022 Adobe, reserved name “Source”.
+- [Exo 2](https://github.com/google/fonts/tree/main/ofl/exo2) © 2013 The Exo 2 Project Authors.
+  Upright and italic instances use weight 600.
+
+To refresh the three binary assets, install `fonttools==4.69.1` in an external virtual
+environment and run this command from the checkout. Supply the extracted upstream
+files as arguments. The script checks the original hashes before subsetting.
+
+```sh
+python3 tools/setup/subset_menu_fonts.py "$fonts/ChillDuanHeiSongPro_Regular.otf" \
+  "$fonts/Exo2[wght].ttf" "$fonts/Exo2-Italic[wght].ttf"
+```
 
 ## Shipped in the release package
 

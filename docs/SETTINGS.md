@@ -15,6 +15,16 @@ the settings page and read back at start; it is not documented per key, which is
 Press **Minus + Plus** (Select + Start) together or **F1** to open or close settings.
 Use **L/R** to change tabs, the D-pad to move and adjust values, and **ZR** to apply and save.
 The default chord can be changed with `[gfx] overlay_pad` in `nxrt.ini`.
+On a keyboard, use **Q/E** or **Page Up/Page Down** to switch tabs, the arrow keys to
+select and adjust, and **S** to save. You can also drag the diamond on a slider.
+**B** or **Esc** goes back. Closing with pending edits offers Save, Discard and Cancel.
+
+On **Display**, **Graphics** and **System**, press **Y** or click the picture to view
+the scene at full size. Use up/down to select a picture adjustment, left/right to
+change it and **X** to compare with the saved values. **B** returns to the list.
+The thumbnail uses the current SDR frame when the surface supports transfer and
+the formats support blitting. HDR and other surfaces still offer the full-screen
+view. No game images are stored.
 
 Under **Controls**, **ABXY layout** defaults to Switch positions (right A, bottom B, top X,
 left Y). **Button labels** uses the labels SDL reports, which may belong to a virtual pad.
@@ -23,15 +33,16 @@ independently. The settings apply to the game and overlay after saving. They cor
 to `[pad] label_abxy`, `swap_ab` and `swap_xy` in `controls.ini`. Each defaults to `0`.
 Explicit `[padmap]` bindings take precedence. Keyboard and scripted inputs are unchanged.
 
-Under **Overlay**, **Menu language** changes the settings page immediately. **Game text language**
+Under **System**, **Menu language** changes the settings page immediately. **Game text language**
 uses the languages supported by the title. Save and restart the game for this choice to take effect.
 It is stored as `[tweaks] language` in `controls.ini`. A fixed `[system] language` in `nxrt.ini`
 or an `NXRT_SYSTEM_LANGUAGE` override locks this choice. Set the former to `auto`, remove the
 override and restart to enable selection.
 
-On Linux, the overlay looks for Chinese glyphs using Fontconfig, common Noto Sans CJK locations
-and the bundled font when available. Without suitable glyphs it displays English and preserves
-the saved menu preference. Install Noto Sans CJK and restart to enable the Chinese menu.
+The F1 menu scales with the display and embeds subsets of Chill Duan Hei Song and Exo 2.
+The HUD and software keyboard retain their own font selection. Normal builds need no
+font downloads or additional Python packages. When adding translated text or binding
+labels, regenerate the subsets using the [font sources](../THIRD_PARTY_NOTICES.md#settings-menu-fonts).
 
 ## Launch frame rate
 
@@ -60,7 +71,7 @@ contributor, not a dependency. The split that keeps it maintainable:
 | settings schema: defaults, parse, save, factory migrations | `play_types.h`, `play_config.cpp` | us | plain C++, no GUI involved |
 | settings page: cards, layout, bilingual text | `play_ui.cpp`, `play_ui_about.cpp` | shared, upstream first | new or changed UI is offered to the author as a PR where practical |
 | host: apply, window, present, input capture | `play.cpp`, `play_engine.cpp` | us | this layer predates the settings page |
-| rendering of the overlay: ImGui + HDR path, CJK font, DPI | `overlay.cpp`, `platform.cpp` | us, but the least proven | the area we would ask the author about first |
+| F1 rendering, typography and preview | `play_ui_style.cpp`, `play_ui.cpp`, `overlay.cpp`, `vk_renderer.cpp` | this fork | `settings_ui` exercises the headless Vulkan path |
 
 ## Adding a setting (the five steps)
 

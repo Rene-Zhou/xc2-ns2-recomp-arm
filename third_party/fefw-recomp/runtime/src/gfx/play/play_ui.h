@@ -3,6 +3,7 @@
 // tested and developed without a game running. It runs inside ImGui on the presenting thread; UiHost implementations are thread safe.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "play_engine.h"
@@ -21,6 +22,7 @@ struct LiveStatus {
     int pads = 0;                      // open gamepads
     std::string pad_name;              // the first one
     bool pad_gyro = false, pad_rumble = false;
+    bool switch_face_labels = false;
     const char* prompt_now = "";       // the button prompt style shown right now ("xbox" when Auto follows an Xbox pad); the Controller tab shows it under Auto
     double fps = 0;                    // presented frames per second (measured over the last second)
     const char* present_mode = "";     // "fifo" "mailbox" "immediate" ...
@@ -54,11 +56,10 @@ public:
     virtual void request_exit() {}
 };
 
-// Draws the settings menu: pages Display, Graphics, Controls (mouse, keyboard bindings, gamepad, Switch layout, status), Audio and About, plus
-// a Game page when the registered game has tweaks of its own. Call between ImGui::Begin / End of the window. Everything is laid out in units
-// of the font size, so it follows the overlay's UI scale (overlay.cpp). Keeps its editing state in a function-local static (one page per process).
+// The embedded page is for headless UI hosts. The actual menu callback owns its
+// draft and font handles and must not outlive its overlay or ImGui context.
 void draw_settings_page(UiHost& host);
-void draw_settings_menu(UiHost& host, gfx::Overlay& ov);
+std::function<void()> make_settings_menu(UiHost& host, gfx::Overlay& ov);
 
 // The About page (play_ui_about.cpp): version, build and the folders and files in use. Draws into the current window.
 void draw_about_page(const std::string& settings_path);
