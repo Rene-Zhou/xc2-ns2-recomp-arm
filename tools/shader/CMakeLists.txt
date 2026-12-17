@@ -82,6 +82,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cache/ard_index.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cache/pack.py" DESTINATION tools/shader/cache)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/patch_ds_samplers.py" DESTINATION tools/shader)
 install(FILES "${repo}/LICENSE" "${repo}/LICENSE.nxnative.MIT" "${repo}/THIRD_PARTY_NOTICES.md" DESTINATION .)
+install(FILES "${repo}/licenses/OFL-1.1.txt" DESTINATION licenses)
 install(DIRECTORY "${shaders}/licenses/" DESTINATION licenses/shaders)
 
 # The player builds the game-derived static libraries outside this payload.
@@ -108,7 +109,7 @@ install(DIRECTORY "${nxrt_root}/../tools/textures/cmake" "${nxrt_root}/../tools/
     "${nxrt_root}/../tools/textures/src" "${nxrt_root}/../tools/textures/licenses" DESTINATION "${vendor}/tools/textures")
 install(DIRECTORY "${nxrt_root}/../tools/tiling/include" "${nxrt_root}/../tools/tiling/licenses"
     DESTINATION "${vendor}/tools/tiling")
-foreach(source IN LISTS nxrt_memory_sources nxrt_darwin_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources nxrt_graphics_sources nxrt_replay_sources nxrt_play_sources nxrt_media_sources nxrt_platform_sources nxrt_shader_cache_sources nxrt_nvn_sources)
+foreach(source IN LISTS nxrt_memory_sources nxrt_darwin_memory_sources nxrt_loader_sources nxrt_audio_sources nxrt_input_sources nxrt_graphics_sources nxrt_replay_sources nxrt_play_sources nxrt_menu_inputs nxrt_media_sources nxrt_platform_sources nxrt_shader_cache_sources nxrt_nvn_sources)
     file(RELATIVE_PATH relative "${repo}" "${source}")
     cmake_path(GET relative PARENT_PATH directory)
     install(FILES "${source}" DESTINATION "${directory}")

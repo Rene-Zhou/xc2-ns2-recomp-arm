@@ -192,8 +192,7 @@ if(NXRT_BUILD_GRAPHICS)
     set(font_dir "${nxrt_root}/assets/fonts")
     add_custom_command(OUTPUT "${menu_fonts}"
         COMMAND "${CMAKE_COMMAND}" "-Dfont_dir=${font_dir}" "-Doutput=${menu_fonts}" -P "${nxrt_root}/cmake/menu_fonts.cmake"
-        DEPENDS "${nxrt_root}/cmake/menu_fonts.cmake" "${font_dir}/SkyMenu.ttf"
-                "${font_dir}/SkyMenuItalic.ttf" "${font_dir}/SkyMenuHan.otf" VERBATIM)
+        DEPENDS ${nxrt_menu_inputs} VERBATIM)
     add_library(nxrt_play STATIC ${nxrt_play_sources} "${menu_fonts}")
     target_include_directories(nxrt_play PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_include_directories(nxrt_play PUBLIC "${nxrt_root}/src/gfx/play" PRIVATE "${nxrt_root}/src/gfx")

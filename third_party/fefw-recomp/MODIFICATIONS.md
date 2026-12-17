@@ -1,6 +1,6 @@
 # Modifications to fefw-recomp
 
-- 2026-12-17: Redesign the Arm64 F1 menu with scalable two-pane controls, embedded OFL font subsets, controller navigation and a live picture preview.
+- 2026-12-17: Redesign the Arm64 F1 menu with scalable two-pane controls, embedded OFL font subsets, controller navigation and a live picture preview. Share the font input list with the Arm64 tools package.
 
 - 2026-12-15: Add independent face-button swaps and layout selection, a game language selector, and Linux CJK font discovery for the settings overlay.
 
