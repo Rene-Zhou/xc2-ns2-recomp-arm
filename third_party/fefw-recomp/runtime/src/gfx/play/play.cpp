@@ -1328,6 +1328,7 @@ public:
         s.pads = static_cast<int>(input::gamepad_count());
         if (input::gamepad_list(infos, 4) > 0) {
             s.pad_name = infos[0].name;
+            s.switch_face_labels = infos[0].kind == input::PadKind::Switch;
             s.pad_gyro = infos[0].gyro;
             s.pad_rumble = infos[0].rumble;
         }
@@ -1614,7 +1615,7 @@ bool start(const StartOptions& opt) {
                 if (const GamePlay* gp = game_play(); gp && gp->settings_menu) {   // the game's own menu (GamePlay::settings_menu)
                     st.overlay->set_menu([gp, ov] { gp->settings_menu(g_host, *ov); });
                 } else {
-                    st.overlay->set_menu([ov] { draw_settings_menu(g_host, *ov); });
+                    st.overlay->set_menu(make_settings_menu(g_host, *ov));
                 }
                 st.overlay->install_on_renderer();
                 apply_fps_counter(st.settings.fps);

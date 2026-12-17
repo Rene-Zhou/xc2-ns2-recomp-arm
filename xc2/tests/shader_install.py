@@ -14,6 +14,15 @@ from pathlib import Path
 
 def check_package_inputs(prefix, build):
     """Match files from the unpacked CPack archive to the commit or the locked .NET publish."""
+    # The blob comparison below only sees files that made it into the archive.
+    # Catch missing F1 build inputs before starting the seven-module build.
+    runtime = Path("third_party/fefw-recomp/runtime")
+    for required in (runtime / "cmake/menu_fonts.cmake", runtime / "assets/fonts/SkyMenu.ttf",
+                     runtime / "assets/fonts/SkyMenuItalic.ttf", runtime / "assets/fonts/SkyMenuHan.otf",
+                     Path("licenses/OFL-1.1.txt")):
+        if not (prefix / required).is_file():
+            raise ValueError(f"missing menu font input or licence in player archive: {required}")
+
     repo = Path(__file__).resolve().parents[2]
     tree = subprocess.check_output(["git", "-C", repo, "ls-tree", "-rz", "HEAD"])
     blobs = {}

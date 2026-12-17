@@ -1203,6 +1203,38 @@ void Renderer::set_overlay_hook(std::function<void(const FrameInfo&)> hook) {
     };
 }
 void Renderer::set_overlay_recorder(OverlayRecorder hook) { impl_->overlay = std::move(hook); }
+
+bool Renderer::blit_overlay_preview(const Image& dst) {
+    auto& s = *impl_;
+    const FrameInfo& f = s.info;
+    if (!dst || !f.image || f.hdr_output || (!s.headless && !s.capture_supported)) return false;
+    if (f.format != VK_FORMAT_B8G8R8A8_UNORM && f.format != VK_FORMAT_R8G8B8A8_UNORM) return false;
+    VkFormatProperties src_props{}, dst_props{};
+    vkGetPhysicalDeviceFormatProperties(s.dev->physical(), f.format, &src_props);
+    vkGetPhysicalDeviceFormatProperties(s.dev->physical(), dst.format, &dst_props);
+    constexpr auto dst_need = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (!(src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+        (dst_props.optimalTilingFeatures & dst_need) != dst_need) return false;
+
+    // The thumbnail is reused on this queue. Discard its contents, but wait for the last
+    // ImGui sampling pass before overwriting it, including across frames in flight.
+    const ImageState discard{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+    const ImageState write{VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    const ImageState sample{VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
+    barrier(f.cmd, f.image, kColorAtt, kTransferSrc);
+    barrier(f.cmd, dst.image, discard, write);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {int32_t(f.extent.width), int32_t(f.extent.height), 1};
+    blit.dstOffsets[1] = {int32_t(dst.extent.width), int32_t(dst.extent.height), 1};
+    const auto filter = (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+                            ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    vkCmdBlitImage(f.cmd, f.image, kTransferSrc.layout, dst.image, write.layout, 1, &blit, filter);
+    barrier(f.cmd, dst.image, write, sample);
+    barrier(f.cmd, f.image, kTransferSrc, kColorAtt);
+    return true;
+}
 void Renderer::set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode) {
     impl_->info.scene_depth_view = view;
     impl_->info.scene_depth_layout = layout;

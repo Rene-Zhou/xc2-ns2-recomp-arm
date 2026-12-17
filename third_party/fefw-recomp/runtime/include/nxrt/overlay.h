@@ -128,12 +128,18 @@ public:
     // A game's own menu: when set, fn is called each visible frame in place of the Diagnostics window and the panels, between NewFrame
     // and Render on the presenting thread; it opens and closes its own windows. request_hide() closes the overlay from inside it.
     void set_menu(std::function<void()> fn);
+    // Called by a custom menu while drawing. Keep toggle requests on the UI thread
+    // when a pending edit or a modal needs a decision before the menu can close.
+    void defer_menu_close(bool defer);
+    bool take_menu_close();
+    uint64_t take_menu_buttons();  // X/Y edges, excluded from ImGui window navigation
+    uint64_t menu_preview();       // current frame before UI, zero if unavailable
     void request_hide();
     const Context& context() const;
     // The pad for the menu (Switch buttons after the player's mapping, left stick -32767..32767, up = +), on every pad poll after
     // set_keyboard_pad. The chord ([gfx] overlay_pad, default "minus+plus"; "none" turns it off) shows and hides the overlay. While it is
     // visible the pad drives ImGui's gamepad navigation: A activate, B back, the d-pad and the left stick move, L / R and ZL / ZR are the
-    // shoulders (X, Y, + and - are not passed on). Returns the buttons the game must not see: all while visible, then those still held from
+    // shoulders (X and Y are reserved for the menu callback, + and - for the chord). Returns the buttons the game must not see: all while visible, then those still held from
     // the press that closed it until they are released.
     uint64_t set_menu_pad(uint64_t buttons, int lx, int ly);
 

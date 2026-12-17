@@ -333,6 +333,9 @@ public:
     using PrepareOverlay = std::function<void(bool)>;
     using OverlayRecorder = std::function<void(const FrameInfo&, const PrepareOverlay&)>;
     void set_overlay_recorder(OverlayRecorder hook);
+    // Only during the overlay callback. Downsample the unmodified SDR frame to a sampled
+    // transfer destination, returning false if the surface or format cannot be blitted.
+    bool blit_overlay_preview(const Image& dst);
     // Optional per-frame read-only 3D scene depth view handed to the overlay hook (cleared after end_frame).
     void set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode);
 

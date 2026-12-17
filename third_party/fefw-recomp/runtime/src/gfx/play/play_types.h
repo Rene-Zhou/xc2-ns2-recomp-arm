@@ -333,7 +333,8 @@ const GameDefaults* game_defaults();                 // the registered game's, o
 struct GameActLabel {
     Act act;
     const char* label;          // the launcher's row label (UTF-8): "Fire", "Power beam"
-    const char* group;          // the launcher's group (UTF-8): "Combat", "Beams"
+    const char* group;          // the settings's group (UTF-8): "Combat", "Beams"
+    const char* english = nullptr;  // Optional alternative for the English F1 menu.
 };
 struct GameVocabulary {
     const ActInfo* acts = nullptr;                   // kActCount rows in enum order: the file names and factory outputs of every action
